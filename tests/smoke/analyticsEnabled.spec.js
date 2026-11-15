@@ -391,6 +391,35 @@ test.describe("GA4 ecommerce events (Milestone 183, Part E/F)", () => {
     expect(beginCheckout.currency).toBe("ZAR");
     expect(beginCheckout.value).toBe(200);
   });
+
+  test("checkout funnel events fire with option values only, never personal details", async ({ page }) => {
+    await grantAnalyticsConsent(page);
+    await mockCatalog(page);
+    await page.goto(`/product/${PHYSICAL_SLUG}`);
+    await page.locator('[data-action="add-to-cart"]').click();
+    await page.goto("/checkout");
+
+    await page.locator("#firstName").fill("Zanele");
+    await page.locator("#email").fill("zanele.private@example.com");
+    await page.locator("#phone").fill("0831112222");
+    await page.locator('input[name="deliveryMethod"][value="COURIER_DOOR"]').check();
+    await page.locator("#street").fill("7 Secret Avenue");
+    await page.locator('input[name="paymentMethod"][value="bank-transfer"]').check();
+    await page.locator('#checkout-form button[type="submit"]').click();
+
+    await expect.poll(async () => (await getGtagEvents(page, "checkout_validation_error")).length).toBe(1);
+    const [shipping] = await getGtagEvents(page, "add_shipping_info");
+    expect(shipping.shipping_tier).toBe("COURIER_DOOR");
+    const [payment] = await getGtagEvents(page, "add_payment_info");
+    expect(payment.payment_type).toBe("bank-transfer");
+    const [validation] = await getGtagEvents(page, "checkout_validation_error");
+    expect(validation.error_fields).toBe("city,lastName,postalCode,province,suburb");
+
+    const everything = JSON.stringify(await page.evaluate(() => Array.from(window.dataLayer || [], (entry) => Array.from(entry))));
+    for (const secret of ["Zanele", "zanele.private", "0831112222", "7 Secret Avenue"]) {
+      expect(everything).not.toContain(secret);
+    }
+  });
 });
 
 test.describe("GA4 purchase event (Milestone 183 / 183A, Part J)", () => {

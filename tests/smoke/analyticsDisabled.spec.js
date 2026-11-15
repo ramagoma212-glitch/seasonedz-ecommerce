@@ -71,7 +71,7 @@ test.describe("GA4 stays off without a Measurement ID (Milestone 183)", () => {
     await page.locator("#email").fill("thandiwe@example.com");
     await page.locator("#phone").fill("0821234567");
     await page.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();
-    await page.locator("#collectionCity").selectOption({ index: 1 });
+    await page.locator('input[name="collectionCity"]').first().check();
     await page.locator('input[name="paymentMethod"][value="bank-transfer"]').check();
     await page.locator('#checkout-form button[type="submit"]').click();
 

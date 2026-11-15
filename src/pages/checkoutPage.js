@@ -22,6 +22,7 @@ import { previewPreorderDiscount as previewPreorderDiscountApi } from "../js/api
 import { getLatestPreorderReleaseAt, preorderShipTogetherNotice, preorderAvailabilityText } from "../js/preorder.js";
 import { renderPreorderDiscountNotice } from "../components/preorderDiscountNotice.js";
 import { trackBeginCheckout } from "../js/analytics.js";
+import { getDeliveryFeesSafely } from "./shippingPolicy.js";
 
 // Version 7, Milestone 129: best-effort only — being logged out (or
 // the request failing) is never an error on the checkout page, just
@@ -91,12 +92,16 @@ const PROVINCES = [
   "Western Cape",
 ];
 
-function renderField({ id, label, type = "text", required = true, placeholder = "", span = "", value = "" }) {
+// `conditional` fields are required whenever they are visible, but only
+// get the `required` attribute from js/app.js's
+// updateCheckoutDeliveryMethodUI() once their delivery method is chosen.
+function renderField({ id, label, type = "text", required = true, conditional = false, placeholder = "", span = "", value = "", autocomplete = "", inputmode = "", hint = "" }) {
+  const showsRequired = required || conditional;
   return `
     <div class="form-field ${span}">
       <label class="form-field__label" for="${id}">
         ${label}
-        ${required ? '<span class="form-field__required" aria-hidden="true">*</span>' : '<span class="form-field__optional">(optional)</span>'}
+        ${showsRequired ? '<span class="form-field__required" aria-hidden="true">*</span>' : '<span class="form-field__optional">(optional)</span>'}
       </label>
       <input
         type="${type}"
@@ -105,8 +110,12 @@ function renderField({ id, label, type = "text", required = true, placeholder = 
         class="form-field__input"
         placeholder="${placeholder}"
         value="${escapeHtml(value)}"
+        ${autocomplete ? `autocomplete="${autocomplete}"` : ""}
+        ${inputmode ? `inputmode="${inputmode}"` : ""}
+        ${hint ? `aria-describedby="${id}-hint"` : ""}
         ${required ? "required" : ""}
       />
+      ${hint ? `<p class="form-field__hint" id="${id}-hint">${hint}</p>` : ""}
       <span class="form-field__error" data-error-for="${id}"></span>
     </div>
   `;
@@ -156,12 +165,21 @@ function renderAccountNote(customer) {
 // Version 7, Milestone 180, Part A: `isRegisteredCustomer` swaps in the
 // R500 threshold for each method's displayed fee — see
 // config/delivery.js's own calculateDeliveryFee().
-function renderDeliveryMethods(physicalSubtotal, hasPhysicalItems, isRegisteredCustomer) {
+// Collection first: it is free and needs the fewest details.
+const DELIVERY_DISPLAY_ORDER = ["COLLECTION", "COURIER_LOCKER", "COURIER_DOOR"];
+const DELIVERY_METHOD_DESCRIPTIONS = {
+  COLLECTION: `Collect your order in ${COLLECTION_CITIES.join(" or ")}. No address needed.`,
+  COURIER_LOCKER: "Collect from a Courier Guy locker near you.",
+  COURIER_DOOR: "Delivered to your door by The Courier Guy.",
+};
+
+function renderDeliveryMethods(physicalSubtotal, hasPhysicalItems, isRegisteredCustomer, rates) {
+  const methods = DELIVERY_DISPLAY_ORDER.map((value) => DELIVERY_METHODS.find((method) => method.value === value)).filter(Boolean);
   return `
     <fieldset class="delivery-methods" data-field-group="deliveryMethod">
-      <legend class="checkout-section__label">Delivery Method <span class="form-field__required" aria-hidden="true">*</span></legend>
-      ${DELIVERY_METHODS.map((method) => {
-        const fee = calculateDeliveryFeeForMethod(method.value, physicalSubtotal, hasPhysicalItems, isRegisteredCustomer);
+      <legend class="checkout-section__label">1. How would you like to get your order? <span class="form-field__required" aria-hidden="true">*</span></legend>
+      ${methods.map((method) => {
+        const fee = calculateDeliveryFeeForMethod(method.value, physicalSubtotal, hasPhysicalItems, isRegisteredCustomer, rates);
         return `
           <label class="delivery-method">
             <input
@@ -172,7 +190,10 @@ function renderDeliveryMethods(physicalSubtotal, hasPhysicalItems, isRegisteredC
               data-action="select-delivery-method"
             />
             <span class="delivery-method__content">
-              <span class="delivery-method__label">${method.label}</span>
+              <span class="delivery-method__text">
+                <span class="delivery-method__label">${method.label}</span>
+                <span class="delivery-method__desc">${DELIVERY_METHOD_DESCRIPTIONS[method.value]}</span>
+              </span>
               <span class="delivery-method__fee" data-delivery-method-fee="${method.value}">${fee === 0 ? "FREE" : `R${fee.toFixed(2)}`}</span>
             </span>
           </label>
@@ -189,17 +210,22 @@ function renderDeliveryMethods(physicalSubtotal, hasPhysicalItems, isRegisteredC
 // reveals and requires this the moment the customer picks Collection.
 function renderCollectionCityField() {
   return `
-    <div class="form-field form-field--full" data-collection-fields hidden>
-      <label class="form-field__label" for="collectionCity">
-        Collection Location <span class="form-field__required" aria-hidden="true">*</span>
-      </label>
-      <select id="collectionCity" name="collectionCity" class="form-field__input">
-        <option value="">Select a location</option>
-        ${COLLECTION_CITIES.map((city) => `<option value="${city}">${city}</option>`).join("")}
-      </select>
+    <fieldset class="form-field form-field--full collection-cities" data-collection-fields data-field-group="collectionCity" hidden>
+      <legend class="form-field__label">
+        Collection location <span class="form-field__required" aria-hidden="true">*</span>
+      </legend>
+      <div class="collection-cities__options">
+        ${COLLECTION_CITIES.map(
+          (city) => `
+          <label class="collection-city">
+            <input type="radio" name="collectionCity" value="${city}" class="collection-city__radio" />
+            <span>${city}</span>
+          </label>`
+        ).join("")}
+      </div>
       <span class="form-field__error" data-error-for="collectionCity"></span>
-      <p class="form-field__hint">Collection by arrangement. We'll be in touch to confirm details.</p>
-    </div>
+      <p class="form-field__hint">Collection is free and by arrangement. Once your order is ready, we'll contact you by email or phone to agree a collection time and place.</p>
+    </fieldset>
   `;
 }
 
@@ -231,7 +257,7 @@ function renderPaymentTrustPanel() {
 function renderPaymentMethods() {
   return `
     <fieldset class="payment-methods" data-field-group="paymentMethod">
-      <legend class="checkout-section__label">Payment Method <span class="form-field__required" aria-hidden="true">*</span></legend>
+      <legend class="checkout-section__label">3. Payment <span class="form-field__required" aria-hidden="true">*</span></legend>
       ${PAYMENT_METHODS.map(
         (method) => `
           <label class="payment-method ${method.disabled ? "payment-method--disabled" : ""}">
@@ -269,27 +295,14 @@ function renderPaymentMethods() {
 // and PayFast exist as payment methods; there is no Cash/Card on
 // Delivery option to mention. Delivery is still arranged manually, and
 // real-time courier tracking doesn't exist yet either way.
+// Milestone 205 checkout simplification: the payment-method
+// descriptions already explain PayFast and Bank Transfer, so this only
+// keeps what they don't say.
 function renderDemoNotice() {
   return `
-    <div class="demo-notice">
-      <span class="demo-notice__icon" aria-hidden="true">&#8505;</span>
-      <div>
-        <strong>Your order is placed with our team, not shipped automatically.</strong>
-        <p>
-          Bank Transfer places a real order with no online charge taken
-          — payment happens by manual bank transfer. If PayFast is
-          available and selected, you'll be redirected to PayFast's own
-          payment page to complete a real payment.
-        </p>
-        <p>
-          Delivery is arranged after your order is confirmed — choose
-          your preferred option below. Seasonedz Group will confirm
-          your order and arrange delivery or collection; tracking
-          details are shared once a courier order has been packed and
-          booked.
-        </p>
-        ${renderContactSupportNote("Need help with your order?")}
-      </div>
+    <div class="checkout-help">
+      <p>We confirm every order personally and share tracking details once a courier order is booked.</p>
+      ${renderContactSupportNote("Need help with your order?")}
     </div>
   `;
 }
@@ -354,7 +367,8 @@ export async function renderCheckoutPage() {
   // Version 7, Milestone 129: never blocks or delays checkout on a
   // slow/failed lookup beyond this one awaited call — a guest sees
   // exactly the same page either way, just without prefilled fields.
-  const customer = await getLoggedInCustomerSafely();
+  const [customer, liveFees] = await Promise.all([getLoggedInCustomerSafely(), getDeliveryFeesSafely()]);
+  const rates = { courierLockerFee: liveFees.lockerFee, courierDoorFee: liveFees.doorFee, freeDeliveryThreshold: liveFees.threshold };
   // Version 7, Milestone 180, Part A: derived from this exact same
   // lookup — never a second, separately-guessable check. A failed/slow
   // lookup above already resolves `customer` to null, so this
@@ -450,7 +464,7 @@ export async function renderCheckoutPage() {
     <section class="stub-page container checkout-page">
       <h1 class="stub-page__title">Checkout</h1>
       <p class="stub-page__text">
-        Enter your delivery details below to place your order. No account needed.
+        Three quick steps. No account needed.
       </p>
 
       ${renderAccountNote(customer)}
@@ -475,39 +489,32 @@ export async function renderCheckoutPage() {
           data-preorder-excluded-product-ids="${preorderPreview.qualifies ? preorderEligibleProductIds.join(",") : ""}"
           data-coupon-code=""
           data-coupon-discount-total="0"
+          data-locker-fee="${rates.courierLockerFee}"
+          data-door-fee="${rates.courierDoorFee}"
+          data-free-delivery-threshold="${rates.freeDeliveryThreshold}"
         >
           <div class="checkout-section">
-            <h2 class="checkout-section__label">Delivery Details</h2>
-            <div class="form-grid">
-              ${renderField({ id: "firstName", label: "First Name", placeholder: "Thandiwe", value: customer?.firstName || "" })}
-              ${renderField({ id: "lastName", label: "Last Name", placeholder: "Nkosi", value: customer?.lastName || "" })}
-              ${renderField({ id: "email", label: "Email Address", type: "email", placeholder: "you@example.com", value: customer?.email || "" })}
-              ${renderField({ id: "phone", label: "Phone Number", type: "tel", placeholder: "082 123 4567", value: customer?.phone || "" })}
-            </div>
-          </div>
+            ${renderDeliveryMethods(physicalSubtotal, composition.hasPhysical, isRegisteredCustomer, rates)}
 
-          <div class="checkout-section">
-            ${renderDeliveryMethods(physicalSubtotal, composition.hasPhysical, isRegisteredCustomer)}
-          </div>
+            ${renderCollectionCityField()}
 
-          <div class="checkout-section">
             <div class="form-grid" data-delivery-address-fields hidden>
               <p class="form-field--full form-field__hint" data-locker-area-note hidden>
                 We don't yet have live locker selection online. Tell us your city and province and we'll arrange the nearest Courier Guy locker to you, then confirm it with you before dispatch.
               </p>
 
               <div data-address-full-only hidden>
-                ${renderField({ id: "street", label: "Street Address", span: "form-field--full", placeholder: "12 Colouring Lane", required: false })}
-                ${renderField({ id: "suburb", label: "Suburb", placeholder: "Sunnyside", required: false })}
+                ${renderField({ id: "street", label: "Street address", span: "form-field--full", placeholder: "12 Colouring Lane, Unit 4", required: false, conditional: true, autocomplete: "street-address" })}
+                ${renderField({ id: "suburb", label: "Suburb", placeholder: "Sunnyside", required: false, conditional: true, autocomplete: "address-level3" })}
               </div>
 
-              ${renderField({ id: "city", label: "City", placeholder: "Pretoria", required: false })}
+              ${renderField({ id: "city", label: "City or town", placeholder: "Pretoria", required: false, conditional: true, autocomplete: "address-level2" })}
 
               <div class="form-field">
                 <label class="form-field__label" for="province">
                   Province <span class="form-field__required" aria-hidden="true">*</span>
                 </label>
-                <select id="province" name="province" class="form-field__input">
+                <select id="province" name="province" class="form-field__input" autocomplete="address-level1">
                   <option value="">Select a province</option>
                   ${PROVINCES.map((province) => `<option value="${province}">${province}</option>`).join("")}
                 </select>
@@ -515,7 +522,7 @@ export async function renderCheckoutPage() {
               </div>
 
               <div data-address-full-only hidden>
-                ${renderField({ id: "postalCode", label: "Postal Code", placeholder: "0001", required: false })}
+                ${renderField({ id: "postalCode", label: "Postal code", placeholder: "0001", required: false, conditional: true, autocomplete: "postal-code", inputmode: "numeric" })}
               </div>
 
               <div class="form-field form-field--full">
@@ -531,19 +538,29 @@ export async function renderCheckoutPage() {
                 ></textarea>
               </div>
             </div>
-
-            ${renderCollectionCityField()}
           </div>
+
+          <fieldset class="checkout-section checkout-details">
+            <legend class="checkout-section__label">2. Your details</legend>
+            <div class="form-grid">
+              ${renderField({ id: "firstName", label: "First name", placeholder: "Thandiwe", value: customer?.firstName || "", autocomplete: "given-name" })}
+              ${renderField({ id: "lastName", label: "Last name", placeholder: "Nkosi", value: customer?.lastName || "", autocomplete: "family-name" })}
+              ${renderField({ id: "email", label: "Email address", type: "email", placeholder: "you@example.com", value: customer?.email || "", autocomplete: "email", inputmode: "email", hint: "For your order confirmation." })}
+              ${renderField({ id: "phone", label: "Phone number", type: "tel", placeholder: "082 123 4567", value: customer?.phone || "", autocomplete: "tel", inputmode: "tel", hint: "So we can reach you about collection or delivery." })}
+            </div>
+          </fieldset>
 
           <div class="checkout-section">
             ${renderPaymentMethods()}
           </div>
 
-          ${renderDemoNotice()}
+          <div class="form-banner form-banner--error" data-checkout-banner hidden role="alert"></div>
 
-          <div class="form-banner form-banner--error" data-checkout-banner hidden></div>
+          <p class="checkout-form__total" aria-live="polite">Order total: <strong data-checkout-total>${deliveryFee === null ? "select a delivery option" : `R${(subtotal + giftWrapTotal + deliveryFee - discountTotal).toFixed(2)}`}</strong></p>
 
           <button type="submit" class="btn btn--primary btn--block" data-checkout-submit ${hasUnavailableItems ? "disabled" : ""}>Place Order</button>
+
+          ${renderDemoNotice()}
         </form>
 
         ${renderOrderSummary({

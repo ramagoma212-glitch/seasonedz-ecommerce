@@ -23,7 +23,7 @@ import {
   getCartItemCount,
 } from "./cart.js";
 import { toggleWishlist, removeFromWishlist, clearWishlist, getWishlistCount, getWishlist } from "./wishlist.js";
-import { initializeAnalytics, trackAddToCart, trackRemoveFromCart } from "./analytics.js";
+import { initializeAnalytics, trackAddToCart, trackRemoveFromCart, trackAddShippingInfo, trackAddPaymentInfo, trackCheckoutValidationError, trackPaymentInitiationFailed } from "./analytics.js";
 import { findVariantForSelection, isValueSelectable, buildVariantLabel } from "./variantSelector.js";
 import { resolveGalleryImages, buildGalleryInner } from "./productGallery.js";
 import { SOUTH_AFRICAN_LANGUAGES } from "./southAfricanLanguages.js";
@@ -1250,6 +1250,15 @@ function setupCheckoutForm() {
     const form = event.target.closest("#checkout-form");
     if (!form || event.target.name !== "paymentMethod") return;
     clearFieldError(form, "paymentMethod");
+    const submitButton = form.querySelector("[data-checkout-submit]");
+    if (submitButton) submitButton.textContent = event.target.value === "payfast" ? "Continue to PayFast" : "Place Order";
+    trackAddPaymentInfo(event.target.value);
+  });
+
+  document.addEventListener("change", (event) => {
+    const form = event.target.closest("#checkout-form");
+    if (!form || event.target.name !== "collectionCity") return;
+    clearFieldError(form, "collectionCity");
   });
 
   document.addEventListener("change", (event) => {
@@ -1257,6 +1266,7 @@ function setupCheckoutForm() {
     if (!form || event.target.name !== "deliveryMethod") return;
     clearFieldError(form, "deliveryMethod");
     updateCheckoutDeliveryMethodUI(form, event.target.value);
+    trackAddShippingInfo(event.target.value);
   });
 
   // Version 7, Milestone 174C, brief section 31: captures a checkout-
@@ -1332,8 +1342,9 @@ function updateCheckoutDeliveryMethodUI(form, method) {
 
   if (collectionFields) {
     collectionFields.hidden = method !== "COLLECTION";
-    const cityField = collectionFields.querySelector("[name=collectionCity]");
-    if (cityField) cityField.required = method === "COLLECTION";
+    collectionFields.querySelectorAll("[name=collectionCity]").forEach((cityField) => {
+      cityField.required = method === "COLLECTION";
+    });
     if (method !== "COLLECTION") clearFieldError(form, "collectionCity");
   }
 
@@ -1372,9 +1383,13 @@ function updateCheckoutDeliveryMethodUI(form, method) {
     if (!hasPhysicalItems) return 0;
     if (candidateMethod !== "COURIER_LOCKER" && candidateMethod !== "COURIER_DOOR") return 0;
     if (couponGrantsFreeDelivery) return 0;
-    const qualifiesForFree = physicalSubtotal >= FREE_DELIVERY_THRESHOLD;
+    // Live admin-configured rates, rendered onto the form by checkoutPage.js.
+    const threshold = parseFloat(form.dataset.freeDeliveryThreshold ?? FREE_DELIVERY_THRESHOLD);
+    const qualifiesForFree = physicalSubtotal >= threshold;
     if (qualifiesForFree) return 0;
-    return candidateMethod === "COURIER_LOCKER" ? COURIER_LOCKER_FEE : COURIER_DOOR_FEE;
+    return candidateMethod === "COURIER_LOCKER"
+      ? parseFloat(form.dataset.lockerFee ?? COURIER_LOCKER_FEE)
+      : parseFloat(form.dataset.doorFee ?? COURIER_DOOR_FEE);
   };
 
   const deliveryFee = feeForMethod(method);
@@ -1407,6 +1422,7 @@ function updateCheckoutDeliveryMethodUI(form, method) {
 
   const totalEl = summary.querySelector("[data-order-summary-total-value]");
   if (totalEl) totalEl.textContent = `R${(subtotal + giftWrapTotal + deliveryFee - discountTotal).toFixed(2)}`;
+  syncCheckoutFormTotal(form);
 
   const noteEl = summary.querySelector("[data-order-summary-delivery-note]");
   if (noteEl) {
@@ -1428,6 +1444,15 @@ function updateCheckoutDeliveryMethodUI(form, method) {
 // exactly from order.service.ts's real createOrder() logic): whenever a
 // coupon is currently applied, the referral preview amount is simply not
 // used, never added on top.
+// Mirrors the order summary's total next to the submit button, so a
+// mobile customer sees what they will pay without scrolling past it.
+function syncCheckoutFormTotal(form) {
+  const target = form.querySelector("[data-checkout-total]");
+  const source = document.querySelector(".order-summary [data-order-summary-total-value]");
+  if (!target || !source || !form.querySelector('input[name="deliveryMethod"]:checked')) return;
+  target.textContent = source.textContent;
+}
+
 function refreshCheckoutDiscountDisplay(form) {
   const subtotal = parseFloat(form.dataset.subtotal || "0");
   const giftWrapTotal = parseFloat(form.dataset.giftWrapTotal || "0");
@@ -1455,6 +1480,7 @@ function refreshCheckoutDiscountDisplay(form) {
 
   const totalEl = summary.querySelector("[data-order-summary-total-value]");
   if (totalEl) totalEl.textContent = `R${(subtotal + giftWrapTotal + deliveryFee - discountTotal).toFixed(2)}`;
+  syncCheckoutFormTotal(form);
 }
 
 // Milestone 197, Part 7/9: mirrors order.service.ts's own
@@ -1533,6 +1559,8 @@ async function handleCouponApply(applyForm) {
     refreshCheckoutDiscountDisplay(checkoutForm);
 
     applyForm.hidden = true;
+    const couponToggle = applyForm.closest("[data-coupon-toggle]");
+    if (couponToggle) couponToggle.hidden = true;
     const appliedBlock = document.querySelector("[data-coupon-applied-block]");
     if (appliedBlock) {
       appliedBlock.hidden = false;
@@ -1583,6 +1611,8 @@ function handleCouponRemove() {
   const applyForm = document.querySelector("[data-coupon-apply-form]");
   if (applyForm) {
     applyForm.hidden = false;
+    const couponToggle = applyForm.closest("[data-coupon-toggle]");
+    if (couponToggle) couponToggle.hidden = false;
     const codeInput = applyForm.querySelector("#couponCodeInput");
     if (codeInput) codeInput.value = "";
   }
@@ -1632,10 +1662,10 @@ function showCheckoutErrors(form, errors) {
 }
 
 function focusFirstCheckoutError(form) {
-  const firstErrorEl = form.querySelector(".form-field__input.has-error, .payment-methods.has-error, .delivery-methods.has-error");
+  const firstErrorEl = form.querySelector(".form-field__input.has-error, .payment-methods.has-error, .delivery-methods.has-error, .collection-cities.has-error");
   if (!firstErrorEl) return;
 
-  const focusTarget = firstErrorEl.matches(".payment-methods, .delivery-methods")
+  const focusTarget = firstErrorEl.matches(".payment-methods, .delivery-methods, .collection-cities")
     ? firstErrorEl.querySelector("input[type=radio]")
     : firstErrorEl;
 
@@ -1716,6 +1746,7 @@ async function handleCheckoutSubmit(form) {
   if (!isValid) {
     showCheckoutErrors(form, errors);
     focusFirstCheckoutError(form);
+    trackCheckoutValidationError(Object.keys(errors), data.deliveryMethod);
     return;
   }
 
@@ -1820,6 +1851,7 @@ async function redirectToPayfast(orderNumber, form) {
   try {
     await retryPayfastPayment(orderNumber, "checkout");
   } catch (error) {
+    trackPaymentInitiationFailed(error instanceof ApiError ? error.status : null);
     const message =
       error instanceof ApiError
         ? error.message

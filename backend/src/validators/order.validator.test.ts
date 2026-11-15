@@ -125,6 +125,20 @@ test("COLLECTION with a valid city is accepted, deliveryAddress is null in outpu
   assert.equal(result.value?.collectionCity, "Pretoria");
 });
 
+test("COLLECTION with no deliveryAddress key at all is accepted (the minimal collection request)", () => {
+  const { deliveryAddress: _omit, ...withoutAddress } = baseBody({ deliveryMethod: "COLLECTION", collectionCity: "Pretoria" });
+  void _omit;
+  const result = validateOrderRequest(withoutAddress);
+  assert.equal(result.isValid, true);
+  assert.equal(result.value?.deliveryAddress, null);
+});
+
+test("COLLECTION drops a stale full address left over from a previously chosen method", () => {
+  const result = validateOrderRequest(baseBody({ deliveryMethod: "COLLECTION", collectionCity: "Pretoria", deliveryAddress: VALID_ADDRESS }));
+  assert.equal(result.isValid, true);
+  assert.equal(result.value?.deliveryAddress, null);
+});
+
 test("COLLECTION accepts the other approved city too (Thohoyandou)", () => {
   const result = validateOrderRequest(baseBody({ deliveryMethod: "COLLECTION", collectionCity: "Thohoyandou", deliveryAddress: {} }));
   assert.equal(result.isValid, true);

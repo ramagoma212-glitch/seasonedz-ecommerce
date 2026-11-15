@@ -297,13 +297,11 @@ test.describe("Checkout: three delivery methods", () => {
     const collectionFields = page.locator("[data-collection-fields]");
     await expect(collectionFields).toBeVisible();
 
-    const citySelect = collectionFields.locator("select#collectionCity");
-    const options = await citySelect.locator("option").allTextContents();
-    expect(options).toContain("Pretoria");
-    expect(options).toContain("Thohoyandou");
+    const cityRadios = collectionFields.locator('input[name="collectionCity"]');
+    expect(await cityRadios.evaluateAll((els) => els.map((el) => el.value))).toEqual(["Pretoria", "Thohoyandou"]);
 
-    await citySelect.selectOption("Pretoria");
-    await expect(citySelect).toHaveValue("Pretoria");
+    await collectionFields.locator('input[value="Pretoria"]').check();
+    await expect(collectionFields.locator('input[value="Pretoria"]')).toBeChecked();
   });
 
   // Version 7, Milestone 168C.1: no real Courier Guy locker-picker

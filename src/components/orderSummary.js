@@ -125,13 +125,16 @@ export function getDeliveryNote(
 // enhancement has somewhere correct to plug in.
 function renderCouponBlock(couponCode) {
   return `
-    <form class="order-summary__coupon" data-coupon-apply-form novalidate ${couponCode ? "hidden" : ""}>
-      <label class="form-field__label" for="couponCodeInput">Have a coupon?</label>
-      <div class="order-summary__coupon-row">
-        <input type="text" id="couponCodeInput" class="form-field__input" placeholder="Enter code" maxlength="32" autocomplete="off" />
-        <button type="submit" class="btn btn--secondary btn--sm">Apply</button>
-      </div>
-    </form>
+    <details class="order-summary__coupon-toggle" data-coupon-toggle ${couponCode ? "hidden" : ""}>
+      <summary>Have a discount code?</summary>
+      <form class="order-summary__coupon" data-coupon-apply-form novalidate ${couponCode ? "hidden" : ""}>
+        <label class="form-field__label" for="couponCodeInput">Discount code</label>
+        <div class="order-summary__coupon-row">
+          <input type="text" id="couponCodeInput" class="form-field__input" placeholder="Enter code" maxlength="32" autocomplete="off" autocapitalize="characters" />
+          <button type="submit" class="btn btn--secondary btn--sm">Apply</button>
+        </div>
+      </form>
+    </details>
     <div class="order-summary__coupon" data-coupon-applied-block ${couponCode ? "" : "hidden"}>
       <span class="order-summary__coupon-applied">
         Coupon <strong data-coupon-applied-code>${escapeHtml(couponCode || "")}</strong> applied

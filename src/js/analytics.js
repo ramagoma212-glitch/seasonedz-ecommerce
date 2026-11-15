@@ -340,6 +340,27 @@ export function trackBeginCheckout(items, value) {
   });
 }
 
+// Checkout funnel steps. These carry only fixed option values, field
+// NAMES and HTTP status codes, never anything the customer typed.
+export function trackAddShippingInfo(deliveryMethod) {
+  sendEvent("add_shipping_info", { currency: CURRENCY, shipping_tier: String(deliveryMethod || "") });
+}
+
+export function trackAddPaymentInfo(paymentMethod) {
+  sendEvent("add_payment_info", { currency: CURRENCY, payment_type: String(paymentMethod || "") });
+}
+
+export function trackCheckoutValidationError(fieldNames, deliveryMethod) {
+  sendEvent("checkout_validation_error", {
+    error_fields: (fieldNames || []).slice().sort().join(","),
+    shipping_tier: String(deliveryMethod || "none"),
+  });
+}
+
+export function trackPaymentInitiationFailed(status) {
+  sendEvent("payment_initiation_failed", { payment_type: "payfast", error_status: status ? String(status) : "network" });
+}
+
 // Part J — the most important event. `order` is always the real,
 // backend-authoritative Order (OrderOutput from GET /api/orders/:id),
 // never a client-side cart/checkout snapshot — order.total is the

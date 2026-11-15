@@ -4,6 +4,11 @@
 // (stockAndDelivery.spec.js, adminAffiliateProducts.spec.js).
 import { test, expect } from "@playwright/test";
 
+async function openCouponInput(page) {
+  const toggle = page.locator("[data-coupon-toggle]");
+  if (!(await toggle.evaluate((el) => el.open))) await toggle.locator("summary").click();
+}
+
 function envelope(data) {
   return JSON.stringify({ success: true, message: "OK", data });
 }
@@ -223,6 +228,7 @@ test.describe("Checkout: applying a free-delivery coupon (Milestone 197.1)", () 
       route.fulfill({ status: 200, contentType: "application/json", body: envelope({ valid: true, message: "Coupon applied.", code: "FESTIVECUP", discountAmount: 30, freeDelivery: true }) })
     );
 
+    await openCouponInput(page);
     await page.locator("#couponCodeInput").fill("FESTIVECUP");
     await page.locator('[data-coupon-apply-form] button[type="submit"]').click();
 
@@ -239,6 +245,7 @@ test.describe("Checkout: applying a free-delivery coupon (Milestone 197.1)", () 
     await page.route("**/api/coupons/preview", (route) =>
       route.fulfill({ status: 200, contentType: "application/json", body: envelope({ valid: true, message: "Coupon applied.", code: "FESTIVECUP", discountAmount: 30, freeDelivery: true }) })
     );
+    await openCouponInput(page);
     await page.locator("#couponCodeInput").fill("FESTIVECUP");
     await page.locator('[data-coupon-apply-form] button[type="submit"]').click();
     await expect(page.locator(".order-summary__row", { hasText: "Courier Guy Door to Door" }).getByText("FREE")).toBeVisible();
@@ -257,6 +264,7 @@ test.describe("Checkout: applying a free-delivery coupon (Milestone 197.1)", () 
     await page.route("**/api/coupons/preview", (route) =>
       route.fulfill({ status: 200, contentType: "application/json", body: envelope({ valid: true, message: "Coupon applied.", code: "WELCOME10", discountAmount: 30, freeDelivery: false }) })
     );
+    await openCouponInput(page);
     await page.locator("#couponCodeInput").fill("WELCOME10");
     await page.locator('[data-coupon-apply-form] button[type="submit"]').click();
 
@@ -272,6 +280,7 @@ test.describe("Checkout: applying a free-delivery coupon (Milestone 197.1)", () 
     await page.route("**/api/coupons/preview", (route) =>
       route.fulfill({ status: 200, contentType: "application/json", body: envelope({ valid: false, message: "Coupon code not found.", code: "NOTREAL", discountAmount: 0, freeDelivery: false }) })
     );
+    await openCouponInput(page);
     await page.locator("#couponCodeInput").fill("NOTREAL");
     await page.locator('[data-coupon-apply-form] button[type="submit"]').click();
 
@@ -289,6 +298,7 @@ test.describe("Checkout: applying a free-delivery coupon (Milestone 197.1)", () 
         body: envelope({ valid: false, message: "This coupon is only valid for orders up to R200.00.", code: "FIRSTBUY", discountAmount: 0, freeDelivery: false }),
       })
     );
+    await openCouponInput(page);
     await page.locator("#couponCodeInput").fill("FIRSTBUY");
     await page.locator('[data-coupon-apply-form] button[type="submit"]').click();
 
@@ -306,6 +316,7 @@ test.describe("Checkout: applying a free-delivery coupon (Milestone 197.1)", () 
     await page.route("**/api/coupons/preview", (route) =>
       route.fulfill({ status: 200, contentType: "application/json", body: envelope({ valid: true, message: "Coupon applied.", code: "FESTIVECUP", discountAmount: 30, freeDelivery: true }) })
     );
+    await openCouponInput(page);
     await page.locator("#couponCodeInput").fill("FESTIVECUP");
     await page.locator('[data-coupon-apply-form] button[type="submit"]').click();
 
@@ -336,6 +347,7 @@ test.describe("Checkout: the coupon preview request uses the real product identi
       capturedBody = route.request().postDataJSON();
       return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ valid: true, message: "Coupon applied.", code: "FESTIVECUP", discountAmount: 30, freeDelivery: false }) });
     });
+    await openCouponInput(page);
     await page.locator("#couponCodeInput").fill("FESTIVECUP");
     await page.locator('[data-coupon-apply-form] button[type="submit"]').click();
 
