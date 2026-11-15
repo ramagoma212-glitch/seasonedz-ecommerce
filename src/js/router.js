@@ -229,7 +229,7 @@ const routeDefs = [
   { pattern: "/wishlist", render: renderWishlistPage, title: "Your Wishlist", noindex: true },
   { pattern: "/checkout", render: renderCheckoutPage, title: "Checkout", noindex: true },
   { pattern: "/order-confirmation", render: renderOrderConfirmation, title: "Order Confirmation", noindex: true },
-  { pattern: "/payment-success", render: renderPaymentSuccess, title: "Payment Successful", noindex: true },
+  { pattern: "/payment-success", render: renderPaymentSuccess, title: "Payment Status", noindex: true },
   { pattern: "/payment-cancelled", render: renderPaymentCancelled, title: "Payment Cancelled", noindex: true },
   { pattern: "/payment-failed", render: renderPaymentFailed, title: "Payment Failed", noindex: true },
   { pattern: "/track-order", render: renderTrackOrder, title: "Track Your Order", noindex: true },

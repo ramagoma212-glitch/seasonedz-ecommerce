@@ -179,7 +179,9 @@ function paymentInstructions(paymentMethod: string, paymentStatus: string): stri
     case "BANK_TRANSFER":
       return "Seasonedz Group will confirm payment details and next steps with you directly.";
     case "PAYFAST":
-      return "Your PayFast payment is being processed. We'll email you again as soon as it's confirmed.";
+      // Sent at order creation, before the customer has paid. Only the
+      // verified ITN sends the real payment confirmation email.
+      return "This order is not paid yet. If you completed payment on PayFast, you'll receive a separate payment confirmation email once PayFast confirms it, usually within a few minutes. If you did not finish paying, you have not been charged. Contact us and we'll help you complete your order.";
     case "CASH_ON_DELIVERY":
       return "You'll pay by cash or card when your order is delivered.";
     default:

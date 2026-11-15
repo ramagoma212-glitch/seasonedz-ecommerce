@@ -146,3 +146,10 @@ test("spot check: key rewritten sentences read naturally and completely", () => 
   const reviewReminder = templates.renderProductReviewRequestEmail(REVIEW_REMINDER_DATA);
   assert.match(reviewReminder.subject, /A Quick Reminder: How Was Your Seasonedz Order/);
 });
+
+test("order-created email for an unpaid PayFast order never implies payment was received", () => {
+  const { body } = templates.renderOrderCreatedEmail({ ...ORDER_DATA, paymentStatus: "PENDING" });
+  assert.match(body, /This order is not paid yet\./);
+  assert.match(body, /separate payment confirmation email once PayFast confirms it/);
+  assert.doesNotMatch(body, /payment is being processed|payment (has been )?(received|confirmed|successful)/i);
+});
