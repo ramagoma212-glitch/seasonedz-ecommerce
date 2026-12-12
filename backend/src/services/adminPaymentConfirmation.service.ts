@@ -49,6 +49,7 @@ import { prisma } from "../config/prisma.js";
 import type { SafeAdminProfile } from "./adminAuth.service.js";
 import { scheduleProductReviewRequestForDigitalOrder } from "./productReviewRequest.service.js";
 import { consumePreorderDiscountRedemption } from "./preorderDiscountRedemption.service.js";
+import { prepareFulfilmentForPaidOrder } from "./courierGuy.service.js";
 
 export class ManualPaymentConfirmationError extends Error {
   statusCode: number;
@@ -187,6 +188,7 @@ export async function confirmManualPayment(orderNumber: string, admin: SafeAdmin
   // of the delivery-based one, since a genuinely mixed order is always
   // rejected by the function's own hasPhysicalItems check.
   void scheduleProductReviewRequestForDigitalOrder(result.orderNumber, result.paidAt).catch(() => {});
+  void prepareFulfilmentForPaidOrder(result.orderNumber).catch(() => {});
 
   return result;
 }

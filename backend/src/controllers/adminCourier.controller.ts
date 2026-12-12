@@ -1,109 +1,241 @@
-// Version 7, Milestone 108: admin-only Courier Guy RATE QUOTE. Mounted
-// behind requireAdminAuth at the router level (adminDashboard.routes.ts),
-// so req.adminUser is always set by the time this handler runs — still
-// checked explicitly below rather than asserted, same defensive
-// convention as adminShipping.controller.ts, so a missing admin
-// produces a clean 401 instead of a runtime crash if that guarantee is
-// ever violated by a future change.
-//
-// This handler never mutates anything — no Order/Shipping/Payment row
-// is read for writing anywhere in this file or in courierGuy.service.ts.
-// It only calls out to Courier Guy's /rates endpoint and relays a
-// normalised quote back to the admin.
+// Admin courier and fulfilment endpoints (Milestones 108, 112, 206).
+// Every route here sits behind requireAdminAuth; chargeable actions
+// re-check the admin's permission inside the service as well.
 
 import type { NextFunction, Request, Response } from "express";
+import type { UserRole } from "@prisma/client";
 import { sendError, sendSuccess } from "../utils/apiResponse.js";
-import { CourierQuoteError, getCourierQuote, CourierBookingError, bookCourierShipment } from "../services/courierGuy.service.js";
+import {
+  CourierBookingError,
+  CourierLockerError,
+  CourierQuoteError,
+  bookCourierShipment,
+  getCourierQuote,
+  getCourierWaybill,
+  searchCourierLockers,
+} from "../services/courierGuy.service.js";
+import {
+  FulfilmentError,
+  getCourierCostReport,
+  getCourierIntegrationStatus,
+  markReadyForCollection,
+  recordParcelAndPacking,
+  reconcileUncertainBooking,
+  setOrderLocker,
+} from "../services/courierFulfilment.service.js";
+import { ProductMeasurementError, listProductMeasurements, updateProductMeasurements, updateVariantMeasurements } from "../services/productMeasurements.service.js";
+import {
+  CourierSettingsError,
+  createPackagingProfile,
+  getCourierSettings,
+  listPackagingProfiles,
+  updateCourierSettings,
+  updatePackagingProfile,
+  type CourierEventActor,
+} from "../services/courierSettings.service.js";
 
-// Same shape used by payment.controller.ts for order number validation
-// (e.g. "SG-2026-A1B2") — reused here so an obviously malformed order
-// number gets a 400 rather than a 404 that looks like "maybe it just
-// doesn't exist yet".
 const ORDER_NUMBER_PATTERN = /^SG-\d{4}-[A-Z0-9]{4}$/i;
 
-export async function getCourierQuoteHandler(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    if (!req.adminUser) {
-      sendError(res, { message: "Authentication required.", statusCode: 401 });
-      return;
-    }
+type KnownError = CourierQuoteError | CourierBookingError | CourierLockerError | FulfilmentError | CourierSettingsError | ProductMeasurementError;
 
-    const { orderNumber } = req.params;
-    if (!orderNumber || !ORDER_NUMBER_PATTERN.test(orderNumber)) {
-      sendError(res, {
-        message: "Validation failed",
-        errors: [{ field: "orderNumber", message: 'Order number format is invalid. Expected format: "SG-2026-A1B2".' }],
-        statusCode: 400,
-      });
-      return;
-    }
-
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const result = await getCourierQuote(orderNumber.toUpperCase(), {
-      parcel: {
-        weightKg: body.weightKg,
-        lengthCm: body.lengthCm,
-        widthCm: body.widthCm,
-        heightCm: body.heightCm,
-        declaredValue: body.declaredValue,
-      },
-    });
-
-    sendSuccess(res, { message: "Courier quote retrieved successfully", data: result });
-  } catch (error) {
-    if (error instanceof CourierQuoteError) {
-      sendError(res, { message: error.message, statusCode: error.statusCode });
-      return;
-    }
-    next(error);
-  }
+function isKnownError(error: unknown): error is KnownError {
+  return (
+    error instanceof CourierQuoteError ||
+    error instanceof CourierBookingError ||
+    error instanceof CourierLockerError ||
+    error instanceof FulfilmentError ||
+    error instanceof CourierSettingsError ||
+    error instanceof ProductMeasurementError
+  );
 }
 
-// Version 7, Milestone 112: admin-only Courier Guy BOOKING. Same
-// defensive req.adminUser check as getCourierQuoteHandler above — see
-// that handler's own comment. courierGuy.service.ts's
-// bookCourierShipment() fails closed (503) if either
-// COURIER_GUY_ENABLED or COURIER_GUY_BOOKING_ENABLED is false, before
-// this handler's own error-mapping ever needs to distinguish why.
-export async function bookCourierShipmentHandler(req: Request, res: Response, next: NextFunction): Promise<void> {
-  try {
-    if (!req.adminUser) {
-      sendError(res, { message: "Authentication required.", statusCode: 401 });
-      return;
-    }
-
-    const { orderNumber } = req.params;
-    if (!orderNumber || !ORDER_NUMBER_PATTERN.test(orderNumber)) {
-      sendError(res, {
-        message: "Validation failed",
-        errors: [{ field: "orderNumber", message: 'Order number format is invalid. Expected format: "SG-2026-A1B2".' }],
-        statusCode: 400,
-      });
-      return;
-    }
-
-    const body = (req.body ?? {}) as Record<string, unknown>;
-    const result = await bookCourierShipment(orderNumber.toUpperCase(), {
-      parcel: {
-        weightKg: body.weightKg,
-        lengthCm: body.lengthCm,
-        widthCm: body.widthCm,
-        heightCm: body.heightCm,
-        declaredValue: body.declaredValue,
-      },
-      serviceLevelCode: body.serviceLevelCode,
-      serviceLevelId: body.serviceLevelId,
-      paymentConfirmed: body.paymentConfirmed,
-      specialInstructionsCollection: body.specialInstructionsCollection,
-      specialInstructionsDelivery: body.specialInstructionsDelivery,
-    });
-
-    sendSuccess(res, { message: "Courier shipment booked successfully", data: result });
-  } catch (error) {
-    if (error instanceof CourierBookingError) {
-      sendError(res, { message: error.message, statusCode: error.statusCode });
-      return;
-    }
-    next(error);
-  }
+function actorFrom(req: Request): CourierEventActor | null {
+  if (!req.adminUser) return null;
+  return { adminUserId: req.adminUser.id, email: req.adminUser.email, role: req.adminUser.role as UserRole };
 }
+
+function orderNumberFrom(req: Request, res: Response): string | null {
+  const { orderNumber } = req.params;
+  if (!orderNumber || !ORDER_NUMBER_PATTERN.test(orderNumber)) {
+    sendError(res, {
+      message: "Validation failed",
+      errors: [{ field: "orderNumber", message: 'Order number format is invalid. Expected format: "SG-2026-A1B2".' }],
+      statusCode: 400,
+    });
+    return null;
+  }
+  return orderNumber.toUpperCase();
+}
+
+function body(req: Request): Record<string, unknown> {
+  return (req.body ?? {}) as Record<string, unknown>;
+}
+
+// Shared wrapper: auth check, known-error mapping, everything else to next().
+function handler(work: (req: Request, res: Response, actor: CourierEventActor) => Promise<void>) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      const actor = actorFrom(req);
+      if (!actor) {
+        sendError(res, { message: "Authentication required.", statusCode: 401 });
+        return;
+      }
+      await work(req, res, actor);
+    } catch (error) {
+      if (isKnownError(error)) {
+        const code = error instanceof CourierBookingError ? error.code : undefined;
+        sendError(res, { message: error.message, statusCode: error.statusCode, ...(code ? { errors: [{ field: "code", message: code }] } : {}) });
+        return;
+      }
+      next(error);
+    }
+  };
+}
+
+function requireAdminRole(actor: CourierEventActor, res: Response): boolean {
+  if (actor.role !== "ADMIN") {
+    sendError(res, { message: "Only an admin can change courier settings.", statusCode: 403 });
+    return false;
+  }
+  return true;
+}
+
+export const getCourierQuoteHandler = handler(async (req, res) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const result = await getCourierQuote(orderNumber, { declaredValue: body(req).declaredValue });
+  sendSuccess(res, { message: "Courier quote retrieved successfully", data: result });
+});
+
+export const bookCourierShipmentHandler = handler(async (req, res, actor) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const b = body(req);
+  const result = await bookCourierShipment(
+    orderNumber,
+    {
+      serviceLevelCode: b.serviceLevelCode,
+      serviceLevelId: b.serviceLevelId,
+      confirmOverCostLimit: b.confirmOverCostLimit,
+      specialInstructionsCollection: b.specialInstructionsCollection,
+      specialInstructionsDelivery: b.specialInstructionsDelivery,
+    },
+    actor
+  );
+  sendSuccess(res, { message: "Courier shipment booked successfully", data: result });
+});
+
+export const recordParcelHandler = handler(async (req, res, actor) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const result = await recordParcelAndPacking(orderNumber, body(req), actor);
+  sendSuccess(res, { message: result.packed ? "Parcel recorded and order confirmed packed." : "Parcel details saved.", data: result });
+});
+
+export const markReadyForCollectionHandler = handler(async (req, res, actor) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const result = await markReadyForCollection(orderNumber, actor);
+  sendSuccess(res, { message: "Order marked ready for collection. The customer has been emailed.", data: result });
+});
+
+export const reconcileBookingHandler = handler(async (req, res, actor) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const result = await reconcileUncertainBooking(orderNumber, body(req), actor);
+  sendSuccess(res, { message: "Booking attempt reconciled.", data: result });
+});
+
+export const setOrderLockerHandler = handler(async (req, res, actor) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const result = await setOrderLocker(orderNumber, body(req), actor);
+  sendSuccess(res, { message: "Locker saved for this order.", data: result });
+});
+
+export const adminLockerSearchHandler = handler(async (req, res) => {
+  const lockers = await searchCourierLockers(req.query.q);
+  sendSuccess(res, { message: "Lockers found", data: { lockers } });
+});
+
+export const courierWaybillHandler = handler(async (req, res, actor) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const waybill = await getCourierWaybill(orderNumber, actor);
+  if (waybill.kind === "url") {
+    sendSuccess(res, { message: "Waybill link retrieved", data: { url: waybill.url } });
+    return;
+  }
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", `inline; filename="waybill-${orderNumber}.pdf"`);
+  res.setHeader("Cache-Control", "no-store");
+  res.send(waybill.data);
+});
+
+export const getCourierSettingsHandler = handler(async (_req, res) => {
+  const [settings, packagingProfiles, status] = await Promise.all([getCourierSettings(), listPackagingProfiles(), getCourierIntegrationStatus()]);
+  sendSuccess(res, { message: "Courier settings retrieved", data: { settings, packagingProfiles, status } });
+});
+
+export const updateCourierSettingsHandler = handler(async (req, res, actor) => {
+  if (!requireAdminRole(actor, res)) return;
+  const settings = await updateCourierSettings(body(req), actor.adminUserId);
+  sendSuccess(res, { message: "Courier settings saved.", data: { settings } });
+});
+
+export const listPackagingProfilesHandler = handler(async (_req, res) => {
+  const profiles = await listPackagingProfiles({ activeOnly: true });
+  sendSuccess(res, { message: "Packaging profiles retrieved", data: { profiles } });
+});
+
+export const createPackagingProfileHandler = handler(async (req, res, actor) => {
+  if (!requireAdminRole(actor, res)) return;
+  const profile = await createPackagingProfile(body(req));
+  sendSuccess(res, { message: "Packaging profile created.", statusCode: 201, data: { profile } });
+});
+
+export const updatePackagingProfileHandler = handler(async (req, res, actor) => {
+  if (!requireAdminRole(actor, res)) return;
+  const id = typeof req.params.id === "string" ? req.params.id : "";
+  if (!/^[a-z0-9]{10,40}$/i.test(id)) {
+    sendError(res, { message: "Packaging profile not found.", statusCode: 404 });
+    return;
+  }
+  const profile = await updatePackagingProfile(id, body(req));
+  sendSuccess(res, { message: "Packaging profile saved.", data: { profile } });
+});
+
+export const courierCostReportHandler = handler(async (req, res) => {
+  const report = await getCourierCostReport(req.query.month);
+  sendSuccess(res, { message: "Courier cost report retrieved", data: report });
+});
+
+export const listProductMeasurementsHandler = handler(async (_req, res) => {
+  const products = await listProductMeasurements();
+  sendSuccess(res, { message: "Product measurements retrieved", data: { products } });
+});
+
+function idParam(req: Request, res: Response): string | null {
+  const id = typeof req.params.id === "string" ? req.params.id : "";
+  if (!/^[a-z0-9]{10,40}$/i.test(id)) {
+    sendError(res, { message: "Not found.", statusCode: 404 });
+    return null;
+  }
+  return id;
+}
+
+export const updateProductMeasurementsHandler = handler(async (req, res, actor) => {
+  if (!requireAdminRole(actor, res)) return;
+  const id = idParam(req, res);
+  if (!id) return;
+  const measurements = await updateProductMeasurements(id, body(req));
+  sendSuccess(res, { message: "Product measurements saved.", data: { measurements } });
+});
+
+export const updateVariantMeasurementsHandler = handler(async (req, res, actor) => {
+  if (!requireAdminRole(actor, res)) return;
+  const id = idParam(req, res);
+  if (!id) return;
+  const measurements = await updateVariantMeasurements(id, body(req));
+  sendSuccess(res, { message: "Variant measurements saved.", data: { measurements } });
+});

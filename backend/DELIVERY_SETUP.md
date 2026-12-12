@@ -364,3 +364,117 @@ genuine physical order that reaches Courier Guy: watch its admin order
 detail page for a "Latest Courier Guy Status" row appearing on its own,
 without anyone touching the Update Shipping form. No fake order or fake
 booking should ever be created just to test this.
+
+## Milestone 206: Courier fulfilment workflow and owner setup
+
+This section supersedes the earlier "automatic booking after payment"
+description. After a verified payment the site now only *prepares* the
+order (records the next step in its courier history). A courier is only
+ever booked after a person has recorded the real packed parcel and an
+authorised admin has approved the booking. Customer collection orders are
+never booked. Historical orders (placed before 13 December 2026) are never
+booked automatically.
+
+### Where things are in Admin
+
+- **Orders**: tabs for Awaiting payment, Paid, Awaiting packing, Ready for
+  dispatch, Courier booked, In transit, Delivered, Customer collection and
+  Delivery exceptions.
+- **Order page, Fulfilment section**: contents estimate, packaging choice,
+  final packed weight and size, "Get courier quote", "Approve & book
+  courier", waybill, tracking, delivery costs and courier history.
+- **Order page, Collection section** (collection orders): "Mark ready for
+  collection and email the customer".
+- **Courier** (Admin menu): connection status, booking cost limit, tracking
+  emails, staff approval switch, packaging profiles; links to Product
+  measurements and Courier costs.
+
+### 1. Confirm the Courier Guy account works
+
+1. Log in to the Courier Guy / Shiplogic portal and confirm the account is
+   active and has a payment method.
+2. In the portal's API or integrations area, create (or copy) the API key.
+3. Ask Courier Guy which services the account may use, including whether
+   **locker (pickup point) deliveries** are enabled.
+
+### 2. Store the credentials (Render only, never in GitHub)
+
+In Render, open the backend service, then **Environment**, and set:
+
+| Variable | Value |
+|---|---|
+| `COURIER_GUY_API_KEY` | the API key (secret) |
+| `COURIER_GUY_BASE_URL` | the API address Courier Guy gives you (sandbox first if offered) |
+| `COURIER_GUY_COLLECTION_COMPANY`, `_STREET_ADDRESS`, `_LOCAL_AREA`, `_CITY`, `_ZONE`, `_CODE` | the dispatch address |
+| `COURIER_GUY_COLLECTION_CONTACT_NAME`, `_PHONE`, `_EMAIL` | who the courier contacts at dispatch |
+| `COURIER_GUY_ENABLED` | `true` to allow quotes (read-only, no charges) |
+
+Leave `COURIER_GUY_BOOKING_ENABLED`, `COURIER_GUY_AUTO_BOOKING_ENABLED` and
+`COURIER_GUY_LOCKER_PICKER_ENABLED` set to `false` (or unset) for now.
+Save; Render redeploys. Admin, then Courier should now show "Courier Guy
+connected: On" and "API key stored on the server: On". The key itself is
+never shown anywhere on the site.
+
+### 3. Check quotes and lockers
+
+1. On a real paid order, record a parcel and click **Get courier quote**.
+   Options with prices should appear. Nothing is booked or charged.
+2. Locker search: the endpoint used (`GET /pickup-points?search=`) and the
+   locker booking fields (`delivery_pickup_point_id`,
+   `delivery_pickup_point_provider`) follow Shiplogic's naming but could not
+   be verified against its documentation, which blocks automated readers.
+   Ask Courier Guy to confirm them (or send their API document), then set
+   `COURIER_GUY_LOCKER_PICKER_ENABLED=true`. Until then checkout keeps
+   asking locker customers for their city and province, and staff enter the
+   locker on the order page.
+
+### 4. Enter measurements
+
+1. Admin, then Courier, then **Product measurements**: the confirmed
+   weights are already stored (ABC 108 g; Old and New Testament 187 g each;
+   Mindfulness 260 g; Acrylic markers 24 colours 250 g). Weigh the
+   60-colour marker set and the 12 rotating crayons and enter them. Book
+   thickness is unknown, so book sizes stay "not verified".
+2. Admin, then Courier, then **Packaging profiles**: add each real box or
+   envelope: its weight when empty and its outside size when packed, plus
+   its cost if you want it in the cost report.
+3. On each order, choose the packaging, click **Use estimate**, check the
+   result on the scale, correct it, tick "packed" and save. Booking stays
+   blocked until this is done.
+
+### 5. Tracking webhook
+
+1. Create a long random secret (at least 32 characters) and store it in
+   Render as `COURIER_GUY_WEBHOOK_SECRET`; set
+   `COURIER_GUY_STATUS_SYNC_ENABLED=true`.
+2. In the Shiplogic portal, add a tracking webhook pointing to
+   `https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event`
+   with the header `Authorization: Bearer <the same secret>`.
+3. Admin, then Courier shows "Last courier update received" once events
+   arrive. Never paste the secret into chat, email or GitHub.
+
+### 6. One owner-authorised live test booking
+
+Only with the owner's explicit go-ahead, because it costs a courier fee:
+
+1. Set a **Booking cost limit** in Admin, then Courier.
+2. Set `COURIER_GUY_BOOKING_ENABLED=true` in Render.
+3. On one real paid order that genuinely needs sending: record the packed
+   parcel, get a quote, approve and book.
+4. Check: tracking number shown, **Open waybill to print** works, the
+   customer received the dispatch email, the booking appears in the
+   Shiplogic portal, and the actual cost matches the quote.
+5. If the page says the booking outcome is unknown, do not retry. Check
+   the portal and use the reconcile buttons on the order page.
+
+### 7. Turning on automatic booking later
+
+Only after several manual bookings went smoothly:
+
+1. Make sure `COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` lists the approved
+   services (for example `LOF,ECO`) and a booking cost limit is set.
+2. Set `COURIER_GUY_AUTO_BOOKING_ENABLED=true`.
+3. From then on, an order books itself when staff confirm it packed, using
+   the first approved service within the cost limit. Anything above the
+   limit, any missing service and every historical order still waits for a
+   person.

@@ -39,13 +39,6 @@ export interface CourierGuyContactDefaults {
   email: string | undefined;
 }
 
-export interface CourierGuyParcelDefaults {
-  weightKg: number;
-  lengthCm: number;
-  widthCm: number;
-  heightCm: number;
-}
-
 export interface CourierGuyConfig {
   enabled: boolean;
   bookingEnabled: boolean;
@@ -65,7 +58,7 @@ export interface CourierGuyConfig {
   baseUrl: string;
   collection: CourierGuyAddressDefaults;
   collectionContact: CourierGuyContactDefaults;
-  defaultParcel: CourierGuyParcelDefaults;
+  lockerPickerEnabled: boolean;
 }
 
 export const courierGuyConfig: CourierGuyConfig = {
@@ -93,10 +86,5 @@ export const courierGuyConfig: CourierGuyConfig = {
     phone: env.courierGuyCollectionContactPhone,
     email: env.courierGuyCollectionContactEmail,
   },
-  defaultParcel: {
-    weightKg: env.courierGuyDefaultParcelWeightKg,
-    lengthCm: env.courierGuyDefaultParcelLengthCm,
-    widthCm: env.courierGuyDefaultParcelWidthCm,
-    heightCm: env.courierGuyDefaultParcelHeightCm,
-  },
+  lockerPickerEnabled: env.courierGuyLockerPickerEnabled,
 };

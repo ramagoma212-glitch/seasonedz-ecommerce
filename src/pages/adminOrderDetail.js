@@ -25,6 +25,8 @@ import { renderAdminNav } from "../components/adminNav.js";
 import { formatCurrency, formatDate, formatDateTime, humanizeEnum, renderStatusBadge } from "../js/adminFormat.js";
 import { escapeHtml } from "../js/search.js";
 import { preorderAvailabilityText } from "../js/preorder.js";
+import { renderFulfilmentPanel } from "../components/adminFulfilmentPanel.js";
+import { listPackagingProfiles } from "../js/api/adminCourierApi.js";
 
 // Version 7, Milestone 168C: matches the labels used in customer-facing
 // order confirmation/tracking and the backend's own email templates
@@ -70,14 +72,6 @@ const COURIER_NAME_MAX_LENGTH = 100;
 const TRACKING_NUMBER_MAX_LENGTH = 100;
 const TRACKING_URL_MAX_LENGTH = 500;
 
-// Version 7, Milestone 108: safe starting defaults for a small book/
-// marker-pack parcel (matches backend COURIER_GUY_DEFAULT_PARCEL_*),
-// always adjustable by the admin before requesting a quote — most
-// current Seasonedz products are books or small marker packs.
-const COURIER_DEFAULT_PARCEL_WEIGHT_KG = 0.3;
-const COURIER_DEFAULT_PARCEL_LENGTH_CM = 30;
-const COURIER_DEFAULT_PARCEL_WIDTH_CM = 22;
-const COURIER_DEFAULT_PARCEL_HEIGHT_CM = 3;
 
 function renderNotFound(orderNumber) {
   return `
@@ -287,130 +281,6 @@ function renderShippingUpdateForm(order) {
   `;
 }
 
-// Version 7, Milestone 108: admin-only Courier Guy rate quote — submits
-// to the protected POST /api/admin/orders/:orderNumber/courier/quote
-// route (courierGuy.service.ts), which only ever calls Courier Guy's
-// /rates endpoint. Version 7, Milestone 112 adds real booking on top:
-// once a quote returns options, the admin can select one and click
-// Book Courier (see setupAdminBookCourierArea/handleAdminBookCourierSubmit
-// in app.js), which submits to the protected POST /api/admin/orders/
-// :orderNumber/courier/book route — the only place in this codebase
-// that ever calls Courier Guy's /shipments endpoint. No customer-facing
-// courier choice exists anywhere; this card is for the admin's own use
-// only. When Courier Guy/booking isn't enabled or configured yet, the
-// backend responds with a clear error (503/500), shown in the same
-// banner every other admin form here already uses.
-function renderCourierQuoteForm(order) {
-  return `
-    <form class="admin-courier-quote-form" data-order-number="${escapeHtml(order.orderNumber)}" data-payment-status="${escapeHtml(order.paymentStatus)}" novalidate>
-      <h3>Courier Quote</h3>
-      <p class="admin-status-update__hint">Admin-only quote. No courier booking is created until you select a service and confirm.</p>
-
-      <div class="form-grid">
-        <div class="form-field">
-          <label class="form-field__label" for="courierWeightKg">Parcel Weight (kg)</label>
-          <input type="number" id="courierWeightKg" name="weightKg" class="form-field__input" min="0.01" max="50" step="0.01" value="${COURIER_DEFAULT_PARCEL_WEIGHT_KG}" />
-        </div>
-        <div class="form-field">
-          <label class="form-field__label" for="courierLengthCm">Length (cm)</label>
-          <input type="number" id="courierLengthCm" name="lengthCm" class="form-field__input" min="1" max="200" step="1" value="${COURIER_DEFAULT_PARCEL_LENGTH_CM}" />
-        </div>
-        <div class="form-field">
-          <label class="form-field__label" for="courierWidthCm">Width (cm)</label>
-          <input type="number" id="courierWidthCm" name="widthCm" class="form-field__input" min="1" max="200" step="1" value="${COURIER_DEFAULT_PARCEL_WIDTH_CM}" />
-        </div>
-        <div class="form-field">
-          <label class="form-field__label" for="courierHeightCm">Height (cm)</label>
-          <input type="number" id="courierHeightCm" name="heightCm" class="form-field__input" min="1" max="200" step="1" value="${COURIER_DEFAULT_PARCEL_HEIGHT_CM}" />
-        </div>
-        <div class="form-field">
-          <label class="form-field__label" for="courierDeclaredValue">Declared Value <span class="form-field__optional">(optional)</span></label>
-          <input type="number" id="courierDeclaredValue" name="declaredValue" class="form-field__input" min="0" step="0.01" placeholder="e.g. 250.00" />
-        </div>
-      </div>
-
-      <div class="form-banner form-banner--error" data-admin-courier-banner hidden></div>
-      <div data-admin-courier-results></div>
-
-      <div class="admin-status-confirm__actions">
-        <button type="submit" class="btn btn--primary">Get Courier Quote</button>
-      </div>
-    </form>
-  `;
-}
-
-// Version 7, Milestone 112: shown instead of the live quote/booking
-// form once Shipping already has a courier booking (trackingNumber or
-// courierShipmentId set) — server-truth-driven, not client-side state,
-// so "disable further booking" survives a page reload and correctly
-// re-applies after any future rerenderCurrentRoute(). The duplicate-
-// booking check in courierGuy.service.ts is the real enforcement; this
-// is just the admin-facing reflection of that same fact.
-//
-// Version 7, Milestone 173: raw courier status strings that mean "an
-// admin should look at this order" — mirrors the EXCEPTION/
-// READY_FOR_PICKUP/RETURNED stages in the backend's own
-// courierStatusSync.service.ts (KNOWN_STATUS_STAGE). Display-only
-// duplication: this list decides a warning colour, nothing else — the
-// backend's own copy is the one that ever decides a real status
-// change, and never reads this file.
-const COURIER_STATUS_NEEDS_ATTENTION = ["cancelled", "undeliverable", "returned-to-sender", "ready-for-pickup"];
-
-function renderLastCourierStatusRow(shipping) {
-  if (!shipping.lastCourierStatus) return "";
-  const needsAttention = COURIER_STATUS_NEEDS_ATTENTION.includes(shipping.lastCourierStatus);
-  return `
-    <div class="order-confirmation__row">
-      <span>Latest Courier Guy Status</span>
-      <span>
-        <span class="admin-badge ${needsAttention ? "admin-badge--danger" : "admin-badge--neutral"}">${escapeHtml(humanizeEnum(shipping.lastCourierStatus.replace(/-/g, "_")))}</span>
-        ${shipping.lastCourierStatusAt ? `, ${formatDateTime(shipping.lastCourierStatusAt)}` : ""}
-      </span>
-    </div>
-    ${needsAttention ? `<p class="admin-status-update__payment-note">This status may need admin attention. Automatic sync will not change the order or shipping status for it.</p>` : ""}
-  `;
-}
-
-function renderCourierBookedSummary(order) {
-  const shipping = order.shipping;
-  const cost = shipping.courierCost !== null && shipping.courierCost !== undefined ? Number(shipping.courierCost) : null;
-
-  return `
-    <h3>Courier Quote</h3>
-    <p class="admin-status-update__hint">A courier shipment has already been booked for this order. Booking again is not allowed.</p>
-    <div class="admin-status-confirm">
-      <div class="order-confirmation__row"><span>Service</span><span>${escapeHtml(shipping.courierServiceName || "N/A")}${shipping.courierServiceCode ? ` (${escapeHtml(shipping.courierServiceCode)})` : ""}</span></div>
-      ${cost !== null ? `<div class="order-confirmation__row"><span>Courier Cost</span><span>${formatCurrency(cost)}</span></div>` : ""}
-      ${shipping.trackingNumber ? `<div class="order-confirmation__row"><span>Tracking Number</span><span>${escapeHtml(shipping.trackingNumber)}</span></div>` : ""}
-      ${shipping.courierBookedAt ? `<div class="order-confirmation__row"><span>Booked At</span><span>${formatDateTime(shipping.courierBookedAt)}</span></div>` : ""}
-      ${renderLastCourierStatusRow(shipping)}
-    </div>
-  `;
-}
-
-// Version 7, Milestone 139: shown when an automatic (or manual) booking
-// attempt failed and left no real booking behind — otherwise this looks
-// identical to "nobody has ever tried," which would leave an admin with
-// no reason to check a paid order that actually needs manual booking.
-// Internal-only: never shown on any customer-facing page (see
-// adminDashboard.service.ts's own comment — these fields are queried
-// and returned separately from the shared customer order shape).
-// Retrying is just the normal quote/book form below this notice — no
-// separate "retry" control exists because none is needed.
-function renderCourierBookingFailedNotice(shipping) {
-  return `
-    <div class="form-banner form-banner--error">
-      Automatic courier booking was attempted and failed.
-      <br />
-      Attempted at: ${formatDateTime(shipping.courierBookingAttemptedAt)}
-      <br />
-      Reason: ${escapeHtml(shipping.courierBookingError || "Unknown error")}
-      <br />
-      You can retry booking manually below.
-    </div>
-  `;
-}
-
 // Version 7, Milestone 157: shown instead of the courier quote/booking
 // form for a digital-only order — including a historical order that
 // still has an old Shipping row from before this milestone
@@ -429,7 +299,7 @@ function renderDigitalOnlyAdminNotice() {
 // programme (backend/src/controllers/adminDashboard.controller.ts
 // merges `order.referral` in from referralCommission.service.ts's
 // getReferralCommissionFieldsForOrder(), the exact same "small,
-// separately-queried augmentation" pattern renderCourierSection()
+// separately-queried augmentation" pattern the fulfilment panel
 // above already relies on for its own courier fields). Renders nothing
 // at all for an order that wasn't referred, and (a known, documented
 // limitation — see that service's own comment) also nothing for a
@@ -491,17 +361,6 @@ function renderManualPaymentConfirmation(order) {
   `;
 }
 
-function renderCourierSection(order) {
-  if (order.isDigitalOnly) return renderDigitalOnlyAdminNotice();
-
-  const shipping = order.shipping;
-  const alreadyBooked = Boolean(shipping && (shipping.trackingNumber || shipping.courierShipmentId));
-  if (alreadyBooked) return renderCourierBookedSummary(order);
-
-  const bookingFailed = Boolean(shipping && shipping.courierBookingAttemptedAt);
-  return `${bookingFailed ? renderCourierBookingFailedNotice(shipping) : ""}${renderCourierQuoteForm(order)}`;
-}
-
 function renderStatusHistoryTimeline(history) {
   if (!history || history.length === 0) {
     return `<p class="admin-empty">No status history recorded yet.</p>`;
@@ -537,10 +396,13 @@ export async function renderAdminOrderDetail({ orderNumber } = {}) {
   if (!orderNumber) return renderNotFound("");
 
   try {
-    const [orderResponse, historyResponse] = await Promise.all([
+    const [orderResponse, historyResponse, profilesResponse] = await Promise.all([
       getAdminOrder(orderNumber),
       getAdminOrderStatusHistory(orderNumber),
+      // Packaging presets are a convenience; the panel works without them.
+      listPackagingProfiles().catch(() => null),
     ]);
+    const packagingProfiles = profilesResponse?.data?.profiles || [];
     const order = orderResponse.data;
     const statusHistory = historyResponse.data.statusHistory;
 
@@ -592,11 +454,14 @@ export async function renderAdminOrderDetail({ orderNumber } = {}) {
                 ? `<p><strong>Collection location:</strong> ${escapeHtml(order.collectionCity ?? "To be confirmed")}</p>
                    <p>Collection by arrangement.</p>`
                 : order.deliveryMethod === "COURIER_LOCKER"
-                  ? order.deliveryAddress
-                    ? `<p>${escapeHtml(order.deliveryAddress.city)}, ${escapeHtml(order.deliveryAddress.province)}</p>
-                       <p>No real locker picker yet. Arrange and confirm the nearest Courier Guy locker to this area with the customer before dispatch.</p>
-                       ${order.deliveryAddress.deliveryNotes ? `<p><strong>Notes:</strong> ${escapeHtml(order.deliveryAddress.deliveryNotes)}</p>` : ""}`
-                    : `<p>No locker area on file.</p>`
+                  ? order.fulfilment?.locker
+                    ? `<p><strong>${escapeHtml(order.fulfilment.locker.name || order.fulfilment.locker.id)}</strong></p>
+                       ${order.fulfilment.locker.address ? `<p>${escapeHtml(order.fulfilment.locker.address)}</p>` : ""}`
+                    : order.deliveryAddress && order.deliveryAddress.city
+                      ? `<p>${escapeHtml(order.deliveryAddress.city)}, ${escapeHtml(order.deliveryAddress.province)}</p>
+                         <p>No locker chosen at checkout. Choose the nearest Courier Guy locker with the customer in the Fulfilment section before booking.</p>
+                         ${order.deliveryAddress.deliveryNotes ? `<p><strong>Notes:</strong> ${escapeHtml(order.deliveryAddress.deliveryNotes)}</p>` : ""}`
+                      : `<p>No locker on file yet.</p>`
                   : order.deliveryAddress
                     ? `<p>${escapeHtml(order.deliveryAddress.streetAddress)}</p>
                        <p>${escapeHtml(order.deliveryAddress.suburb)}, ${escapeHtml(order.deliveryAddress.city)}</p>
@@ -642,7 +507,7 @@ export async function renderAdminOrderDetail({ orderNumber } = {}) {
         }
 
         <div class="order-confirmation__card">
-          ${renderCourierSection(order)}
+          ${order.isDigitalOnly ? renderDigitalOnlyAdminNotice() : renderFulfilmentPanel(order, packagingProfiles)}
         </div>
 
         <div class="order-confirmation__card">

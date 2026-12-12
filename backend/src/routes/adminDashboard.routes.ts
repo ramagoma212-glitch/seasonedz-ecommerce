@@ -32,7 +32,25 @@ import {
 import { getOrderStatusHistoryHandler, updateOrderStatusHandler } from "../controllers/adminOrderStatus.controller.js";
 import { updateShippingHandler } from "../controllers/adminShipping.controller.js";
 import { confirmManualPaymentHandler } from "../controllers/adminPaymentConfirmation.controller.js";
-import { bookCourierShipmentHandler, getCourierQuoteHandler } from "../controllers/adminCourier.controller.js";
+import {
+  adminLockerSearchHandler,
+  bookCourierShipmentHandler,
+  courierCostReportHandler,
+  courierWaybillHandler,
+  createPackagingProfileHandler,
+  getCourierQuoteHandler,
+  getCourierSettingsHandler,
+  listPackagingProfilesHandler,
+  markReadyForCollectionHandler,
+  reconcileBookingHandler,
+  recordParcelHandler,
+  setOrderLockerHandler,
+  updateCourierSettingsHandler,
+  updatePackagingProfileHandler,
+  listProductMeasurementsHandler,
+  updateProductMeasurementsHandler,
+  updateVariantMeasurementsHandler,
+} from "../controllers/adminCourier.controller.js";
 import {
   createAdminProductHandler,
   getAdminProductHandler,
@@ -96,6 +114,22 @@ router.post("/orders/:orderNumber/courier/quote", getCourierQuoteHandler);
 // COURIER_GUY_ENABLED; see courierGuy.service.ts's own header comment.
 // Only ever calls POST /shipments — never a label/waybill endpoint.
 router.post("/orders/:orderNumber/courier/book", bookCourierShipmentHandler);
+// Milestone 206: fulfilment workflow around the courier integration.
+router.post("/orders/:orderNumber/fulfilment/parcel", recordParcelHandler);
+router.post("/orders/:orderNumber/fulfilment/ready-for-collection", markReadyForCollectionHandler);
+router.post("/orders/:orderNumber/courier/reconcile", reconcileBookingHandler);
+router.post("/orders/:orderNumber/courier/locker", setOrderLockerHandler);
+router.get("/orders/:orderNumber/courier/waybill", courierWaybillHandler);
+router.get("/courier/lockers", adminLockerSearchHandler);
+router.get("/courier/settings", getCourierSettingsHandler);
+router.put("/courier/settings", updateCourierSettingsHandler);
+router.get("/courier/packaging-profiles", listPackagingProfilesHandler);
+router.post("/courier/packaging-profiles", createPackagingProfileHandler);
+router.put("/courier/packaging-profiles/:id", updatePackagingProfileHandler);
+router.get("/courier/costs", courierCostReportHandler);
+router.get("/courier/product-measurements", listProductMeasurementsHandler);
+router.put("/courier/product-measurements/products/:id", updateProductMeasurementsHandler);
+router.put("/courier/product-measurements/variants/:id", updateVariantMeasurementsHandler);
 router.get("/enquiries", listEnquiriesHandler);
 router.get("/products", listAdminProductsHandler);
 router.post("/products", createAdminProductHandler);

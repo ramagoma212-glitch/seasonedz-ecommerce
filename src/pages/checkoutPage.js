@@ -23,6 +23,38 @@ import { getLatestPreorderReleaseAt, preorderShipTogetherNotice, preorderAvailab
 import { renderPreorderDiscountNotice } from "../components/preorderDiscountNotice.js";
 import { trackBeginCheckout } from "../js/analytics.js";
 import { getDeliveryFeesSafely } from "./shippingPolicy.js";
+import { getLockerAvailability } from "../js/api/deliveryApi.js";
+
+// Milestone 206: best effort. Any failure keeps the city/province fallback.
+async function isLockerPickerAvailableSafely() {
+  try {
+    const response = await getLockerAvailability();
+    return response?.data?.available === true;
+  } catch {
+    return false;
+  }
+}
+
+function renderLockerPicker() {
+  return `
+    <div class="form-field form-field--full locker-picker" data-locker-picker data-field-group="lockerId" hidden>
+      <label class="form-field__label" for="lockerSearch">
+        Choose your Courier Guy locker <span class="form-field__required" aria-hidden="true">*</span>
+      </label>
+      <div class="locker-picker__row">
+        <input type="search" id="lockerSearch" class="form-field__input" placeholder="Town, suburb or postal code" autocomplete="off" maxlength="60" aria-describedby="lockerSearchHint" data-locker-search />
+        <button type="button" class="btn btn--secondary btn--sm" data-action="search-lockers">Search</button>
+      </div>
+      <p class="form-field__hint" id="lockerSearchHint" data-locker-status aria-live="polite">Search, then pick the locker you'll collect from.</p>
+      <ul class="locker-picker__results" data-locker-results></ul>
+      <input type="hidden" name="lockerId" value="" />
+      <input type="hidden" name="lockerName" value="" />
+      <input type="hidden" name="lockerProvider" value="" />
+      <input type="hidden" name="lockerAddress" value="" />
+      <span class="form-field__error" data-error-for="lockerId"></span>
+    </div>
+  `;
+}
 
 // Version 7, Milestone 129: best-effort only — being logged out (or
 // the request failing) is never an error on the checkout page, just
@@ -367,7 +399,7 @@ export async function renderCheckoutPage() {
   // Version 7, Milestone 129: never blocks or delays checkout on a
   // slow/failed lookup beyond this one awaited call — a guest sees
   // exactly the same page either way, just without prefilled fields.
-  const [customer, liveFees] = await Promise.all([getLoggedInCustomerSafely(), getDeliveryFeesSafely()]);
+  const [customer, liveFees, lockerPickerAvailable] = await Promise.all([getLoggedInCustomerSafely(), getDeliveryFeesSafely(), isLockerPickerAvailableSafely()]);
   const rates = { courierLockerFee: liveFees.lockerFee, courierDoorFee: liveFees.doorFee, freeDeliveryThreshold: liveFees.threshold };
   // Version 7, Milestone 180, Part A: derived from this exact same
   // lookup — never a second, separately-guessable check. A failed/slow
@@ -492,11 +524,15 @@ export async function renderCheckoutPage() {
           data-locker-fee="${rates.courierLockerFee}"
           data-door-fee="${rates.courierDoorFee}"
           data-free-delivery-threshold="${rates.freeDeliveryThreshold}"
+          data-locker-picker-on="${lockerPickerAvailable}"
         >
+          <input type="hidden" name="lockerPickerAvailable" value="${lockerPickerAvailable}" />
           <div class="checkout-section">
             ${renderDeliveryMethods(physicalSubtotal, composition.hasPhysical, isRegisteredCustomer, rates)}
 
             ${renderCollectionCityField()}
+
+            ${lockerPickerAvailable ? renderLockerPicker() : ""}
 
             <div class="form-grid" data-delivery-address-fields hidden>
               <p class="form-field--full form-field__hint" data-locker-area-note hidden>

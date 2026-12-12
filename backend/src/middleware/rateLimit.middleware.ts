@@ -386,3 +386,13 @@ export const outreachUnsubscribeRateLimiter = rateLimit({
   legacyHeaders: false,
   handler: rateLimitHandler,
 });
+
+// Milestone 206: public checkout locker search calls Courier Guy on every
+// request, so it is capped per IP.
+export const lockerSearchRateLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});

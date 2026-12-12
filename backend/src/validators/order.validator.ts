@@ -70,6 +70,10 @@ export interface ValidatedOrderInput {
   } | null;
   // Only present for COLLECTION — "Pretoria" or "Thohoyandou".
   collectionCity: CollectionCityValue | null;
+  // Milestone 206: the Courier Guy locker chosen in the checkout picker
+  // (COURIER_LOCKER only). Optional: without it, city/province are
+  // required instead and staff choose the locker before booking.
+  lockerPickupPoint: ValidatedLockerPickupPoint | null;
   paymentMethod: PaymentMethod;
   items: ValidatedOrderItem[];
   // Version 7, Milestone 172B.4: the referral programme's ONLY input
@@ -94,6 +98,33 @@ export interface ValidatedOrderInput {
   // already documents. A missing/blank code is never a validation error
   // — it simply means no coupon was applied, same as an absent referral.
   couponCode: string | null;
+}
+
+export interface ValidatedLockerPickupPoint {
+  id: string;
+  provider: string | null;
+  name: string;
+  address: string | null;
+}
+
+function cleanLockerText(raw: unknown, max: number): string | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.replace(/[\u0000-\u001f<>]/g, " ").replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, max) : null;
+}
+
+// Shape-only: an id the customer picked for their own delivery. Staff see
+// it and approve every booking before anything is sent to the courier.
+function extractLockerPickupPoint(raw: unknown, errors: ValidationErrorDetail[]): ValidatedLockerPickupPoint | null {
+  if (raw === undefined || raw === null) return null;
+  const record = asRecord(raw);
+  const id = cleanLockerText(record.id, 100);
+  const name = cleanLockerText(record.name, 120);
+  if (!id || !/^[A-Za-z0-9_.:-]{1,100}$/.test(id) || !name) {
+    errors.push({ field: "lockerPickupPoint", message: "Please choose a Courier Guy locker from the list." });
+    return null;
+  }
+  return { id, provider: cleanLockerText(record.provider, 60), name, address: cleanLockerText(record.address, 200) };
 }
 
 export interface ValidatedReferralAttribution {
@@ -165,8 +196,10 @@ export function validateOrderRequest(body: unknown): OrderValidationResult {
   // street address would misleadingly imply it's the delivery
   // destination when it isn't. COLLECTION needs neither (see
   // collectionCity below instead).
+  const lockerPickupPoint = deliveryMethod === "COURIER_LOCKER" ? extractLockerPickupPoint(root.lockerPickupPoint, errors) : null;
   const requiresFullAddress = deliveryMethod === "COURIER_DOOR";
-  const requiresAreaOnly = deliveryMethod === "COURIER_LOCKER";
+  // With a chosen locker there is no address to collect at all.
+  const requiresAreaOnly = deliveryMethod === "COURIER_LOCKER" && !lockerPickupPoint && root.lockerPickupPoint == null;
   const requiresAddressFields = requiresFullAddress || requiresAreaOnly;
   const requiresCollectionCity = deliveryMethod === "COLLECTION";
 
@@ -337,6 +370,7 @@ export function validateOrderRequest(body: unknown): OrderValidationResult {
           }
         : null,
       collectionCity,
+      lockerPickupPoint,
       paymentMethod: root.paymentMethod as PaymentMethod,
       items: validatedItems,
       referralAttribution: extractReferralAttribution(root.referralAttribution),

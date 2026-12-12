@@ -8,6 +8,7 @@ import type { OrderEmailData } from "../services/email/email.types.js";
 import { env } from "../config/env.js";
 import * as notificationEngine from "../services/notificationEngine.service.js";
 import { markCheckoutIntentRecovered } from "../services/checkoutIntent.service.js";
+import { prepareFulfilmentForPaidOrder } from "../services/courierGuy.service.js";
 
 // Version 7, Milestone 117: maps the full, already-safe OrderOutput
 // shape onto the small, independent OrderEmailData shape the email
@@ -136,6 +137,9 @@ export async function createOrderHandler(req: Request, res: Response, next: Next
     // notification calls above — a failure here must never affect this
     // response.
     void markCheckoutIntentRecovered(emailData.customerEmail).catch(() => {});
+    // Milestone 206: a fully discounted order is created already PAID, so
+    // it gets the same fulfilment preparation as any other paid order.
+    if (order.paymentStatus === "PAID") void prepareFulfilmentForPaidOrder(order.orderNumber).catch(() => {});
 
     sendSuccess(res, {
       message: "Order created successfully",

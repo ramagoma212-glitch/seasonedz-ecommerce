@@ -1,0 +1,258 @@
+// Milestone 206: fulfilment workflow rules. Prisma is replaced with
+// in-memory fakes; nothing here reaches the database or Courier Guy.
+
+import { test, mock, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { Prisma } from "@prisma/client";
+import { prisma } from "../config/prisma.js";
+import { courierGuyConfig } from "../config/courierGuy.js";
+import {
+  FulfilmentError,
+  computeDeliveryCosts,
+  markReadyForCollection,
+  parseLockerSelection,
+  parseReportMonth,
+  reconcileUncertainBooking,
+  recordParcelAndPacking,
+  whereForFulfilmentView,
+} from "./courierFulfilment.service.js";
+import { canApproveDispatch, parseParcelMeasurements, CourierSettingsError } from "./courierSettings.service.js";
+import { validateOrderRequest } from "../validators/order.validator.js";
+
+const restores: (() => void)[] = [];
+afterEach(() => {
+  while (restores.length) restores.pop()!();
+});
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function stub<T extends object, K extends keyof T>(obj: T, key: K, impl: any) {
+  const original = obj[key];
+  const value = typeof impl === "function" ? mock.fn(impl) : impl;
+  obj[key] = value as T[K];
+  restores.push(() => {
+    obj[key] = original;
+  });
+  return value;
+}
+
+const ADMIN = { adminUserId: "admin-1", email: "owner@example.com", role: "ADMIN" as const };
+const STAFF = { adminUserId: "staff-1", email: "staff@example.com", role: "STAFF" as const };
+
+function order(overrides: Record<string, unknown> = {}, shipping: Record<string, unknown> = {}) {
+  return {
+    id: "order-1",
+    orderNumber: "SG-2026-TEST",
+    status: "CONFIRMED",
+    paymentStatus: "PAID",
+    deliveryMethod: "COURIER_DOOR",
+    collectionCity: null,
+    customerEmail: "thandiwe@example.com",
+    customerFirstName: "Thandiwe",
+    fulfilmentStatus: "NOT_STARTED",
+    items: [{ productType: "PHYSICAL" }],
+    shipping: {
+      id: "ship-1",
+      courierShipmentId: null,
+      courierBookedAt: null,
+      trackingNumber: null,
+      bookingInFlightAt: null,
+      bookingOutcomeUncertain: false,
+      readyForCollectionAt: null,
+      packedAt: null,
+      ...shipping,
+    },
+    ...overrides,
+  };
+}
+
+function fakeDb(row: ReturnType<typeof order>, options: { claimCount?: number; settings?: Record<string, unknown> } = {}) {
+  const events: string[] = [];
+  const shippingUpdates: Record<string, unknown>[] = [];
+  stub(prisma.order, "findUnique", async () => row);
+  stub(prisma.order, "update", async () => ({}));
+  stub(prisma.packagingProfile, "findFirst", async () => null);
+  stub(prisma.courierSettings, "findUnique", async () =>
+    options.settings ? { id: "default", bookingCostLimit: null, trackingEmailsEnabled: true, staffMayApproveDispatch: false, updatedAt: new Date(), ...options.settings } : null
+  );
+  stub(prisma.courierEvent, "create", async ({ data }: { data: { type: string } }) => {
+    events.push(data.type);
+    return data;
+  });
+  stub(prisma.shipping, "update", async ({ data }: { data: Record<string, unknown> }) => {
+    shippingUpdates.push(data);
+    return data;
+  });
+  stub(prisma.shipping, "updateMany", async () => ({ count: options.claimCount ?? 1 }));
+  stub(prisma, "$transaction", async (ops: Promise<unknown>[]) => Promise.all(ops));
+  const notifications = stub(prisma.notification, "create", async () => {
+    throw new Prisma.PrismaClientKnownRequestError("duplicate", { code: "P2002", clientVersion: "test" });
+  });
+  stub(courierGuyConfig, "enabled", false);
+  return { events, shippingUpdates, notifications };
+}
+
+// --- Parcel and packing -------------------------------------------------------
+
+test("parcel measurements are all required; there is no default parcel", () => {
+  assert.throws(() => parseParcelMeasurements({ weightKg: 0.5, lengthCm: 30, widthCm: 20 }), CourierSettingsError);
+  assert.throws(() => parseParcelMeasurements({ weightKg: 0, lengthCm: 30, widthCm: 20, heightCm: 3 }), CourierSettingsError);
+  assert.throws(() => parseParcelMeasurements({ weightKg: 60, lengthCm: 30, widthCm: 20, heightCm: 3 }), CourierSettingsError);
+  assert.deepEqual(parseParcelMeasurements({ weightKg: "0.75", lengthCm: 32, widthCm: 24, heightCm: 4 }), { weightKg: 0.75, lengthCm: 32, widthCm: 24, heightCm: 4 });
+});
+
+test("recording a parcel and confirming packed stores real values and an audit trail", async () => {
+  const db = fakeDb(order());
+  const result = await recordParcelAndPacking("SG-2026-TEST", { weightKg: 0.75, lengthCm: 32, widthCm: 24, heightCm: 4, confirmPacked: true }, STAFF);
+  assert.equal(result.packed, true);
+  const update = db.shippingUpdates[0]!;
+  assert.equal(String(update.parcelWeightKg), "0.75");
+  assert.ok(update.packedAt instanceof Date);
+  assert.equal(update.packedByAdminUserId, "staff-1");
+  assert.deepEqual(db.events, ["PARCEL_RECORDED", "PACKED"]);
+});
+
+test("missing parcel values are refused", async () => {
+  fakeDb(order());
+  await assert.rejects(recordParcelAndPacking("SG-2026-TEST", { weightKg: 0.75, confirmPacked: true }, STAFF), FulfilmentError);
+});
+
+test("collection orders have no courier parcel; booked orders can't change parcel", async () => {
+  fakeDb(order({ deliveryMethod: "COLLECTION" }));
+  await assert.rejects(recordParcelAndPacking("SG-2026-TEST", { weightKg: 1, lengthCm: 1, widthCm: 1, heightCm: 1 }, STAFF), FulfilmentError);
+  while (restores.length) restores.pop()!();
+  fakeDb(order({}, { courierShipmentId: "99" }));
+  await assert.rejects(recordParcelAndPacking("SG-2026-TEST", { weightKg: 1, lengthCm: 1, widthCm: 1, heightCm: 1 }, STAFF), (error: unknown) => error instanceof FulfilmentError && error.statusCode === 409);
+});
+
+// --- Collection ----------------------------------------------------------------
+
+test("ready for collection: paid collection orders only, email queued once", async () => {
+  const db = fakeDb(order({ deliveryMethod: "COLLECTION", collectionCity: "Pretoria" }));
+  await markReadyForCollection("SG-2026-TEST", STAFF);
+  const keys = db.notifications.mock.calls.map((call: { arguments: { data: { dedupeKey: string } }[] }) => call.arguments[0]!.data.dedupeKey);
+  assert.deepEqual(keys, ["COLLECTION_READY:SG-2026-TEST"]);
+  assert.ok(db.events.includes("READY_FOR_COLLECTION"));
+});
+
+test("ready for collection is refused for courier, unpaid and already-ready orders", async () => {
+  for (const row of [order(), order({ deliveryMethod: "COLLECTION", paymentStatus: "PENDING" }), order({ deliveryMethod: "COLLECTION" }, { readyForCollectionAt: new Date() })]) {
+    const db = fakeDb(row);
+    await assert.rejects(markReadyForCollection("SG-2026-TEST", STAFF), FulfilmentError);
+    assert.equal(db.notifications.mock.calls.length, 0);
+    while (restores.length) restores.pop()!();
+  }
+});
+
+test("a concurrent second ready-for-collection click sends nothing", async () => {
+  const db = fakeDb(order({ deliveryMethod: "COLLECTION" }), { claimCount: 0 });
+  await assert.rejects(markReadyForCollection("SG-2026-TEST", STAFF), FulfilmentError);
+  assert.equal(db.notifications.mock.calls.length, 0);
+});
+
+// --- Reconciling ---------------------------------------------------------------
+
+test("only dispatch approvers can reconcile an uncertain booking", async () => {
+  fakeDb(order({}, { bookingOutcomeUncertain: true }));
+  await assert.rejects(reconcileUncertainBooking("SG-2026-TEST", { outcome: "NOT_CREATED" }, STAFF), (error: unknown) => error instanceof FulfilmentError && error.statusCode === 403);
+});
+
+test("reconcile NOT_CREATED unlocks a retry; CREATED records the portal shipment without booking again", async () => {
+  let db = fakeDb(order({}, { bookingOutcomeUncertain: true }));
+  await reconcileUncertainBooking("SG-2026-TEST", { outcome: "NOT_CREATED" }, ADMIN);
+  assert.equal(db.shippingUpdates[0]!.bookingOutcomeUncertain, false);
+
+  while (restores.length) restores.pop()!();
+  db = fakeDb(order({}, { bookingOutcomeUncertain: true }));
+  await assert.rejects(reconcileUncertainBooking("SG-2026-TEST", { outcome: "CREATED" }, ADMIN), FulfilmentError);
+  await reconcileUncertainBooking("SG-2026-TEST", { outcome: "CREATED", trackingNumber: "TCG555", courierCost: "98.5" }, ADMIN);
+  const update = db.shippingUpdates.at(-1)!;
+  assert.equal(update.trackingNumber, "TCG555");
+  assert.equal(update.bookingOutcomeUncertain, false);
+  assert.equal(String(update.courierCost), "98.5");
+});
+
+test("reconcile is refused when nothing is unresolved", async () => {
+  fakeDb(order());
+  await assert.rejects(reconcileUncertainBooking("SG-2026-TEST", { outcome: "NOT_CREATED" }, ADMIN), FulfilmentError);
+});
+
+// --- Permissions, lockers, views, costs ------------------------------------------
+
+test("dispatch approval: admins always, staff only when allowed", () => {
+  assert.equal(canApproveDispatch("ADMIN", { staffMayApproveDispatch: false }), true);
+  assert.equal(canApproveDispatch("STAFF", { staffMayApproveDispatch: false }), false);
+  assert.equal(canApproveDispatch("STAFF", { staffMayApproveDispatch: true }), true);
+});
+
+test("admin locker selection is validated and cleaned", () => {
+  assert.throws(() => parseLockerSelection({ id: "has spaces", name: "X" }), FulfilmentError);
+  assert.throws(() => parseLockerSelection({ id: "LKR-1" }), FulfilmentError);
+  assert.deepEqual(parseLockerSelection({ id: "LKR-1", name: " Menlyn <Locker> ", address: "Atterbury Rd" }), { id: "LKR-1", provider: null, name: "Menlyn Locker", address: "Atterbury Rd" });
+});
+
+test("fulfilment views keep payment and fulfilment separate", () => {
+  const packing = JSON.stringify(whereForFulfilmentView("awaiting_packing"));
+  assert.match(packing, /"paymentStatus":"PAID"/);
+  assert.match(packing, /"packedAt":null/);
+  assert.match(packing, /COURIER_DOOR/);
+  assert.doesNotMatch(packing, /COLLECTION/);
+  assert.match(JSON.stringify(whereForFulfilmentView("awaiting_payment")), /"paymentStatus":"PENDING"/);
+  assert.match(JSON.stringify(whereForFulfilmentView("collection")), /"deliveryMethod":"COLLECTION"/);
+});
+
+test("delivery costs: profit, loss and the over-charge flag", () => {
+  assert.deepEqual(computeDeliveryCosts({ deliveryFee: 90, estimated: 95, actual: null, packaging: 5 }), {
+    deliveryCharged: 90,
+    estimatedCourierCost: 95,
+    actualCourierCost: null,
+    packagingCost: 5,
+    profitOrLoss: -10,
+    costExceedsCharge: true,
+  });
+  const free = computeDeliveryCosts({ deliveryFee: 0, estimated: 95, actual: 101.4, packaging: null });
+  assert.equal(free.profitOrLoss, -101.4);
+  assert.equal(free.costExceedsCharge, true);
+  const none = computeDeliveryCosts({ deliveryFee: 60, estimated: null, actual: null, packaging: null });
+  assert.equal(none.profitOrLoss, null);
+  assert.equal(none.costExceedsCharge, false);
+});
+
+test("report month parsing falls back safely", () => {
+  assert.equal(parseReportMonth("2026-11").month, "2026-11");
+  assert.equal(parseReportMonth("2026-13", new Date("2026-12-12T00:00:00Z")).month, "2026-12");
+  assert.equal(parseReportMonth("drop table", new Date("2026-12-12T00:00:00Z")).month, "2026-12");
+  const { start, end } = parseReportMonth("2026-12");
+  assert.equal(start.toISOString(), "2026-12-01T00:00:00.000Z");
+  assert.equal(end.toISOString(), "2027-01-01T00:00:00.000Z");
+});
+
+// --- Checkout locker validation ----------------------------------------------------
+
+const BASE_ORDER = {
+  customer: { firstName: "Thandiwe", lastName: "Nkosi", email: "t@example.com", phone: "0821234567" },
+  paymentMethod: "BANK_TRANSFER",
+  items: [{ productSlug: "abc-colouring-book", quantity: 1 }],
+};
+
+test("a chosen locker replaces city and province at checkout", () => {
+  const result = validateOrderRequest({ ...BASE_ORDER, deliveryMethod: "COURIER_LOCKER", lockerPickupPoint: { id: "LKR-1", name: "Menlyn Locker", provider: "tcg-locker" } });
+  assert.equal(result.isValid, true);
+  assert.equal(result.value?.lockerPickupPoint?.id, "LKR-1");
+  assert.equal(result.value?.deliveryAddress, null);
+});
+
+test("without a chosen locker, city and province are still required (fallback unchanged)", () => {
+  assert.equal(validateOrderRequest({ ...BASE_ORDER, deliveryMethod: "COURIER_LOCKER", deliveryAddress: {} }).isValid, false);
+  const ok = validateOrderRequest({ ...BASE_ORDER, deliveryMethod: "COURIER_LOCKER", deliveryAddress: { city: "Pretoria", province: "Gauteng" } });
+  assert.equal(ok.isValid, true);
+  assert.equal(ok.value?.lockerPickupPoint, null);
+});
+
+test("a malformed locker is rejected, and lockers are ignored for other methods", () => {
+  const bad = validateOrderRequest({ ...BASE_ORDER, deliveryMethod: "COURIER_LOCKER", lockerPickupPoint: { id: "x y", name: "" } });
+  assert.equal(bad.isValid, false);
+  assert.ok(bad.errors.some((e) => e.field === "lockerPickupPoint"));
+  const collection = validateOrderRequest({ ...BASE_ORDER, deliveryMethod: "COLLECTION", collectionCity: "Pretoria", lockerPickupPoint: { id: "LKR-1", name: "X" } });
+  assert.equal(collection.isValid, true);
+  assert.equal(collection.value?.lockerPickupPoint, null);
+});

@@ -25,6 +25,9 @@ export type EmailTemplateName =
   | "order-processing"
   | "order-cancelled"
   | "courier-collected"
+  // Milestone 206.
+  | "shipment-dispatched"
+  | "collection-ready"
   | "out-for-delivery"
   | "delivered"
   | "admin-delivery-exception"
@@ -140,6 +143,25 @@ export interface OrderEmailData {
   // containsPreorder is false.
   containsPreorder?: boolean;
   latestPreorderReleaseAt?: Date | null;
+  // Milestone 206: set only on courier stage emails, once a booking exists.
+  trackingNumber?: string | null;
+  trackingUrl?: string | null;
+}
+
+export interface ShipmentDispatchedEmailData {
+  orderNumber: string;
+  customerFirstName: string;
+  courierName: string;
+  trackingNumber: string | null;
+  trackingUrl: string | null;
+  deliveryMethod: string;
+  lockerName: string | null;
+}
+
+export interface CollectionReadyEmailData {
+  orderNumber: string;
+  customerFirstName: string;
+  collectionCity: string | null;
 }
 
 export interface EnquiryEmailData {

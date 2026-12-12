@@ -56,6 +56,23 @@ const BASE_ORDER = {
   hasPhysicalItems: true,
   hasDigitalItems: false,
   isDigitalOnly: false,
+  // Milestone 206: admin-only fulfilment detail the order page now reads.
+  fulfilment: {
+    parcel: { weightKg: 0.8, lengthCm: 32, widthCm: 24, heightCm: 4 },
+    packagingProfileId: null,
+    packagingCost: null,
+    packedAt: "2026-07-01T01:30:00.000Z",
+    readyForCollectionAt: null,
+    courierEstimatedCost: 117,
+    dispatchApprovedAt: "2026-07-01T01:59:00.000Z",
+    bookingInFlightAt: null,
+    bookingOutcomeUncertain: false,
+    locker: null,
+    events: [],
+    costs: { deliveryCharged: 100, estimatedCourierCost: 117, actualCourierCost: 117, packagingCost: null, profitOrLoss: -17, costExceedsCharge: true },
+    canApproveDispatch: true,
+    courier: { connected: true, bookingEnabled: true, autoBookingEnabled: false, lockerPickerEnabled: false, bookingCostLimit: null },
+  },
 };
 
 function mockOrder(page, order) {

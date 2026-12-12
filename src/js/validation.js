@@ -57,8 +57,15 @@ export function validateCheckoutForm(data) {
   }
 
   const requiresFullAddress = data.deliveryMethod === "COURIER_DOOR";
-  const requiresAreaOnly = data.deliveryMethod === "COURIER_LOCKER";
+  // Milestone 206: with the locker picker on, a chosen locker replaces
+  // city/province; without it the area fields stay the fallback.
+  const lockerPickerOn = data.lockerPickerAvailable === "true";
+  const requiresAreaOnly = data.deliveryMethod === "COURIER_LOCKER" && !lockerPickerOn;
   const requiresCollectionCity = data.deliveryMethod === "COLLECTION";
+
+  if (data.deliveryMethod === "COURIER_LOCKER" && lockerPickerOn && !isRequired(data.lockerId)) {
+    errors.lockerId = "Please choose a Courier Guy locker.";
+  }
 
   if (requiresFullAddress || requiresAreaOnly) {
     if (!isRequired(data.city)) errors.city = "City is required.";

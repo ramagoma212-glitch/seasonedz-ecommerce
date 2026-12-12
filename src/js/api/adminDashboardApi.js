@@ -19,6 +19,7 @@ function buildQuery(params) {
   if (params.type) query.set("type", params.type);
   if (params.categoryId) query.set("categoryId", params.categoryId);
   if (params.search) query.set("search", params.search);
+  if (params.view) query.set("view", params.view);
   const qs = query.toString();
   return qs ? `?${qs}` : "";
 }
@@ -67,34 +68,6 @@ export function updateAdminShipping(orderNumber, fields) {
 // always the order's own existing, authoritative Payment.amount.
 export function confirmAdminManualPayment(orderNumber) {
   return adminRequest(`/admin/orders/${encodeURIComponent(orderNumber)}/confirm-payment`, { method: "PATCH" });
-}
-
-// Version 7, Milestone 108: admin-only Courier Guy rate quote — no
-// booking/shipment endpoint is called anywhere behind this (see
-// backend/src/services/courierGuy.service.ts's own header comment).
-// Returns a clean disabled/error message when Courier Guy isn't
-// enabled or configured yet — never requires a real API key on the
-// frontend, since the backend is the only thing that ever calls
-// Courier Guy directly.
-export function getAdminCourierQuote(orderNumber, payload) {
-  return adminRequest(`/admin/orders/${encodeURIComponent(orderNumber)}/courier/quote`, {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
-}
-
-// Version 7, Milestone 112: admin-only Courier Guy BOOKING — creates a
-// real Courier Guy shipment (never a label/waybill). Gated server-side
-// behind COURIER_GUY_BOOKING_ENABLED (separate from the quote flag
-// above, defaults false) — see courierGuy.service.ts's own header
-// comment. paymentConfirmed is the admin's own explicit attestation,
-// required by the backend whenever the order's paymentStatus isn't
-// already PAID; never assumed true here.
-export function bookAdminCourier(orderNumber, payload) {
-  return adminRequest(`/admin/orders/${encodeURIComponent(orderNumber)}/courier/book`, {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
 }
 
 export function getAdminEnquiries(params = {}) {

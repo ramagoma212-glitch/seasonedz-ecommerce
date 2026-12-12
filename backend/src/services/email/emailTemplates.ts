@@ -21,7 +21,9 @@ import type {
   AffiliateApplicationActionRequiredEmailData,
   AffiliateApplicationSubmittedEmailData,
   AffiliateEmailData,
+  CollectionReadyEmailData,
   CommissionEmailData,
+  ShipmentDispatchedEmailData,
   EmailVerificationEmailData,
   EnquiryEmailData,
   OrderEmailData,
@@ -609,7 +611,7 @@ export function renderCourierCollectedEmail(order: OrderEmailData): RenderedEmai
   const subject = `Order ${order.orderNumber} Is On Its Way`;
   const body = `Hi ${order.customerFirstName},
 
-Your Seasonedz Group order ${order.orderNumber} has been collected by ${formatDeliveryMethodLabel(order.deliveryMethod)} and is on its way to you.
+Your Seasonedz Group order ${order.orderNumber} has been collected by ${formatDeliveryMethodLabel(order.deliveryMethod)} and is on its way to you.${trackingLines(order.orderNumber, order.trackingNumber, order.trackingUrl)}
 
 You're welcome to check its progress any time using your order number.
 
@@ -625,7 +627,7 @@ export function renderOutForDeliveryEmail(order: OrderEmailData): RenderedEmail 
   const subject = `Order ${order.orderNumber} Is Out for Delivery`;
   const body = `Hi ${order.customerFirstName},
 
-Your Seasonedz Group order ${order.orderNumber} is out for delivery today.
+Your Seasonedz Group order ${order.orderNumber} is out for delivery today.${trackingLines(order.orderNumber, order.trackingNumber, order.trackingUrl)}
 
 ${CONTACT_LINE}
 
@@ -640,6 +642,52 @@ export function renderDeliveredEmail(order: OrderEmailData): RenderedEmail {
   const body = `Hi ${order.customerFirstName},
 
 Your Seasonedz Group order ${order.orderNumber} has been delivered. We hope you love it!
+
+${CONTACT_LINE}
+
+Warm regards,
+Seasonedz Group`;
+
+  return { subject, body };
+}
+
+// Milestone 206: tracking details for courier emails. The Courier Guy
+// link is only shown when the booking returned one; our own Track Order
+// page always works with the order number.
+function trackingLines(orderNumber: string, trackingNumber: string | null | undefined, trackingUrl: string | null | undefined): string {
+  if (!trackingNumber) return "";
+  const courierLink = trackingUrl ? `\nTrack with The Courier Guy: ${trackingUrl}` : "";
+  return `\n\nTracking number: ${trackingNumber}${courierLink}\nTrack on our site: ${SITE_TRACK_ORDER_URL}?order=${encodeURIComponent(orderNumber)}`;
+}
+
+const SITE_TRACK_ORDER_URL = "https://www.seasonedzgroup.co.za/track-order";
+
+export function renderShipmentDispatchedEmail(data: ShipmentDispatchedEmailData): RenderedEmail {
+  const subject = `Order ${data.orderNumber} Has Been Booked With ${data.courierName}`;
+  const destination =
+    data.deliveryMethod === "COURIER_LOCKER"
+      ? `It will be delivered to the Courier Guy locker you chose${data.lockerName ? `: ${data.lockerName}` : ""}. You'll get a message from The Courier Guy with your collection code when it arrives.`
+      : "It will be delivered to the address you gave at checkout.";
+  const body = `Hi ${data.customerFirstName},
+
+Good news: your Seasonedz Group order ${data.orderNumber} is packed and booked with ${data.courierName}. ${destination}${trackingLines(data.orderNumber, data.trackingNumber, data.trackingUrl)}
+
+${CONTACT_LINE}
+
+Warm regards,
+Seasonedz Group`;
+
+  return { subject, body };
+}
+
+export function renderCollectionReadyEmail(data: CollectionReadyEmailData): RenderedEmail {
+  const subject = `Order ${data.orderNumber} Is Ready for Collection`;
+  const place = data.collectionCity ? ` in ${data.collectionCity}` : "";
+  const body = `Hi ${data.customerFirstName},
+
+Your Seasonedz Group order ${data.orderNumber} is ready for collection${place}.
+
+We'll be in touch shortly to agree a collection time and the exact place. Please bring your order number when you collect.
 
 ${CONTACT_LINE}
 

@@ -441,24 +441,9 @@ const courierGuyCollectionCode = getOptionalEnv("COURIER_GUY_COLLECTION_CODE");
 // collection address (never a residential pickup) — optional to set
 // explicitly, per the task's own env variable list.
 const courierGuyCollectionType = getEnv("COURIER_GUY_COLLECTION_TYPE", "business");
-// Safe defaults for a small book/marker-pack parcel (Milestone 107's
-// planning review) — always overridable by the admin per-quote in the
-// UI, never assumed to be exactly right for every order.
-const courierGuyDefaultParcelWeightKg = Number(getEnv("COURIER_GUY_DEFAULT_PARCEL_WEIGHT_KG", "0.3"));
-const courierGuyDefaultParcelLengthCm = Number(getEnv("COURIER_GUY_DEFAULT_PARCEL_LENGTH_CM", "30"));
-const courierGuyDefaultParcelWidthCm = Number(getEnv("COURIER_GUY_DEFAULT_PARCEL_WIDTH_CM", "22"));
-const courierGuyDefaultParcelHeightCm = Number(getEnv("COURIER_GUY_DEFAULT_PARCEL_HEIGHT_CM", "3"));
-
-for (const [name, value] of [
-  ["COURIER_GUY_DEFAULT_PARCEL_WEIGHT_KG", courierGuyDefaultParcelWeightKg],
-  ["COURIER_GUY_DEFAULT_PARCEL_LENGTH_CM", courierGuyDefaultParcelLengthCm],
-  ["COURIER_GUY_DEFAULT_PARCEL_WIDTH_CM", courierGuyDefaultParcelWidthCm],
-  ["COURIER_GUY_DEFAULT_PARCEL_HEIGHT_CM", courierGuyDefaultParcelHeightCm],
-] as const) {
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new Error(`${name} must be a positive number — got: "${process.env[name]}".`);
-  }
-}
+// Milestone 206: there are deliberately no default parcel measurements.
+// Staff enter the real weight and size of each parcel before quoting or
+// booking (see Shipping.parcel* in prisma/schema.prisma).
 
 if (courierGuyEnabled) {
   // Named individually (never the values) — same intent as the
@@ -607,6 +592,10 @@ export function resolveCourierGuyWebhookSecret(params: { statusSyncEnabled: bool
 }
 
 const courierGuyStatusSyncEnabled = getEnv("COURIER_GUY_STATUS_SYNC_ENABLED", "false").trim().toLowerCase() === "true";
+// Milestone 206: the customer-facing locker search calls Courier Guy's
+// pickup-point lookup, which has not yet been verified against the real
+// account. Off by default; checkout keeps the city/province fallback.
+const courierGuyLockerPickerEnabled = getEnv("COURIER_GUY_LOCKER_PICKER_ENABLED", "false").trim().toLowerCase() === "true";
 const courierGuyWebhookSecret = resolveCourierGuyWebhookSecret({
   statusSyncEnabled: courierGuyStatusSyncEnabled,
   rawSecret: getOptionalEnv("COURIER_GUY_WEBHOOK_SECRET"),
@@ -824,10 +813,6 @@ export const env = {
   courierGuyCollectionCountry,
   courierGuyCollectionCode,
   courierGuyCollectionType,
-  courierGuyDefaultParcelWeightKg,
-  courierGuyDefaultParcelLengthCm,
-  courierGuyDefaultParcelWidthCm,
-  courierGuyDefaultParcelHeightCm,
   // Courier Guy booking — see the block above. All undefined unless
   // COURIER_GUY_BOOKING_ENABLED is explicitly set.
   courierGuyBookingEnabled,
@@ -845,6 +830,7 @@ export const env = {
   // courierGuyWebhookSecret is undefined unless explicitly set; never
   // logged anywhere, never returned in any response.
   courierGuyStatusSyncEnabled,
+  courierGuyLockerPickerEnabled,
   courierGuyWebhookSecret,
   // Social sign-in — see the block above. Client secrets/private keys
   // are undefined unless explicitly set; never logged anywhere. The

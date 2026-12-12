@@ -55,6 +55,7 @@ function baseInput(overrides: Partial<ValidatedOrderInput> = {}): ValidatedOrder
       deliveryNotes: null,
     },
     collectionCity: null,
+    lockerPickupPoint: null,
     paymentMethod: "BANK_TRANSFER" as ValidatedOrderInput["paymentMethod"],
     items: [{ productSlug: "test-product", quantity: 1, giftWrap: false, giftMessage: null, variantId: null }],
     referralAttribution: null,

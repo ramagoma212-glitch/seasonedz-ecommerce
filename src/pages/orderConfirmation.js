@@ -207,7 +207,11 @@ function renderBackendOrderConfirmation(order) {
                 ? `<p><strong>Collection location:</strong> ${escapeHtml(order.collectionCity ?? "To be confirmed")}</p>
                    <p>Collection by arrangement. We'll be in touch to confirm details.</p>`
                 : order.deliveryMethod === "COURIER_LOCKER"
-                  ? order.deliveryAddress
+                  ? order.locker
+                    ? `<p><strong>${escapeHtml(order.locker.name)}</strong></p>
+                       ${order.locker.address ? `<p>${escapeHtml(order.locker.address)}</p>` : ""}
+                       <p>The Courier Guy will message you when your parcel is in this locker.</p>`
+                    : order.deliveryAddress
                     ? `<p>${escapeHtml(order.deliveryAddress.city)}, ${escapeHtml(order.deliveryAddress.province)}</p>
                        <p>We'll arrange the nearest Courier Guy locker to this area and confirm it with you before dispatch.</p>
                        ${order.deliveryAddress.deliveryNotes ? `<p><strong>Notes:</strong> ${escapeHtml(order.deliveryAddress.deliveryNotes)}</p>` : ""}`

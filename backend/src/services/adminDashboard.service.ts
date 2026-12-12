@@ -7,6 +7,7 @@
 
 import { EnquiryStatus, EnquiryType, OrderStatus, PaymentMethod, PaymentStatus, Prisma, ProductStatus } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
+import { whereForFulfilmentView, type FulfilmentView } from "./courierFulfilment.service.js";
 
 const RECENT_ORDERS_LIMIT = 10;
 const RECENT_ENQUIRIES_LIMIT = 10;
@@ -21,7 +22,7 @@ const MANUAL_REMINDERS: readonly string[] = [
   "Check pending Bank Transfer payments against the bank account.",
   "Confirm delivery details before packing each order.",
   "Pack confirmed orders.",
-  "Book courier manually. No courier API is connected yet.",
+  "Record each parcel's real weight and size, confirm it packed, then approve the courier booking on the order page.",
   "Respond to new enquiries.",
 ];
 
@@ -47,6 +48,7 @@ const orderListSelect = {
   // order at a glance, without a second query per row.
   containsPreorder: true,
   latestPreorderReleaseAt: true,
+  deliveryMethod: true,
 } satisfies Prisma.OrderSelect;
 
 type OrderListRow = Prisma.OrderGetPayload<{ select: typeof orderListSelect }>;
@@ -64,6 +66,7 @@ export interface AdminOrderListItem {
   itemCount: number;
   containsPreorder: boolean;
   latestPreorderReleaseAt: Date | null;
+  deliveryMethod: string;
 }
 
 function toAdminOrderListItem(order: OrderListRow): AdminOrderListItem {
@@ -80,6 +83,7 @@ function toAdminOrderListItem(order: OrderListRow): AdminOrderListItem {
     itemCount: order._count.items,
     containsPreorder: order.containsPreorder,
     latestPreorderReleaseAt: order.latestPreorderReleaseAt,
+    deliveryMethod: order.deliveryMethod,
   };
 }
 
@@ -207,6 +211,8 @@ export interface AdminOrderListFilters {
   limit: number;
   status?: OrderStatus;
   paymentStatus?: PaymentStatus;
+  // Milestone 206: fulfilment views (see courierFulfilment.service.ts).
+  view?: FulfilmentView;
 }
 
 export interface AdminOrderListResult {
@@ -218,9 +224,11 @@ export interface AdminOrderListResult {
 }
 
 export async function listOrdersForAdmin(filters: AdminOrderListFilters): Promise<AdminOrderListResult> {
-  const where: Prisma.OrderWhereInput = {};
-  if (filters.status) where.status = filters.status;
-  if (filters.paymentStatus) where.paymentStatus = filters.paymentStatus;
+  const conditions: Prisma.OrderWhereInput[] = [];
+  if (filters.status) conditions.push({ status: filters.status });
+  if (filters.paymentStatus) conditions.push({ paymentStatus: filters.paymentStatus });
+  if (filters.view) conditions.push(whereForFulfilmentView(filters.view));
+  const where: Prisma.OrderWhereInput = conditions.length ? { AND: conditions } : {};
 
   const [total, orders] = await Promise.all([
     prisma.order.count({ where }),

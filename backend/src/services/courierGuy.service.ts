@@ -1,48 +1,35 @@
-// Courier Guy admin-only RATE QUOTE + BOOKING service (Version 7,
-// Milestone 108 quote, Milestone 112 booking).
+// Courier Guy (ShipLogic) integration: quotes, approved booking,
+// waybills, locker search and post-payment preparation.
 //
-// Quote calls ONLY POST {baseUrl}/rates. Booking calls ONLY POST
-// {baseUrl}/shipments, and ONLY when both env.courierGuyEnabled AND
-// env.courierGuyBookingEnabled are true — the booking flag is
-// deliberately separate and defaults to false, since a booking creates
-// a real, billable Courier Guy shipment while a quote is read-only.
-// This file must NEVER call a label/waybill-download endpoint (e.g.
-// POST /shipments/label) — that is explicitly out of scope for
-// Milestone 112 (see bookCourierShipment()'s own comment) and is not
-// implemented anywhere in this codebase.
+// History: Milestone 108 (quotes), 112 (manual booking), 139/141
+// (automatic booking, quote-first), Milestone 206 (this rework):
+//   - No default parcel. Quotes and bookings use the real weight and
+//     size staff recorded on the order's Shipping row.
+//   - Booking needs a PAID order, a packed parcel, an authorised
+//     approval (or the separately enabled automatic path), and an atomic
+//     claim on the Shipping row so two clicks can never book twice.
+//   - A booking whose outcome is unknown (timeout, 5xx, unreadable 2xx)
+//     is marked uncertain and blocks every retry until staff reconcile
+//     it against the Courier Guy portal.
+//   - Customer Collection and digital-only orders are never booked.
 //
-// Fails closed: quote fails before any network call if
-// courierGuyEnabled is false; booking fails before any network call if
-// either courierGuyEnabled or courierGuyBookingEnabled is false — the
-// same discipline env.payfastEnabled/PayFast already uses.
+// Every network call is gated by env flags that default to false
+// (COURIER_GUY_ENABLED, COURIER_GUY_BOOKING_ENABLED,
+// COURIER_GUY_AUTO_BOOKING_ENABLED, COURIER_GUY_LOCKER_PICKER_ENABLED).
 //
-// Parcel field names (submitted_length_cm/width_cm/height_cm/weight_kg)
-// and address fields (company/street_address/local_area/city/zone/
-// country/code/type) match ShipLogic's own publicly documented rate-
-// request schema — the same address field names the Milestone 108 task
-// confirmed. The exact RESPONSE shape for a successful quote was not
-// included in what that milestone was given, so normalizeQuoteResponse()
-// below deliberately does not assume one fixed shape — it tries several
-// plausible common field names per rate option and skips (never
-// crashes on) any entry it can't make sense of, only failing with a
-// clear, distinct error if literally nothing in the response can be
-// recognised as a rate option at all. This was verified against the
-// real sandbox and production /rates responses in Milestones 109/110.
-//
-// Booking's collection_contact/delivery_contact field names
-// (name/mobile_number/email) are a best-effort assumption based on
-// ShipLogic's typical contact-object schema — Milestone 112's own task
-// did not include an exact contact-field spec (only that
-// collection_contact/delivery_contact objects are required), so this
-// must be verified against a real sandbox booking response before
-// COURIER_GUY_BOOKING_ENABLED is ever set to true, exactly the same
-// "verify before relying on it" caveat the quote code already applied
-// to service_level/response fields.
+// Field names marked "unverified" (pickup points, labels) follow
+// ShipLogic's public naming but could not be checked against the live
+// documentation, which refuses automated readers; they must be confirmed
+// with the real account before the related flag is switched on. Response
+// parsing is defensive throughout and fails safe, never guessing.
 
-import { FulfilmentStatus, OrderStatus, PaymentMethod, PaymentStatus, Prisma, ProductType } from "@prisma/client";
+import { DeliveryMethod, FulfilmentStatus, OrderStatus, PaymentStatus, Prisma, ProductType } from "@prisma/client";
 import { courierGuyConfig } from "../config/courierGuy.js";
 import { isProduction } from "../config/env.js";
 import { prisma } from "../config/prisma.js";
+import * as notificationEngine from "./notificationEngine.service.js";
+import { renderShipmentDispatchedEmail } from "./email/emailTemplates.js";
+import { canApproveDispatch, getCourierSettings, recordCourierEvent, type CourierEventActor } from "./courierSettings.service.js";
 
 export class CourierQuoteError extends Error {
   statusCode: number;
@@ -54,19 +41,41 @@ export class CourierQuoteError extends Error {
   }
 }
 
-const MIN_PARCEL_WEIGHT_KG = 0.01;
-const MAX_PARCEL_WEIGHT_KG = 50;
-const MIN_PARCEL_DIMENSION_CM = 1;
-const MAX_PARCEL_DIMENSION_CM = 200;
-const QUOTE_REQUEST_TIMEOUT_MS = 10_000;
+export class CourierBookingError extends Error {
+  statusCode: number;
+  code?: string;
 
-export interface ParcelInput {
-  weightKg?: unknown;
-  lengthCm?: unknown;
-  widthCm?: unknown;
-  heightCm?: unknown;
-  declaredValue?: unknown;
+  constructor(message: string, statusCode = 400, code?: string) {
+    super(message);
+    this.name = "CourierBookingError";
+    this.statusCode = statusCode;
+    this.code = code;
+  }
 }
+
+export class CourierLockerError extends Error {
+  statusCode: number;
+
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = "CourierLockerError";
+    this.statusCode = statusCode;
+  }
+}
+
+const REQUEST_TIMEOUT_MS = 10_000;
+const BOOKING_REQUEST_TIMEOUT_MS = 15_000;
+const MAX_SERVICE_FIELD_LENGTH = 200;
+// A claim older than this means the process died mid-booking: treated as
+// an uncertain outcome, never silently released.
+export const BOOKING_IN_FLIGHT_STALE_MS = 2 * 60 * 1000;
+// Automatic booking never touches orders placed before this milestone
+// went live, so none of the historical orders can be booked by itself.
+export const AUTO_BOOKING_EARLIEST_ORDER_DATE = new Date("2026-12-12T22:00:00.000Z");
+// A booking whose real charge differs from the quote by more than this
+// (in rand, or as a fraction of the quote) is flagged for the owner.
+const COST_DIFFERENCE_ABSOLUTE = 5;
+const COST_DIFFERENCE_RATIO = 0.1;
 
 export interface QuoteOption {
   serviceName: string;
@@ -82,73 +91,59 @@ export interface QuoteOption {
 export interface QuoteResult {
   options: QuoteOption[];
   message?: string;
+  parcel?: { weightKg: number; lengthCm: number; widthCm: number; heightCm: number };
+  bookingCostLimit?: number | null;
 }
 
-// validateParcel()/validateOrderDeliveryAddress() below are shared by
-// both getCourierQuote() and bookCourierShipment() — each caller's own
-// controller only catches its own error class (getCourierQuoteHandler
-// catches CourierQuoteError, bookCourierShipmentHandler catches
-// CourierBookingError), so a shared validator must throw whichever
-// class its caller passes in, not a hardcoded one — otherwise a
-// booking-time validation failure would fall through to a generic
-// unhandled-error 500 instead of the clean 400 it should be.
-interface CourierErrorConstructor {
-  new (message: string, statusCode?: number): Error & { statusCode: number };
+// --- Shared order shape and validation ---------------------------------------
+
+const courierOrderSelect = {
+  id: true,
+  orderNumber: true,
+  createdAt: true,
+  customerFirstName: true,
+  customerLastName: true,
+  customerEmail: true,
+  customerPhone: true,
+  status: true,
+  paymentStatus: true,
+  fulfilmentStatus: true,
+  deliveryMethod: true,
+  deliveryFee: true,
+  deliveryStreetAddress: true,
+  deliverySuburb: true,
+  deliveryCity: true,
+  deliveryProvince: true,
+  deliveryPostalCode: true,
+  deliveryCountry: true,
+  lockerPickupPointId: true,
+  lockerPickupPointProvider: true,
+  lockerPickupPointName: true,
+  latestPreorderReleaseAt: true,
+  items: { select: { productType: true } },
+  shipping: {
+    select: {
+      id: true,
+      trackingNumber: true,
+      courierShipmentId: true,
+      courierBookedAt: true,
+      parcelWeightKg: true,
+      parcelLengthCm: true,
+      parcelWidthCm: true,
+      parcelHeightCm: true,
+      packedAt: true,
+      bookingInFlightAt: true,
+      bookingOutcomeUncertain: true,
+    },
+  },
+} satisfies Prisma.OrderSelect;
+
+type CourierOrder = Prisma.OrderGetPayload<{ select: typeof courierOrderSelect }>;
+
+async function loadCourierOrder(orderNumber: string): Promise<CourierOrder | null> {
+  return prisma.order.findUnique({ where: { orderNumber }, select: courierOrderSelect });
 }
 
-function parseParcelNumber(raw: unknown, fieldName: string, fallback: number, min: number, max: number, ErrorClass: CourierErrorConstructor): number {
-  if (raw === undefined || raw === null || raw === "") return fallback;
-
-  const value = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(value)) {
-    throw new ErrorClass(`${fieldName} must be a number.`);
-  }
-  if (value < min || value > max) {
-    throw new ErrorClass(`${fieldName} must be between ${min} and ${max}.`);
-  }
-  return value;
-}
-
-function parseOptionalDeclaredValue(raw: unknown, ErrorClass: CourierErrorConstructor): number | undefined {
-  if (raw === undefined || raw === null || raw === "") return undefined;
-  const value = typeof raw === "number" ? raw : Number(raw);
-  if (!Number.isFinite(value) || value < 0) {
-    throw new ErrorClass("declaredValue must be a non-negative number.");
-  }
-  return value;
-}
-
-function validateParcel(input: ParcelInput, ErrorClass: CourierErrorConstructor) {
-  const weightKg = parseParcelNumber(input.weightKg, "weightKg", courierGuyConfig.defaultParcel.weightKg, MIN_PARCEL_WEIGHT_KG, MAX_PARCEL_WEIGHT_KG, ErrorClass);
-  const lengthCm = parseParcelNumber(input.lengthCm, "lengthCm", courierGuyConfig.defaultParcel.lengthCm, MIN_PARCEL_DIMENSION_CM, MAX_PARCEL_DIMENSION_CM, ErrorClass);
-  const widthCm = parseParcelNumber(input.widthCm, "widthCm", courierGuyConfig.defaultParcel.widthCm, MIN_PARCEL_DIMENSION_CM, MAX_PARCEL_DIMENSION_CM, ErrorClass);
-  const heightCm = parseParcelNumber(input.heightCm, "heightCm", courierGuyConfig.defaultParcel.heightCm, MIN_PARCEL_DIMENSION_CM, MAX_PARCEL_DIMENSION_CM, ErrorClass);
-  const declaredValue = parseOptionalDeclaredValue(input.declaredValue, ErrorClass);
-
-  return { weightKg, lengthCm, widthCm, heightCm, declaredValue };
-}
-
-// South Africa is the only country this business ships within today
-// (backend/src/config/delivery.ts's DEFAULT_COUNTRY) — every order's
-// deliveryCountry column is realistically always "South Africa".
-// ShipLogic's address schema expects an ISO country code (the
-// collection address config already uses "ZA"), so this maps the one
-// real value this codebase ever produces rather than guessing a
-// general-purpose country-name-to-code table it doesn't need.
-function toCountryCode(country: string): string {
-  const trimmed = country.trim();
-  if (trimmed.toLowerCase() === "south africa") return "ZA";
-  if (/^[A-Za-z]{2}$/.test(trimmed)) return trimmed.toUpperCase();
-  return trimmed;
-}
-
-// Version 7, Milestone 168C: the address fields are `string | null` on
-// Order now (Customer Collection orders have no physical address at
-// all — see prisma/schema.prisma) — widened to match. This is a
-// type-only change: validateOrderDeliveryAddress() below already
-// guards every field with `?.trim()` before use, so a null value was
-// already handled safely at runtime (correctly rejected as "missing")
-// even before this type existed to describe it.
 export interface OrderDeliveryFields {
   customerFirstName: string;
   customerLastName: string;
@@ -158,6 +153,18 @@ export interface OrderDeliveryFields {
   deliveryProvince: string | null;
   deliveryPostalCode: string | null;
   deliveryCountry: string;
+}
+
+interface CourierErrorConstructor {
+  new (message: string, statusCode?: number): Error & { statusCode: number };
+}
+
+// South Africa is the only country this business ships within.
+function toCountryCode(country: string): string {
+  const trimmed = country.trim();
+  if (trimmed.toLowerCase() === "south africa") return "ZA";
+  if (/^[A-Za-z]{2}$/.test(trimmed)) return trimmed.toUpperCase();
+  return trimmed;
 }
 
 function validateOrderDeliveryAddress(order: OrderDeliveryFields, ErrorClass: CourierErrorConstructor) {
@@ -172,6 +179,18 @@ function validateOrderDeliveryAddress(order: OrderDeliveryFields, ErrorClass: Co
   if (missing.length > 0) {
     throw new ErrorClass(`This order's delivery address is missing: ${missing.join(", ")}.`, 400);
   }
+}
+
+function missingConnectionConfig(): string[] {
+  const missing: string[] = [];
+  if (!courierGuyConfig.apiKey) missing.push("API key");
+  if (!courierGuyConfig.collection.company) missing.push("collection company");
+  if (!courierGuyConfig.collection.streetAddress) missing.push("collection street address");
+  if (!courierGuyConfig.collection.localArea) missing.push("collection local area");
+  if (!courierGuyConfig.collection.city) missing.push("collection city");
+  if (!courierGuyConfig.collection.zone) missing.push("collection zone");
+  if (!courierGuyConfig.collection.code) missing.push("collection postal code");
+  return missing;
 }
 
 function buildCollectionAddress() {
@@ -190,11 +209,6 @@ function buildCollectionAddress() {
 
 function buildDeliveryAddress(order: OrderDeliveryFields) {
   return {
-    // ShipLogic's documented address schema has no separate "contact
-    // name" field alongside "company" — best-effort mapping, using the
-    // customer's name since this is a residential address, not a
-    // business. Verify against the real sandbox schema before ever
-    // using this for a real booking (out of scope here).
     company: `${order.customerFirstName} ${order.customerLastName}`.trim(),
     street_address: order.deliveryStreetAddress,
     local_area: order.deliverySuburb,
@@ -206,7 +220,40 @@ function buildDeliveryAddress(order: OrderDeliveryFields) {
   };
 }
 
-function buildParcels(parcel: { weightKg: number; lengthCm: number; widthCm: number; heightCm: number }) {
+// Door delivery sends the verified address; locker delivery sends the
+// chosen pickup point (field names unverified, see header).
+function buildDestination(order: CourierOrder, ErrorClass: CourierErrorConstructor): Record<string, unknown> {
+  if (order.deliveryMethod === DeliveryMethod.COURIER_LOCKER) {
+    if (!order.lockerPickupPointId) {
+      throw new ErrorClass("Choose the customer's Courier Guy locker for this order before quoting or booking.", 400);
+    }
+    const destination: Record<string, unknown> = { delivery_pickup_point_id: order.lockerPickupPointId };
+    if (order.lockerPickupPointProvider) destination.delivery_pickup_point_provider = order.lockerPickupPointProvider;
+    return destination;
+  }
+  validateOrderDeliveryAddress(order, ErrorClass);
+  return { delivery_address: buildDeliveryAddress(order) };
+}
+
+interface StoredParcel {
+  weightKg: number;
+  lengthCm: number;
+  widthCm: number;
+  heightCm: number;
+}
+
+function storedParcel(order: CourierOrder): StoredParcel | null {
+  const s = order.shipping;
+  if (!s || !s.parcelWeightKg || !s.parcelLengthCm || !s.parcelWidthCm || !s.parcelHeightCm) return null;
+  return {
+    weightKg: s.parcelWeightKg.toNumber(),
+    lengthCm: s.parcelLengthCm.toNumber(),
+    widthCm: s.parcelWidthCm.toNumber(),
+    heightCm: s.parcelHeightCm.toNumber(),
+  };
+}
+
+function buildParcels(parcel: StoredParcel) {
   return [
     {
       submitted_length_cm: parcel.lengthCm,
@@ -217,19 +264,17 @@ function buildParcels(parcel: { weightKg: number; lengthCm: number; widthCm: num
   ];
 }
 
-// --- Response normalisation ------------------------------------------------
-//
-// See this file's own header comment for why the exact shape isn't
-// assumed. findRateArray() accepts a bare array or an array nested
-// under a few plausible keys; mapRateEntry() tries several plausible
-// field names per entry and returns null (skip, never throw) for an
-// entry it can't make sense of.
+export function isDigitalOnlyOrder(items: { productType: ProductType }[]): boolean {
+  return !items.some((item) => item.productType === ProductType.PHYSICAL);
+}
 
-function findRateArray(raw: unknown): unknown[] | null {
+// --- Response normalisation ----------------------------------------------------
+
+function findArray(raw: unknown, keys: string[]): unknown[] | null {
   if (Array.isArray(raw)) return raw;
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
-    for (const key of ["rates", "data", "results"]) {
+    for (const key of keys) {
       if (Array.isArray(obj[key])) return obj[key] as unknown[];
     }
   }
@@ -261,10 +306,6 @@ function mapRateEntry(entry: unknown): QuoteOption | null {
 
   const serviceName = typeof serviceNameRaw === "string" ? serviceNameRaw : undefined;
   const price = typeof priceRaw === "number" ? priceRaw : Number(priceRaw);
-
-  // serviceName and a real numeric price are the two fields an admin
-  // actually needs to pick a service — an entry missing either isn't
-  // usable, so it's skipped rather than shown with blanks.
   if (!serviceName || !Number.isFinite(price)) return null;
 
   const serviceLevelCodeRaw = pickFirst(obj, ["service_level.code", "serviceLevelCode", "code"]);
@@ -282,107 +323,43 @@ function mapRateEntry(entry: unknown): QuoteOption | null {
     etaTo: typeof etaToRaw === "string" || typeof etaToRaw === "number" ? etaToRaw : null,
     providerReference: referenceRaw !== undefined ? String(referenceRaw) : null,
   };
-
-  // Only attached outside production, and only to help diagnose a
-  // response shape this normalizer didn't fully expect.
-  if (!isProduction) {
-    option.rawProvider = entry;
-  }
-
+  if (!isProduction) option.rawProvider = entry;
   return option;
 }
 
 export function normalizeQuoteResponse(raw: unknown): QuoteResult {
-  const rateArray = findRateArray(raw);
-
+  const rateArray = findArray(raw, ["rates", "data", "results"]);
   if (rateArray === null) {
-    throw new CourierQuoteError(
-      "Courier Guy returned a response this admin quote feature doesn't recognise yet. No quote could be shown.",
-      502
-    );
+    throw new CourierQuoteError("Courier Guy returned a response this quote feature doesn't recognise yet. No quote could be shown.", 502);
   }
-
   const options = rateArray.map(mapRateEntry).filter((option): option is QuoteOption => option !== null);
-
   if (options.length === 0) {
-    return { options: [], message: "No courier quote options were returned for this address and parcel." };
+    return { options: [], message: "No courier quote options were returned for this destination and parcel." };
   }
-
   return { options };
 }
 
-// --- Main entry point -------------------------------------------------------
+// --- Quotes ----------------------------------------------------------------------
 
 export interface GetCourierQuoteInput {
-  parcel: ParcelInput;
+  declaredValue?: unknown;
 }
 
-export async function getCourierQuote(orderNumber: string, input: GetCourierQuoteInput): Promise<QuoteResult> {
-  // Fails closed before anything else — no config lookup beyond this
-  // one flag, no order lookup, no network call — matching PayFast's
-  // own env.payfastEnabled gate discipline.
-  if (!courierGuyConfig.enabled) {
-    throw new CourierQuoteError("Courier quote is not enabled yet.", 503);
-  }
-
-  // Defensive re-check even though env.ts already validates this
-  // eagerly at startup whenever COURIER_GUY_ENABLED=true — keeps this
-  // service safe to unit-test directly against a partially configured
-  // courierGuyConfig without needing to reload env.ts.
-  const missingConfig: string[] = [];
-  if (!courierGuyConfig.apiKey) missingConfig.push("API key");
-  if (!courierGuyConfig.collection.company) missingConfig.push("collection company");
-  if (!courierGuyConfig.collection.streetAddress) missingConfig.push("collection street address");
-  if (!courierGuyConfig.collection.localArea) missingConfig.push("collection local area");
-  if (!courierGuyConfig.collection.city) missingConfig.push("collection city");
-  if (!courierGuyConfig.collection.zone) missingConfig.push("collection zone");
-  if (!courierGuyConfig.collection.code) missingConfig.push("collection postal code");
-
-  if (missingConfig.length > 0) {
-    throw new CourierQuoteError(`Courier Guy is enabled but not fully configured. Missing: ${missingConfig.join(", ")}.`, 500);
-  }
-
-  const order = await prisma.order.findUnique({
-    where: { orderNumber },
-    select: {
-      customerFirstName: true,
-      customerLastName: true,
-      deliveryStreetAddress: true,
-      deliverySuburb: true,
-      deliveryCity: true,
-      deliveryProvince: true,
-      deliveryPostalCode: true,
-      deliveryCountry: true,
-    },
-  });
-
-  if (!order) {
-    throw new CourierQuoteError(`Order not found: ${orderNumber}`, 404);
-  }
-
-  validateOrderDeliveryAddress(order, CourierQuoteError);
-  const parcel = validateParcel(input.parcel, CourierQuoteError);
-
+async function requestRates(order: CourierOrder, parcel: StoredParcel, declaredValue?: number): Promise<QuoteResult> {
   const body: Record<string, unknown> = {
     collection_address: buildCollectionAddress(),
-    delivery_address: buildDeliveryAddress(order),
+    ...buildDestination(order, CourierQuoteError),
     parcels: buildParcels(parcel),
   };
-  if (parcel.declaredValue !== undefined) {
-    body.declared_value = parcel.declaredValue;
-  }
+  if (declaredValue !== undefined) body.declared_value = declaredValue;
 
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), QUOTE_REQUEST_TIMEOUT_MS);
-
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let response: Response;
   try {
     response = await fetch(`${courierGuyConfig.baseUrl}/rates`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${courierGuyConfig.apiKey}`,
-        "Content-Type": "application/json",
-      },
+      headers: { Authorization: `Bearer ${courierGuyConfig.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -402,53 +379,162 @@ export async function getCourierQuote(orderNumber: string, input: GetCourierQuot
   } catch {
     throw new CourierQuoteError("Courier Guy returned a response that could not be read.", 502);
   }
-
   return normalizeQuoteResponse(json);
 }
 
-// =============================================================================
-// BOOKING (Version 7, Milestone 112)
-// =============================================================================
-//
-// Calls ONLY POST {baseUrl}/shipments — never a label/waybill endpoint
-// (e.g. POST /shipments/label or /shipments/label/stickers). Label/
-// waybill download is explicitly out of scope for this milestone; see
-// VERSION_7_COURIER_GUY_BOOKING_PLAN.md (Milestone 111) for why —
-// recommended as its own later milestone once booking itself is proven
-// safe and boring in production.
-
-export class CourierBookingError extends Error {
-  statusCode: number;
-
-  constructor(message: string, statusCode = 400) {
-    super(message);
-    this.name = "CourierBookingError";
-    this.statusCode = statusCode;
-  }
+function parseDeclaredValue(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null || raw === "") return undefined;
+  const value = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(value) || value < 0) throw new CourierQuoteError("declaredValue must be a non-negative number.");
+  return value;
 }
 
-const BOOKING_REQUEST_TIMEOUT_MS = 15_000;
-const MAX_SERVICE_FIELD_LENGTH = 200;
+export async function getCourierQuote(orderNumber: string, input: GetCourierQuoteInput = {}): Promise<QuoteResult> {
+  if (!courierGuyConfig.enabled) {
+    throw new CourierQuoteError("Courier quote is not enabled yet.", 503);
+  }
+  const missingConfig = missingConnectionConfig();
+  if (missingConfig.length > 0) {
+    throw new CourierQuoteError(`Courier Guy is enabled but not fully configured. Missing: ${missingConfig.join(", ")}.`, 500);
+  }
 
-// Payment statuses that permanently block booking, no admin override —
-// unlike PENDING (blocked unless the admin explicitly confirms below),
-// these represent a payment that is known NOT to be good.
-const HARD_BLOCKED_PAYMENT_STATUSES: PaymentStatus[] = [PaymentStatus.FAILED, PaymentStatus.CANCELLED, PaymentStatus.REFUNDED];
+  const order = await loadCourierOrder(orderNumber);
+  if (!order) throw new CourierQuoteError(`Order not found: ${orderNumber}`, 404);
+  if (order.deliveryMethod === DeliveryMethod.COLLECTION) {
+    throw new CourierQuoteError("Customer collection orders are never sent with a courier.", 400);
+  }
+  if (isDigitalOnlyOrder(order.items)) {
+    throw new CourierQuoteError("Digital-only orders have nothing to deliver.", 400);
+  }
+
+  const parcel = storedParcel(order);
+  if (!parcel) {
+    throw new CourierQuoteError("Record the real parcel weight and size for this order before getting a quote.", 400);
+  }
+
+  const result = await requestRates(order, parcel, parseDeclaredValue(input.declaredValue));
+  const settings = await getCourierSettings();
+  void recordCourierEvent({
+    orderId: order.id,
+    type: "QUOTE_REQUESTED",
+    source: "ADMIN",
+    message: `Quote requested: ${result.options.length} option(s) returned.`,
+  });
+  return { ...result, parcel, bookingCostLimit: settings.bookingCostLimit };
+}
+
+// --- Booking rules (pure, unit-tested) --------------------------------------------
+
+export interface BookabilityState {
+  orderStatus: OrderStatus;
+  paymentStatus: PaymentStatus;
+  deliveryMethod: DeliveryMethod;
+  digitalOnly: boolean;
+  hasBooking: boolean;
+  outcomeUncertain: boolean;
+  inFlightAt: Date | null;
+  parcelRecorded: boolean;
+  packed: boolean;
+  lockerChosen: boolean;
+  preorderHoldUntil: Date | null;
+}
+
+export interface BlockReason {
+  message: string;
+  statusCode: number;
+  code: string;
+}
+
+export function bookingBlockReason(state: BookabilityState, now: Date = new Date()): BlockReason | null {
+  if (state.orderStatus === OrderStatus.CANCELLED || state.orderStatus === OrderStatus.REFUNDED) {
+    return { message: "Cancelled or refunded orders cannot be booked.", statusCode: 400, code: "ORDER_TERMINAL" };
+  }
+  if (state.deliveryMethod === DeliveryMethod.COLLECTION) {
+    return { message: "Customer collection orders are never sent with a courier.", statusCode: 400, code: "COLLECTION" };
+  }
+  if (state.digitalOnly) {
+    return { message: "Digital-only orders have nothing to deliver.", statusCode: 400, code: "DIGITAL_ONLY" };
+  }
+  if (state.paymentStatus !== PaymentStatus.PAID) {
+    return { message: "Only paid orders can be booked with a courier.", statusCode: 400, code: "NOT_PAID" };
+  }
+  if (state.hasBooking) {
+    return { message: "This order already has a courier booking. Booking again is not allowed.", statusCode: 409, code: "ALREADY_BOOKED" };
+  }
+  if (state.outcomeUncertain) {
+    return {
+      message: "A previous booking attempt has an unknown outcome. Check the Courier Guy portal and reconcile it on this page before booking again.",
+      statusCode: 409,
+      code: "OUTCOME_UNCERTAIN",
+    };
+  }
+  if (state.inFlightAt) {
+    const stale = now.getTime() - state.inFlightAt.getTime() > BOOKING_IN_FLIGHT_STALE_MS;
+    return stale
+      ? {
+          message: "A previous booking attempt did not finish. Check the Courier Guy portal and reconcile it on this page before booking again.",
+          statusCode: 409,
+          code: "OUTCOME_UNCERTAIN",
+        }
+      : { message: "A booking for this order is already in progress.", statusCode: 409, code: "IN_PROGRESS" };
+  }
+  if (!state.parcelRecorded || !state.packed) {
+    return { message: "Record the real parcel weight and size and confirm the order is packed before booking.", statusCode: 400, code: "NOT_PACKED" };
+  }
+  if (state.deliveryMethod === DeliveryMethod.COURIER_LOCKER && !state.lockerChosen) {
+    return { message: "Choose the customer's Courier Guy locker for this order before booking.", statusCode: 400, code: "NO_LOCKER" };
+  }
+  if (state.preorderHoldUntil && now < state.preorderHoldUntil) {
+    return {
+      message: `This order contains a preorder item not yet available until ${state.preorderHoldUntil.toISOString()}. Courier booking is blocked until then.`,
+      statusCode: 409,
+      code: "PREORDER_HOLD",
+    };
+  }
+  return null;
+}
+
+function bookabilityStateFor(order: CourierOrder): BookabilityState {
+  const s = order.shipping;
+  return {
+    orderStatus: order.status,
+    paymentStatus: order.paymentStatus,
+    deliveryMethod: order.deliveryMethod,
+    digitalOnly: isDigitalOnlyOrder(order.items),
+    hasBooking: Boolean(s && (s.trackingNumber || s.courierShipmentId || s.courierBookedAt)),
+    outcomeUncertain: Boolean(s?.bookingOutcomeUncertain),
+    inFlightAt: s?.bookingInFlightAt ?? null,
+    parcelRecorded: storedParcel(order) !== null,
+    packed: Boolean(s?.packedAt),
+    lockerChosen: Boolean(order.lockerPickupPointId),
+    preorderHoldUntil: order.latestPreorderReleaseAt,
+  };
+}
+
+export type CostLimitDecision = "OK" | "NEEDS_CONFIRMATION" | "BLOCKED";
+
+// Manual approvals above the limit need an explicit second confirmation;
+// automatic booking never runs without a limit and never exceeds it.
+export function costLimitDecision(estimatedCost: number, limit: number | null, confirmedOverLimit: boolean, automatic: boolean): CostLimitDecision {
+  if (automatic) {
+    if (limit === null) return "BLOCKED";
+    return estimatedCost > limit ? "BLOCKED" : "OK";
+  }
+  if (limit !== null && estimatedCost > limit && !confirmedOverLimit) return "NEEDS_CONFIRMATION";
+  return "OK";
+}
+
+export function isSignificantCostDifference(estimated: number, actual: number): boolean {
+  const difference = Math.abs(actual - estimated);
+  return difference > COST_DIFFERENCE_ABSOLUTE && difference > estimated * COST_DIFFERENCE_RATIO;
+}
+
+// --- Booking ---------------------------------------------------------------------
 
 export interface BookCourierShipmentInput {
-  parcel: ParcelInput;
   serviceLevelCode?: unknown;
   serviceLevelId?: unknown;
-  // Milestone 111's own audit found paymentStatus can never actually
-  // become PAID for a BANK_TRANSFER/CASH_ON_DELIVERY order today (no
-  // admin route sets it, and PayFast's ITN — the only thing that does
-  // — is disabled) — so PAID-only would make booking permanently
-  // unusable for every real order the business currently has. This
-  // explicit admin attestation is the safe alternative for a PENDING
-  // order, required by the backend (never trusted from the frontend
-  // alone) and recorded via courierBookedAt/the booking itself
-  // succeeding, exactly as planned.
-  paymentConfirmed?: unknown;
+  confirmOverCostLimit?: unknown;
   specialInstructionsCollection?: unknown;
   specialInstructionsDelivery?: unknown;
 }
@@ -464,6 +550,7 @@ export interface BookingResult {
     courierServiceCode: string | null;
     courierServiceName: string | null;
     courierCost: Prisma.Decimal | null;
+    courierEstimatedCost: Prisma.Decimal | null;
     courierBookedAt: Date | null;
     trackingNumber: string | null;
     trackingUrl: string | null;
@@ -471,44 +558,21 @@ export interface BookingResult {
   };
 }
 
-interface OrderBookingFields {
-  id: string;
-  orderNumber: string;
-  customerFirstName: string;
-  customerLastName: string;
-  customerEmail: string;
-  customerPhone: string;
-  paymentStatus: PaymentStatus;
-  fulfilmentStatus: FulfilmentStatus;
-  deliveryStreetAddress: string | null;
-  deliverySuburb: string | null;
-  deliveryCity: string | null;
-  deliveryProvince: string | null;
-  deliveryPostalCode: string | null;
-  deliveryCountry: string;
-  // Milestone 181, Part R: the fulfilment-hold date behind
-  // checkPreorderFulfilmentSafety() below — null for an order with no
-  // preorder items at all.
-  latestPreorderReleaseAt: Date | null;
-  shipping: {
-    trackingNumber: string | null;
-    courierShipmentId: string | null;
-    courierBookedAt: Date | null;
-  } | null;
-}
-
-// Returns the exact snake_case key ShipLogic's /shipments payload
-// expects — this is spread directly into the request body, so the key
-// name here IS the wire field name, not an internal alias.
-function parseServiceLevel(input: BookCourierShipmentInput): { service_level_code: string } | { service_level_id: string } {
+function parseServiceSelection(input: BookCourierShipmentInput): { code: string | null; id: string | null } {
   const code = typeof input.serviceLevelCode === "string" ? input.serviceLevelCode.trim() : "";
   const id = typeof input.serviceLevelId === "string" || typeof input.serviceLevelId === "number" ? String(input.serviceLevelId).trim() : "";
-
   if (!code && !id) {
-    throw new CourierBookingError("A courier service must be selected from the quote before booking.", 400);
+    throw new CourierBookingError("Select a courier service from the quote before booking.", 400);
   }
+  return { code: code || null, id: id || null };
+}
 
-  return code ? { service_level_code: code } : { service_level_id: id };
+function findQuotedOption(options: QuoteOption[], selection: { code: string | null; id: string | null }): QuoteOption | null {
+  const code = selection.code?.toUpperCase();
+  return (
+    options.find((option) => (code && option.serviceLevelCode?.trim().toUpperCase() === code) || (selection.id && option.serviceLevelId === selection.id)) ??
+    null
+  );
 }
 
 function validateBookingCollectionContact() {
@@ -516,85 +580,26 @@ function validateBookingCollectionContact() {
   const missing: string[] = [];
   if (!collectionContact.name) missing.push("collection contact name");
   if (!collectionContact.phone && !collectionContact.email) missing.push("collection contact phone or email");
-
   if (missing.length > 0) {
     throw new CourierBookingError(`Courier Guy booking is enabled but not fully configured. Missing: ${missing.join(", ")}.`, 500);
   }
 }
 
-function validateDeliveryContact(order: OrderBookingFields) {
+function validateDeliveryContact(order: CourierOrder) {
   const missing: string[] = [];
   if (!order.customerEmail?.trim()) missing.push("email");
   if (!order.customerPhone?.trim()) missing.push("phone");
-
   if (missing.length > 0) {
     throw new CourierBookingError(`This order's customer contact details are missing: ${missing.join(", ")}.`, 400);
   }
 }
 
-function checkDuplicateBooking(order: OrderBookingFields) {
-  const shipping = order.shipping;
-  if (shipping && (shipping.trackingNumber || shipping.courierShipmentId || shipping.courierBookedAt)) {
-    throw new CourierBookingError("This order already has a courier booking. Booking again is not allowed.", 409);
-  }
-}
-
-function checkPaymentSafety(order: OrderBookingFields, paymentConfirmed: unknown) {
-  if (HARD_BLOCKED_PAYMENT_STATUSES.includes(order.paymentStatus)) {
-    throw new CourierBookingError(
-      `This order's payment status (${order.paymentStatus}) does not allow courier booking.`,
-      400
-    );
-  }
-
-  if (order.paymentStatus === PaymentStatus.PAID) return;
-
-  // PENDING (the only remaining case) requires the admin's explicit,
-  // backend-enforced attestation — see BookCourierShipmentInput's own
-  // comment for why PAID-only isn't workable today.
-  if (paymentConfirmed !== true) {
-    throw new CourierBookingError(
-      "This order is not marked as paid. Confirm payment has been checked before booking a courier.",
-      400
-    );
-  }
-}
-
-// Milestone 181, Part R: "A preorder Order must NOT accidentally create
-// a Courier Guy shipment before the configured latest preorder release
-// date unless an authorised Admin explicitly follows an existing
-// legitimate override process." This backend has no such override
-// process today, so the gate is currently unconditional — backend-
-// enforced here, the single lowest-level function both the admin manual
-// booking action AND the (currently disabled) auto-booking path
-// (autoBookCourierForPaidOrder(), which itself calls
-// bookCourierShipment()) both go through, so this one check protects
-// both without needing two separate hook points. Once the latest
-// release time has passed, this check is simply never true again for
-// that order — no code anywhere flips a manual "preorder ended"
-// switch (Part B's own "AUTOMATIC END").
-function checkPreorderFulfilmentSafety(order: OrderBookingFields, now: Date = new Date()) {
-  if (order.latestPreorderReleaseAt && now < order.latestPreorderReleaseAt) {
-    throw new CourierBookingError(
-      `This order contains a preorder item not yet available until ${order.latestPreorderReleaseAt.toISOString()}. Courier booking is blocked until then.`,
-      409
-    );
-  }
-}
-
-// Best-effort mapping — see this file's header comment. Verify against
-// a real sandbox booking response before COURIER_GUY_BOOKING_ENABLED is
-// ever set to true.
 function buildCollectionContact() {
   const { collectionContact } = courierGuyConfig;
-  return {
-    name: collectionContact.name,
-    mobile_number: collectionContact.phone,
-    email: collectionContact.email,
-  };
+  return { name: collectionContact.name, mobile_number: collectionContact.phone, email: collectionContact.email };
 }
 
-function buildDeliveryContact(order: OrderBookingFields) {
+function buildDeliveryContact(order: CourierOrder) {
   return {
     name: `${order.customerFirstName} ${order.customerLastName}`.trim(),
     mobile_number: order.customerPhone,
@@ -606,7 +611,7 @@ function truncateServiceField(raw: string): string {
   return raw.length > MAX_SERVICE_FIELD_LENGTH ? raw.slice(0, MAX_SERVICE_FIELD_LENGTH) : raw;
 }
 
-interface MappedBookingResponse {
+export interface MappedBookingResponse {
   shipmentId: string | null;
   trackingNumber: string | null;
   trackingUrl: string | null;
@@ -616,23 +621,15 @@ interface MappedBookingResponse {
   estimatedDeliveryFrom: string | null;
 }
 
-// Defensive mapper, same discipline as normalizeQuoteResponse() above —
-// tries several plausible field names, and only fails loudly (never
-// silently saves a hollow "booking") if literally neither a shipment
-// ID nor a tracking reference can be found anywhere in the response.
-function mapBookingResponse(raw: unknown): MappedBookingResponse {
-  if (!raw || typeof raw !== "object") {
-    throw new CourierBookingError(
-      "Courier Guy returned a response this booking feature doesn't recognise. Check the Courier Guy account directly before retrying. No booking details were saved.",
-      502
-    );
-  }
-
+// Returns null (never a hollow booking) when neither a shipment id nor a
+// tracking reference can be found.
+export function mapBookingResponse(raw: unknown): MappedBookingResponse | null {
+  if (!raw || typeof raw !== "object") return null;
   const obj = raw as Record<string, unknown>;
 
   const shipmentIdRaw = pickFirst(obj, ["id", "shipment_id"]);
   const trackingRaw = pickFirst(obj, ["short_tracking_reference", "custom_tracking_reference", "tracking_reference"]);
-  const trackingUrlRaw = pickFirst(obj, ["tracking_url", "trackingUrl", "waybill_url"]);
+  const trackingUrlRaw = pickFirst(obj, ["tracking_url", "trackingUrl"]);
   const serviceLevelCodeRaw = pickFirst(obj, ["service_level.code", "service_level_code"]);
   const serviceLevelNameRaw = pickFirst(obj, ["service_level.name", "service_level_name"]);
   const rateRaw = pickFirst(obj, ["rate", "total_charge", "total", "price"]);
@@ -640,31 +637,19 @@ function mapBookingResponse(raw: unknown): MappedBookingResponse {
 
   const shipmentId = shipmentIdRaw !== undefined ? String(shipmentIdRaw) : null;
   const trackingNumber = trackingRaw !== undefined ? String(trackingRaw) : null;
-
-  // A response with neither a shipment ID nor any tracking reference
-  // can't be trusted as "a shipment was actually created" — fail
-  // loudly rather than saving an empty-looking booking record that
-  // would then block any real retry via the duplicate-booking check.
-  if (!shipmentId && !trackingNumber) {
-    throw new CourierBookingError(
-      "Courier Guy returned a response this booking feature doesn't recognise. Check the Courier Guy account directly before retrying. No booking details were saved.",
-      502
-    );
-  }
+  if (!shipmentId && !trackingNumber) return null;
 
   let trackingUrl: string | null = null;
   if (typeof trackingUrlRaw === "string") {
     try {
       const url = new URL(trackingUrlRaw);
-      if (url.protocol === "http:" || url.protocol === "https:") trackingUrl = trackingUrlRaw;
+      if (url.protocol === "https:" || url.protocol === "http:") trackingUrl = trackingUrlRaw;
     } catch {
-      // Not a valid URL — leave trackingUrl null rather than saving
-      // something the admin can't click through to.
+      // Not a usable link: left empty rather than saved broken.
     }
   }
 
   const rate = typeof rateRaw === "number" ? rateRaw : Number(rateRaw);
-
   return {
     shipmentId,
     trackingNumber,
@@ -676,153 +661,247 @@ function mapBookingResponse(raw: unknown): MappedBookingResponse {
   };
 }
 
-export async function bookCourierShipment(orderNumber: string, input: BookCourierShipmentInput): Promise<BookingResult> {
-  // Fails closed before anything else, in order — quote must be
-  // enabled (booking is meaningless without it), then booking itself.
-  if (!courierGuyConfig.enabled) {
-    throw new CourierBookingError("Courier quote is not enabled yet.", 503);
-  }
-  if (!courierGuyConfig.bookingEnabled) {
-    throw new CourierBookingError("Courier booking is not enabled yet.", 503);
-  }
+type BookingHttpOutcome =
+  | { kind: "created"; mapped: MappedBookingResponse }
+  | { kind: "rejected"; message: string }
+  | { kind: "uncertain"; message: string };
 
-  // Same defensive re-check discipline as getCourierQuote() above.
-  const missingConfig: string[] = [];
-  if (!courierGuyConfig.apiKey) missingConfig.push("API key");
-  if (!courierGuyConfig.collection.company) missingConfig.push("collection company");
-  if (!courierGuyConfig.collection.streetAddress) missingConfig.push("collection street address");
-  if (!courierGuyConfig.collection.localArea) missingConfig.push("collection local area");
-  if (!courierGuyConfig.collection.city) missingConfig.push("collection city");
-  if (!courierGuyConfig.collection.zone) missingConfig.push("collection zone");
-  if (!courierGuyConfig.collection.code) missingConfig.push("collection postal code");
-  if (missingConfig.length > 0) {
-    throw new CourierBookingError(`Courier Guy is enabled but not fully configured. Missing: ${missingConfig.join(", ")}.`, 500);
-  }
-  validateBookingCollectionContact();
-
-  const order = await prisma.order.findUnique({
-    where: { orderNumber },
-    select: {
-      id: true,
-      orderNumber: true,
-      customerFirstName: true,
-      customerLastName: true,
-      customerEmail: true,
-      customerPhone: true,
-      paymentStatus: true,
-      fulfilmentStatus: true,
-      deliveryStreetAddress: true,
-      deliverySuburb: true,
-      deliveryCity: true,
-      deliveryProvince: true,
-      deliveryPostalCode: true,
-      deliveryCountry: true,
-      latestPreorderReleaseAt: true,
-      shipping: {
-        select: { trackingNumber: true, courierShipmentId: true, courierBookedAt: true },
-      },
-    },
-  });
-
-  if (!order) {
-    throw new CourierBookingError(`Order not found: ${orderNumber}`, 404);
-  }
-  if (!order.shipping) {
-    // Never happens today — order.service.ts always creates a Shipping
-    // row alongside every order — handled explicitly rather than
-    // assumed, same discipline as adminShipping.service.ts.
-    throw new CourierBookingError("This order has no shipping record to book against.", 404);
-  }
-
-  // Duplicate-booking is an irreversible-state check, so it short-
-  // circuits everything else regardless of input validity. Input
-  // validation (address/contact/parcel/service) runs next, so a
-  // malformed request gets a clear, specific 400 about the actual
-  // problem; the payment-safety gate — "is this action allowed at
-  // all" — runs last, only once the request itself is known to be
-  // well-formed.
-  checkDuplicateBooking(order);
-  validateOrderDeliveryAddress(order, CourierBookingError);
-  validateDeliveryContact(order);
-  const parcel = validateParcel(input.parcel, CourierBookingError);
-  const service = parseServiceLevel(input);
-  checkPaymentSafety(order, input.paymentConfirmed);
-  checkPreorderFulfilmentSafety(order);
-
-  const specialInstructionsCollection =
-    typeof input.specialInstructionsCollection === "string" && input.specialInstructionsCollection.trim()
-      ? input.specialInstructionsCollection.trim().slice(0, 500)
-      : undefined;
-  const specialInstructionsDelivery =
-    typeof input.specialInstructionsDelivery === "string" && input.specialInstructionsDelivery.trim()
-      ? input.specialInstructionsDelivery.trim().slice(0, 500)
-      : undefined;
-
-  const body: Record<string, unknown> = {
-    collection_address: buildCollectionAddress(),
-    collection_contact: buildCollectionContact(),
-    delivery_address: buildDeliveryAddress(order),
-    delivery_contact: buildDeliveryContact(order),
-    parcels: buildParcels(parcel),
-    customer_reference: order.orderNumber,
-    customer_reference_name: "Order No",
-    // Never muted without a reason — the default Courier Guy customer
-    // notification behaviour is left untouched.
-    mute_notifications: false,
-    ...service,
-  };
-  if (parcel.declaredValue !== undefined) body.declared_value = parcel.declaredValue;
-  if (specialInstructionsCollection) body.special_instructions_collection = specialInstructionsCollection;
-  if (specialInstructionsDelivery) body.special_instructions_delivery = specialInstructionsDelivery;
-
+// Network errors, timeouts, 5xx responses and unreadable success bodies
+// may still have created a shipment, so they are "uncertain", never a
+// plain failure that would invite a second booking.
+async function postShipment(body: Record<string, unknown>): Promise<BookingHttpOutcome> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), BOOKING_REQUEST_TIMEOUT_MS);
-
   let response: Response;
   try {
     response = await fetch(`${courierGuyConfig.baseUrl}/shipments`, {
       method: "POST",
-      headers: {
-        Authorization: `Bearer ${courierGuyConfig.apiKey}`,
-        "Content-Type": "application/json",
-      },
+      headers: { Authorization: `Bearer ${courierGuyConfig.apiKey}`, "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
   } catch {
-    throw new CourierBookingError("Could not reach Courier Guy. Please try again shortly. No booking was created.", 502);
+    return { kind: "uncertain", message: "No response from Courier Guy (timeout or connection problem). A shipment may or may not have been created." };
   } finally {
     clearTimeout(timeoutId);
   }
 
+  if (response.status >= 500) {
+    return { kind: "uncertain", message: `Courier Guy returned a server error (${response.status}). A shipment may or may not have been created.` };
+  }
   if (!response.ok) {
-    throw new CourierBookingError(`Courier Guy booking request failed (${response.status}). No booking was created.`, 502);
+    return { kind: "rejected", message: `Courier Guy rejected the booking (${response.status}). No booking was created.` };
   }
 
   let json: unknown;
   try {
     json = await response.json();
   } catch {
-    throw new CourierBookingError("Courier Guy returned a response that could not be read. Check the Courier Guy account directly before retrying.", 502);
+    return { kind: "uncertain", message: "Courier Guy accepted the request but its reply could not be read." };
+  }
+  const mapped = mapBookingResponse(json);
+  if (!mapped) {
+    return { kind: "uncertain", message: "Courier Guy accepted the request but its reply had no shipment id or tracking number." };
+  }
+  return { kind: "created", mapped };
+}
+
+function formatRand(amount: number): string {
+  return `R${amount.toFixed(2)}`;
+}
+
+async function queueDispatchEmail(orderNumber: string, orderId: string): Promise<void> {
+  const settings = await getCourierSettings();
+  if (!settings.trackingEmailsEnabled) return;
+  const order = await prisma.order.findUnique({
+    where: { orderNumber },
+    select: {
+      customerEmail: true,
+      customerFirstName: true,
+      deliveryMethod: true,
+      lockerPickupPointName: true,
+      shipping: { select: { courierName: true, trackingNumber: true, trackingUrl: true } },
+    },
+  });
+  if (!order?.shipping) return;
+  await notificationEngine.enqueueAndSendNow({
+    eventType: "SHIPMENT_DISPATCHED",
+    templateName: "shipment-dispatched",
+    recipientEmail: order.customerEmail,
+    orderNumber,
+    dedupeKey: `SHIPMENT_DISPATCHED:${orderNumber}`,
+    rendered: renderShipmentDispatchedEmail({
+      orderNumber,
+      customerFirstName: order.customerFirstName,
+      courierName: order.shipping.courierName ?? "The Courier Guy",
+      trackingNumber: order.shipping.trackingNumber,
+      trackingUrl: order.shipping.trackingUrl,
+      deliveryMethod: order.deliveryMethod,
+      lockerName: order.lockerPickupPointName,
+    }),
+  });
+  await recordCourierEvent({ orderId, type: "CUSTOMER_EMAIL_QUEUED", source: "SYSTEM", message: "Dispatch email with tracking details queued for the customer." });
+}
+
+// actor null means the automatic path, which the caller only uses when
+// COURIER_GUY_AUTO_BOOKING_ENABLED is on.
+export async function bookCourierShipment(orderNumber: string, input: BookCourierShipmentInput, actor: CourierEventActor | null): Promise<BookingResult> {
+  if (!courierGuyConfig.enabled) {
+    throw new CourierBookingError("Courier quote is not enabled yet.", 503);
+  }
+  if (!courierGuyConfig.bookingEnabled) {
+    throw new CourierBookingError("Courier booking is not enabled yet.", 503);
+  }
+  if (actor === null && !courierGuyConfig.autoBookingEnabled) {
+    throw new CourierBookingError("Automatic courier booking is not enabled.", 503);
+  }
+  const missingConfig = missingConnectionConfig();
+  if (missingConfig.length > 0) {
+    throw new CourierBookingError(`Courier Guy is enabled but not fully configured. Missing: ${missingConfig.join(", ")}.`, 500);
+  }
+  validateBookingCollectionContact();
+
+  const settings = await getCourierSettings();
+  if (actor && !canApproveDispatch(actor.role, settings)) {
+    throw new CourierBookingError("Only an admin can approve a courier booking. Ask an admin, or have an admin allow staff approvals in Courier Settings.", 403);
   }
 
-  const mapped = mapBookingResponse(json);
+  const order = await loadCourierOrder(orderNumber);
+  if (!order) throw new CourierBookingError(`Order not found: ${orderNumber}`, 404);
+  if (!order.shipping) throw new CourierBookingError("This order has no shipping record to book against.", 404);
 
-  const newFulfilmentStatus = order.fulfilmentStatus === FulfilmentStatus.NOT_STARTED ? FulfilmentStatus.PACKING : undefined;
+  const block = bookingBlockReason(bookabilityStateFor(order));
+  if (block) throw new CourierBookingError(block.message, block.statusCode, block.code);
+
+  validateDeliveryContact(order);
+  const destination = buildDestination(order, CourierBookingError);
+  const selection = parseServiceSelection(input);
+  const parcel = storedParcel(order)!;
+
+  // The estimate always comes from a fresh server-side quote, never from
+  // a price the browser sends.
+  let quote: QuoteResult;
+  try {
+    quote = await requestRates(order, parcel);
+  } catch (error) {
+    const message = error instanceof CourierQuoteError ? error.message : "Could not get a fresh quote.";
+    throw new CourierBookingError(`${message} No booking was created.`, 502);
+  }
+  const option = findQuotedOption(quote.options, selection);
+  if (!option) {
+    throw new CourierBookingError("That service is no longer offered for this parcel. Get a new quote and choose again. No booking was created.", 409, "SERVICE_UNAVAILABLE");
+  }
+
+  const decision = costLimitDecision(option.price, settings.bookingCostLimit, input.confirmOverCostLimit === true, actor === null);
+  if (decision !== "OK") {
+    await recordCourierEvent({
+      orderId: order.id,
+      type: "COST_LIMIT_BLOCKED",
+      source: actor ? "ADMIN" : "SYSTEM",
+      message: `Booking held: quote ${formatRand(option.price)} is above the booking cost limit${settings.bookingCostLimit !== null ? ` of ${formatRand(settings.bookingCostLimit)}` : " (no limit is set for automatic booking)"}.`,
+      actor,
+    });
+    throw new CourierBookingError(
+      decision === "NEEDS_CONFIRMATION"
+        ? `The quoted cost ${formatRand(option.price)} is above your booking cost limit of ${formatRand(settings.bookingCostLimit ?? 0)}. Confirm the higher cost to continue.`
+        : "Automatic booking is held because the cost is above the limit or no limit is set.",
+      409,
+      "COST_LIMIT"
+    );
+  }
+
+  const specialInstructionsCollection =
+    typeof input.specialInstructionsCollection === "string" && input.specialInstructionsCollection.trim() ? input.specialInstructionsCollection.trim().slice(0, 500) : undefined;
+  const specialInstructionsDelivery =
+    typeof input.specialInstructionsDelivery === "string" && input.specialInstructionsDelivery.trim() ? input.specialInstructionsDelivery.trim().slice(0, 500) : undefined;
+
+  // Atomic claim: only one request can move the row from "free" to
+  // "in flight". Every competing click gets 0 rows and stops here.
+  const now = new Date();
+  const claim = await prisma.shipping.updateMany({
+    where: {
+      orderId: order.id,
+      courierShipmentId: null,
+      courierBookedAt: null,
+      trackingNumber: null,
+      bookingOutcomeUncertain: false,
+      bookingInFlightAt: null,
+    },
+    data: {
+      bookingInFlightAt: now,
+      dispatchApprovedAt: now,
+      dispatchApprovedByAdminUserId: actor?.adminUserId ?? null,
+      courierEstimatedCost: new Prisma.Decimal(option.price.toFixed(2)),
+    },
+  });
+  if (claim.count !== 1) {
+    throw new CourierBookingError("A booking for this order is already in progress or complete.", 409, "IN_PROGRESS");
+  }
+
+  await recordCourierEvent({
+    orderId: order.id,
+    type: "BOOKING_APPROVED",
+    source: actor ? "ADMIN" : "SYSTEM",
+    message: `${actor ? "Dispatch approved" : "Automatic booking started"}: ${option.serviceName}${option.serviceLevelCode ? ` (${option.serviceLevelCode})` : ""}, quoted ${formatRand(option.price)}.`,
+    actor,
+  });
+
+  const serviceField = option.serviceLevelCode ? { service_level_code: option.serviceLevelCode } : { service_level_id: option.serviceLevelId };
+  const body: Record<string, unknown> = {
+    collection_address: buildCollectionAddress(),
+    collection_contact: buildCollectionContact(),
+    ...destination,
+    delivery_contact: buildDeliveryContact(order),
+    parcels: buildParcels(parcel),
+    customer_reference: order.orderNumber,
+    customer_reference_name: "Order No",
+    mute_notifications: false,
+    ...serviceField,
+  };
+  if (specialInstructionsCollection) body.special_instructions_collection = specialInstructionsCollection;
+  if (specialInstructionsDelivery) body.special_instructions_delivery = specialInstructionsDelivery;
+
+  const outcome = await postShipment(body);
+
+  if (outcome.kind !== "created") {
+    const uncertain = outcome.kind === "uncertain";
+    await prisma.shipping.update({
+      where: { orderId: order.id },
+      data: {
+        bookingInFlightAt: null,
+        bookingOutcomeUncertain: uncertain,
+        courierBookingAttemptedAt: new Date(),
+        courierBookingError: outcome.message.slice(0, 500),
+      },
+    });
+    await recordCourierEvent({
+      orderId: order.id,
+      type: uncertain ? "BOOKING_UNCERTAIN" : "BOOKING_FAILED",
+      source: actor ? "ADMIN" : "SYSTEM",
+      message: outcome.message,
+      actor,
+    });
+    throw new CourierBookingError(
+      uncertain ? `${outcome.message} Check the Courier Guy portal before doing anything else, then reconcile on this page.` : outcome.message,
+      502,
+      uncertain ? "OUTCOME_UNCERTAIN" : "REJECTED"
+    );
+  }
+
+  const mapped = outcome.mapped;
+  const newFulfilmentStatus = order.fulfilmentStatus === FulfilmentStatus.NOT_STARTED || order.fulfilmentStatus === FulfilmentStatus.PACKING ? FulfilmentStatus.READY : undefined;
+  const actualCost = mapped.cost ?? option.price;
 
   const shippingData: Prisma.ShippingUpdateInput = {
     courierName: "The Courier Guy",
     courierProvider: "courier-guy",
     courierShipmentId: mapped.shipmentId,
-    courierServiceCode: mapped.serviceLevelCode,
-    courierServiceName: mapped.serviceLevelName,
-    courierCost: mapped.cost !== null ? new Prisma.Decimal(mapped.cost) : undefined,
+    courierServiceCode: mapped.serviceLevelCode ?? option.serviceLevelCode,
+    courierServiceName: mapped.serviceLevelName ?? option.serviceName,
+    courierCost: new Prisma.Decimal(actualCost.toFixed(2)),
     courierBookedAt: new Date(),
-    // Version 7, Milestone 139: a successful booking supersedes any
-    // earlier failed attempt this order may have had (e.g. a failed
-    // auto-booking followed by a successful manual retry) — clear both
-    // so the admin view never shows a stale failure alongside a real,
-    // completed booking.
+    bookingInFlightAt: null,
+    bookingOutcomeUncertain: false,
     courierBookingAttemptedAt: null,
     courierBookingError: null,
   };
@@ -851,6 +930,7 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
         courierServiceCode: true,
         courierServiceName: true,
         courierCost: true,
+        courierEstimatedCost: true,
         courierBookedAt: true,
         trackingNumber: true,
         trackingUrl: true,
@@ -859,63 +939,214 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
     }),
   ]);
 
-  return {
-    orderNumber: updatedOrder.orderNumber,
-    fulfilmentStatus: updatedOrder.fulfilmentStatus,
-    shipping: updatedShipping,
-  };
+  await recordCourierEvent({
+    orderId: order.id,
+    type: "BOOKED",
+    source: actor ? "ADMIN" : "SYSTEM",
+    message: `Courier booked. Tracking ${mapped.trackingNumber ?? "not returned"}. Cost ${formatRand(actualCost)}.`,
+    actor,
+  });
+  if (mapped.cost !== null && isSignificantCostDifference(option.price, mapped.cost)) {
+    await recordCourierEvent({
+      orderId: order.id,
+      type: "COST_DIFFERENCE",
+      source: "SYSTEM",
+      message: `Actual courier charge ${formatRand(mapped.cost)} differs from the quote of ${formatRand(option.price)}. Check the Courier Guy invoice.`,
+    });
+  }
+  void queueDispatchEmail(order.orderNumber, order.id).catch(() => {});
+
+  return { orderNumber: updatedOrder.orderNumber, fulfilmentStatus: updatedOrder.fulfilmentStatus, shipping: updatedShipping };
 }
 
-// =============================================================================
-// AUTOMATIC BOOKING (Version 7, Milestone 139 — foundation; Milestone
-// 141 — quote-first service selection)
-// =============================================================================
-//
-// Called ONLY from payfast.service.ts's processPayfastNotification(),
-// fire-and-forget, immediately after an order's PAID transition commits
-// — the same point sendPaymentConfirmedEmail() already fires from, and
-// the same guarantee applies: that call site can only ever reach this
-// once per order (a duplicate ITN hits an early return before ever
-// getting there). This function additionally checks for an existing
-// booking itself, before ever calling getCourierQuote() — so a
-// duplicate/retried call never re-quotes, not just never re-books.
-//
-// This function must NEVER throw to its caller — every failure path
-// below is caught internally, logged safely, and (for a genuine
-// booking failure, not a benign "already booked" case) recorded on the
-// Shipping row via courierBookingAttemptedAt/courierBookingError so an
-// admin can tell "attempted and failed" apart from "never attempted".
-// A PayFast ITN's response, and the order's paymentStatus, must never
-// depend on anything in this function succeeding.
-//
-// Version 7, Milestone 141: Milestone 140's real quote checks found
-// Courier Guy's /rates response depends on delivery zone (Gauteng only
-// offers "Local" codes like LOF, everywhere else only offers "national"
-// codes like ECO — the two never co-occur), so a single fixed service
-// code can never work for every order. This now quotes first (reusing
-// getCourierQuote() and its existing response mapper unchanged), then
-// books using the first code from courierGuyConfig.autoBookingServiceCodes
-// (in priority order) that the quote actually returned — never
-// inventing a "cheapest available" choice outside that approved list,
-// and never SDX/Same Day Express or any other premium service, which
-// is deliberately excluded from the default list.
-function safeBookingFailureMessage(error: unknown): string {
-  if (error instanceof CourierBookingError) return error.message;
-  if (error instanceof CourierQuoteError) return error.message;
-  return "Automatic courier booking failed unexpectedly.";
+// --- Waybill -------------------------------------------------------------------------
+
+export type WaybillResult = { kind: "url"; url: string } | { kind: "pdf"; data: Buffer };
+
+// Accepts either a JSON body carrying a link, or the PDF itself
+// (endpoint and response shape unverified, see header).
+export function parseWaybillResponse(contentType: string, body: Buffer): WaybillResult | null {
+  if (contentType.toLowerCase().includes("application/pdf")) {
+    return body.length > 0 ? { kind: "pdf", data: body } : null;
+  }
+  let json: unknown;
+  try {
+    json = JSON.parse(body.toString("utf8"));
+  } catch {
+    return null;
+  }
+  if (!json || typeof json !== "object") return null;
+  const urlRaw = pickFirst(json as Record<string, unknown>, ["url", "label_url", "data.url", "label.url"]);
+  if (typeof urlRaw !== "string") return null;
+  try {
+    const url = new URL(urlRaw);
+    return url.protocol === "https:" ? { kind: "url", url: urlRaw } : null;
+  } catch {
+    return null;
+  }
 }
 
-// Picks the first approved code (in priority order) that appears
-// anywhere in the quote results. If more than one option shares that
-// same code (shouldn't normally happen, but not assumed), the cheapest
-// is chosen; ties keep the first-occurrence order (Array.prototype.sort
-// has been stable since ES2019, which Node has long since adopted).
-function selectApprovedServiceOption(options: QuoteOption[], approvedCodes: readonly string[]): QuoteOption | null {
+export async function getCourierWaybill(orderNumber: string, actor: CourierEventActor): Promise<WaybillResult> {
+  if (!courierGuyConfig.enabled || !courierGuyConfig.apiKey) {
+    throw new CourierBookingError("Courier Guy is not connected yet.", 503);
+  }
+  const order = await prisma.order.findUnique({ where: { orderNumber }, select: { id: true, shipping: { select: { courierShipmentId: true } } } });
+  if (!order) throw new CourierBookingError(`Order not found: ${orderNumber}`, 404);
+  const shipmentId = order.shipping?.courierShipmentId;
+  if (!shipmentId) throw new CourierBookingError("This order has no Courier Guy shipment yet, so there is no waybill.", 400);
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch(`${courierGuyConfig.baseUrl}/shipments/label?id=${encodeURIComponent(shipmentId)}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${courierGuyConfig.apiKey}` },
+      signal: controller.signal,
+    });
+  } catch {
+    throw new CourierBookingError("Could not reach Courier Guy for the waybill. Please try again shortly.", 502);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+  if (!response.ok) {
+    throw new CourierBookingError(`Courier Guy waybill request failed (${response.status}). You can also print it from the Courier Guy portal.`, 502);
+  }
+  const buffer = Buffer.from(await response.arrayBuffer());
+  const result = parseWaybillResponse(response.headers.get("content-type") ?? "", buffer);
+  if (!result) {
+    throw new CourierBookingError("Courier Guy returned a waybill response this site doesn't recognise. Print it from the Courier Guy portal instead.", 502);
+  }
+  await recordCourierEvent({ orderId: order.id, type: "WAYBILL_DOWNLOADED", source: "ADMIN", message: "Waybill opened.", actor });
+  return result;
+}
+
+// --- Locker search -------------------------------------------------------------------
+
+export interface LockerOption {
+  id: string;
+  provider: string | null;
+  name: string;
+  address: string;
+}
+
+const LOCKER_SEARCH_MIN = 2;
+const LOCKER_SEARCH_MAX = 60;
+const LOCKER_RESULTS_MAX = 20;
+
+function cleanText(raw: unknown, max: number): string | null {
+  if (typeof raw !== "string") return null;
+  const text = raw.replace(/[\u0000-\u001f<>]/g, " ").replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, max) : null;
+}
+
+function formatLockerAddress(raw: unknown): string {
+  if (typeof raw === "string") return cleanText(raw, 200) ?? "";
+  if (raw && typeof raw === "object") {
+    const a = raw as Record<string, unknown>;
+    return ["street_address", "local_area", "city", "code"]
+      .map((key) => cleanText(a[key], 80))
+      .filter(Boolean)
+      .join(", ");
+  }
+  return "";
+}
+
+export function mapLockerResponse(raw: unknown): LockerOption[] {
+  const entries = findArray(raw, ["pickup_points", "data", "results"]) ?? [];
+  const lockers: LockerOption[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const idRaw = pickFirst(obj, ["pickup_point_id", "id", "code"]);
+    const name = cleanText(pickFirst(obj, ["name", "title", "description"]), 120);
+    if ((typeof idRaw !== "string" && typeof idRaw !== "number") || !name) continue;
+    const id = String(idRaw).trim();
+    if (!/^[A-Za-z0-9_.:-]{1,100}$/.test(id)) continue;
+    lockers.push({
+      id,
+      provider: cleanText(pickFirst(obj, ["provider", "pickup_point_provider", "type"]), 60),
+      name,
+      address: formatLockerAddress(pickFirst(obj, ["address", "location.address"])),
+    });
+    if (lockers.length >= LOCKER_RESULTS_MAX) break;
+  }
+  return lockers;
+}
+
+export function isLockerPickerAvailable(): boolean {
+  return courierGuyConfig.enabled && courierGuyConfig.lockerPickerEnabled && Boolean(courierGuyConfig.apiKey);
+}
+
+export async function searchCourierLockers(rawQuery: unknown): Promise<LockerOption[]> {
+  if (!isLockerPickerAvailable()) {
+    throw new CourierLockerError("Locker search is not available yet.", 503);
+  }
+  const query = cleanText(rawQuery, LOCKER_SEARCH_MAX);
+  if (!query || query.length < LOCKER_SEARCH_MIN) {
+    throw new CourierLockerError("Type at least 2 characters of a town, suburb or postal code.", 400);
+  }
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  let response: Response;
+  try {
+    response = await fetch(`${courierGuyConfig.baseUrl}/pickup-points?search=${encodeURIComponent(query)}`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${courierGuyConfig.apiKey}` },
+      signal: controller.signal,
+    });
+  } catch {
+    throw new CourierLockerError("Locker search is temporarily unavailable.", 502);
+  } finally {
+    clearTimeout(timeoutId);
+  }
+  if (!response.ok) throw new CourierLockerError("Locker search is temporarily unavailable.", 502);
+  let json: unknown;
+  try {
+    json = await response.json();
+  } catch {
+    throw new CourierLockerError("Locker search is temporarily unavailable.", 502);
+  }
+  return mapLockerResponse(json);
+}
+
+// --- After verified payment -------------------------------------------------------------
+
+// Called once per order when payment becomes PAID (PayFast ITN or an
+// admin's manual bank-transfer confirmation). It only prepares: it
+// records what happens next. It never books a courier.
+export async function prepareFulfilmentForPaidOrder(orderNumber: string): Promise<void> {
+  try {
+    const order = await prisma.order.findUnique({
+      where: { orderNumber },
+      select: { id: true, paymentStatus: true, status: true, deliveryMethod: true, items: { select: { productType: true } } },
+    });
+    if (!order || order.paymentStatus !== PaymentStatus.PAID) return;
+    if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) return;
+    if (isDigitalOnlyOrder(order.items)) return;
+
+    const already = await prisma.courierEvent.findFirst({ where: { orderId: order.id, type: "PAYMENT_VERIFIED" }, select: { id: true } });
+    if (already) return;
+
+    await recordCourierEvent({
+      orderId: order.id,
+      type: "PAYMENT_VERIFIED",
+      source: "SYSTEM",
+      message:
+        order.deliveryMethod === DeliveryMethod.COLLECTION
+          ? "Payment verified. Prepare the order, then mark it ready for collection."
+          : "Payment verified. Pack the parcel, record its real weight and size, then approve the courier booking.",
+    });
+  } catch (error) {
+    console.warn(`[courier-guy] could not prepare fulfilment for order=${orderNumber}: ${error instanceof Error ? error.message : "unknown error"}`);
+  }
+}
+
+// Picks the first approved code (in priority order) present in the quote,
+// cheapest if several share it.
+export function selectApprovedServiceOption(options: QuoteOption[], approvedCodes: readonly string[]): QuoteOption | null {
   for (const rawApprovedCode of approvedCodes) {
-    // Normalized here too, not just when env.ts parses
-    // COURIER_GUY_AUTO_BOOKING_SERVICE_CODES — defensive re-check, same
-    // discipline as every other function in this file, in case this is
-    // ever called with a config value that bypassed that parsing.
     const approvedCode = rawApprovedCode.trim().toUpperCase();
     const matches = options.filter((option) => option.serviceLevelCode?.trim().toUpperCase() === approvedCode);
     if (matches.length === 0) continue;
@@ -924,144 +1155,47 @@ function selectApprovedServiceOption(options: QuoteOption[], approvedCodes: read
   return null;
 }
 
-async function recordBookingFailure(orderId: string, orderNumber: string, safeMessage: string): Promise<void> {
-  console.warn(`[courier-guy] Automatic booking failed for order=${orderNumber}: ${safeMessage}`);
-  try {
-    await prisma.shipping.update({
-      where: { orderId },
-      data: { courierBookingAttemptedAt: new Date(), courierBookingError: safeMessage.slice(0, 500) },
-    });
-  } catch {
-    // Best-effort only — the booking attempt itself already failed
-    // safely (no shipment was created, the order stays PAID); if even
-    // this follow-up write fails, there is nothing further to do here,
-    // and the caller must still never see this as an error.
-  }
+async function recordAutoBookingSkip(orderId: string, orderNumber: string, message: string): Promise<void> {
+  console.warn(`[courier-guy] automatic booking not done for order=${orderNumber}: ${message}`);
+  await recordCourierEvent({ orderId, type: "AUTO_BOOKING_SKIPPED", source: "SYSTEM", message });
 }
 
-// Version 7, Milestone 152B: pure, independently-testable — takes
-// whatever shape of item array a caller already has (a real
-// OrderItem[] from Prisma, or a plain in-memory array in a
-// verification script) and returns whether the order has zero
-// PHYSICAL items. Exported specifically so this exact gating rule can
-// be verified directly against controlled database rows without
-// needing to enable any real Courier Guy config flag.
-export function isDigitalOnlyOrder(items: { productType: ProductType }[]): boolean {
-  return !items.some((item) => item.productType === ProductType.PHYSICAL);
-}
+// Optional later stage: when COURIER_GUY_AUTO_BOOKING_ENABLED is on, a
+// packed order books itself (approved service, within the cost limit)
+// instead of waiting for a second approval click. Never throws.
+export async function autoBookAfterPacking(orderNumber: string): Promise<void> {
+  if (!courierGuyConfig.enabled || !courierGuyConfig.bookingEnabled || !courierGuyConfig.autoBookingEnabled) return;
 
-export async function autoBookCourierForPaidOrder(orderNumber: string): Promise<void> {
-  // Three independent flags, all required — see env.ts's own comment
-  // on why auto-booking is deliberately separate from both the quote
-  // flag and the manual-booking flag. Silent no-op when off: this is
-  // the expected, default-safe state in every environment until the
-  // owner explicitly turns automatic booking on.
-  if (!courierGuyConfig.enabled || !courierGuyConfig.bookingEnabled || !courierGuyConfig.autoBookingEnabled) {
-    return;
-  }
-
-  // Defensive re-check of exactly what the caller (the PayFast ITN
-  // handler) already guarantees before ever reaching this function —
-  // never trusted blindly, same discipline as every other function in
-  // this file. A non-PayFast or non-PAID order is silently skipped,
-  // not logged as a failure — this is a normal "not applicable" case,
-  // not an error.
-  const order = await prisma.order.findUnique({
-    where: { orderNumber },
-    select: {
-      id: true,
-      paymentMethod: true,
-      paymentStatus: true,
-      status: true,
-      shipping: { select: { trackingNumber: true, courierShipmentId: true, courierBookedAt: true } },
-      // Version 7, Milestone 152: secure digital downloads.
-      items: { select: { productType: true } },
-    },
-  });
-
+  const order = await loadCourierOrder(orderNumber);
   if (!order) return;
-  if (order.paymentMethod !== PaymentMethod.PAYFAST) return;
-  if (order.paymentStatus !== PaymentStatus.PAID) return;
-  if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) return;
-
-  // Version 7, Milestone 152/152B: a digital-only order (every line
-  // item DIGITAL, none PHYSICAL) has nothing to courier — skipped as a
-  // normal, expected no-op, never a failure (so nothing is ever
-  // recorded via recordBookingFailure for this case). A mixed order
-  // (at least one PHYSICAL item alongside digital ones) still proceeds
-  // exactly as before: Courier Guy quotes/books for the order as a
-  // whole, which is correct since the physical item(s) still need
-  // real-world delivery regardless of any digital items also included.
-  // Extracted to its own exported, pure function (isDigitalOnlyOrder)
-  // so this specific gating rule can be verified directly against
-  // controlled OrderItem rows, independent of the *_ENABLED flag
-  // checks above — those flags are false in production, which would
-  // otherwise make this exact line unreachable from any live
-  // verification that doesn't also flip real courier config.
-  if (isDigitalOnlyOrder(order.items)) {
-    console.log(`[courier-guy] Automatic booking skipped for order=${orderNumber}: digital-only order, no physical delivery needed.`);
+  if (order.createdAt < AUTO_BOOKING_EARLIEST_ORDER_DATE) {
+    await recordAutoBookingSkip(order.id, orderNumber, "Automatic booking never runs for orders placed before Milestone 206. Approve this booking manually.");
     return;
   }
-
-  // Checked here, before ever calling getCourierQuote() — a duplicate
-  // ITN (or any other repeat call) for an already-booked order should
-  // neither re-quote nor re-book. bookCourierShipment()'s own
-  // checkDuplicateBooking() is a second, independent safety net below.
-  const shipping = order.shipping;
-  if (shipping && (shipping.trackingNumber || shipping.courierShipmentId || shipping.courierBookedAt)) {
-    console.log(`[courier-guy] Automatic booking skipped for order=${orderNumber}: already booked.`);
-    return;
-  }
-
-  // A genuine configuration problem (not a per-order issue), but still
-  // recorded per-order — see env.ts's own startup warning for this same
-  // condition, surfaced here too so an admin looking at this specific
-  // order sees why it was never booked, not just silence.
+  if (bookingBlockReason(bookabilityStateFor(order))) return;
   if (courierGuyConfig.autoBookingServiceCodes.length === 0) {
-    await recordBookingFailure(order.id, orderNumber, "No approved Courier Guy service codes are configured for automatic booking.");
+    await recordAutoBookingSkip(order.id, orderNumber, "No approved Courier Guy service codes are configured for automatic booking.");
     return;
   }
 
-  let quote;
+  let quote: QuoteResult;
   try {
-    quote = await getCourierQuote(orderNumber, { parcel: {} });
+    quote = await requestRates(order, storedParcel(order)!);
   } catch {
-    // Deliberately a fixed message regardless of the underlying error —
-    // never varies by error type, so nothing courier-specific is ever
-    // echoed back for a quote-stage failure.
-    await recordBookingFailure(
-      order.id,
-      orderNumber,
-      "Automatic courier booking failed because no approved courier quote could be selected."
-    );
+    await recordAutoBookingSkip(order.id, orderNumber, "Automatic booking could not get a courier quote. Approve the booking manually.");
     return;
   }
-
   const selected = selectApprovedServiceOption(quote.options, courierGuyConfig.autoBookingServiceCodes);
-  if (!selected || !selected.serviceLevelCode) {
-    await recordBookingFailure(order.id, orderNumber, "No approved Courier Guy service was available for automatic booking.");
+  if (!selected?.serviceLevelCode) {
+    await recordAutoBookingSkip(order.id, orderNumber, "No approved Courier Guy service was offered for this parcel. Approve the booking manually.");
     return;
   }
 
   try {
-    await bookCourierShipment(orderNumber, { parcel: {}, serviceLevelCode: selected.serviceLevelCode });
-    console.log(`[courier-guy] Automatic booking succeeded for order=${orderNumber} using service=${selected.serviceLevelCode}.`);
+    await bookCourierShipment(orderNumber, { serviceLevelCode: selected.serviceLevelCode }, null);
   } catch (error) {
-    // A duplicate-booking rejection (409) is a benign, correct no-op —
-    // this order was booked by a concurrent attempt between the check
-    // above and this call — never recorded as a failure, since nothing
-    // actually went wrong.
-    if (error instanceof CourierBookingError && error.statusCode === 409) {
-      console.log(`[courier-guy] Automatic booking skipped for order=${orderNumber}: already booked.`);
-      return;
-    }
-
-    // Every other failure path — Courier Guy unreachable, a non-2xx
-    // response, missing/invalid config, an unrecognisable response
-    // body, or a genuinely incomplete delivery address/contact — is a
-    // real failure worth surfacing to the admin. Only ever a short,
-    // pre-written safe message (never the raw Courier Guy response
-    // body, a header, or an API key) — see safeBookingFailureMessage().
-    await recordBookingFailure(order.id, orderNumber, safeBookingFailureMessage(error));
+    if (error instanceof CourierBookingError && error.statusCode === 409 && error.code === "ALREADY_BOOKED") return;
+    // Failures were already recorded on the order by bookCourierShipment.
+    console.warn(`[courier-guy] automatic booking failed for order=${orderNumber}: ${error instanceof Error ? error.message : "unknown error"}`);
   }
 }

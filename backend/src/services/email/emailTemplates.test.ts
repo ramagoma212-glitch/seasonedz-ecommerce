@@ -153,3 +153,43 @@ test("order-created email for an unpaid PayFast order never implies payment was 
   assert.match(body, /separate payment confirmation email once PayFast confirms it/);
   assert.doesNotMatch(body, /payment is being processed|payment (has been )?(received|confirmed|successful)/i);
 });
+
+test("dispatch email carries courier, tracking number and both tracking links", () => {
+  const rendered = templates.renderShipmentDispatchedEmail({
+    orderNumber: "SG-2026-A1B2",
+    customerFirstName: "Thandiwe",
+    courierName: "The Courier Guy",
+    trackingNumber: "TCG123",
+    trackingUrl: "https://track.test/TCG123",
+    deliveryMethod: "COURIER_DOOR",
+    lockerName: null,
+  });
+  assertNoDecorativeDashes(rendered, "renderShipmentDispatchedEmail");
+  assert.match(rendered.subject, /SG-2026-A1B2/);
+  assert.match(rendered.body, /Tracking number: TCG123/);
+  assert.match(rendered.body, /https:\/\/track\.test\/TCG123/);
+  assert.match(rendered.body, /track-order\?order=SG-2026-A1B2/);
+});
+
+test("dispatch email for a locker names the locker and works without a courier link", () => {
+  const rendered = templates.renderShipmentDispatchedEmail({
+    orderNumber: "SG-2026-A1B2",
+    customerFirstName: "Thandiwe",
+    courierName: "The Courier Guy",
+    trackingNumber: "TCG123",
+    trackingUrl: null,
+    deliveryMethod: "COURIER_LOCKER",
+    lockerName: "Menlyn Locker",
+  });
+  assertNoDecorativeDashes(rendered, "renderShipmentDispatchedEmail (locker)");
+  assert.match(rendered.body, /Menlyn Locker/);
+  assert.doesNotMatch(rendered.body, /Track with The Courier Guy/);
+});
+
+test("collection-ready email promises no opening hours", () => {
+  const rendered = templates.renderCollectionReadyEmail({ orderNumber: "SG-2026-A1B2", customerFirstName: "Thandiwe", collectionCity: "Thohoyandou" });
+  assertNoDecorativeDashes(rendered, "renderCollectionReadyEmail");
+  assert.match(rendered.body, /ready for collection in Thohoyandou/);
+  assert.match(rendered.body, /agree a collection time/);
+  assert.doesNotMatch(rendered.body, /\b\d{1,2}(:\d{2})?\s?(am|pm)\b/i);
+});

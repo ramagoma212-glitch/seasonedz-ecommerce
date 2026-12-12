@@ -50,6 +50,7 @@ import {
 import { ApiError, ApiUnavailableError } from "./apiClient.js";
 import { buildOrderPayload, createOrder } from "./api/ordersApi.js";
 import { previewCouponCode } from "./api/couponApi.js";
+import { searchLockers } from "./api/deliveryApi.js";
 import { clearReferralAttribution, markReferralAttributionPendingOrder } from "./referral.js";
 import { submitEnquiry } from "./api/enquiriesApi.js";
 import { subscribeToNewsletter } from "./api/newsletterApi.js";
@@ -106,10 +107,9 @@ import { setupPasswordVisibilityToggles } from "./passwordToggle.js";
 let adminLogin, adminLogout, adminVerifyOtp, adminResendOtp, adminLogoutAllSessions, adminForgotPassword, adminResetPassword, activateAdminInvitation;
 let inviteAdminUser, reissueAdminInvitation, changeAdminUserRole, setAdminUserActive;
 let uploadWelcomeGiftAsset, previewWelcomeGiftBulkSend, runWelcomeGiftBulkSend;
+let setupAdminFulfilment = () => {};
 let updateAdminOrderStatus,
   updateAdminShipping,
-  getAdminCourierQuote,
-  bookAdminCourier,
   createAdminProduct,
   updateAdminProduct,
   getAdminProducts,
@@ -201,8 +201,6 @@ function ensureAdminModulesLoaded() {
       ({
         updateAdminOrderStatus,
         updateAdminShipping,
-        getAdminCourierQuote,
-        bookAdminCourier,
         createAdminProduct,
         updateAdminProduct,
         getAdminProducts,
@@ -246,6 +244,7 @@ function ensureAdminModulesLoaded() {
       } = bundle.adminReferralsApi);
       ({ createAdminCoupon, updateAdminCoupon, activateAdminCoupon, deactivateAdminCoupon, deleteAdminCoupon } = bundle.adminCouponApi);
       ({ updateAdminDeliverySettings } = bundle.adminDeliveryApi);
+      ({ setupAdminFulfilment } = bundle.adminFulfilment);
       ({ createAdminOutreachContact, updateAdminOutreachContact, setAdminOutreachContactStatus, deleteAdminOutreachContact, previewAdminOutreachImport, commitAdminOutreachImport } = bundle.adminOutreachContactApi);
       ({ recordAdminOutreachActivity, setAdminOutreachFollowUp, completeAdminOutreachFollowUp, recordAdminOutreachCatalogueSent, linkAdminOutreachOrder, markAdminOutreachCustomer, markAdminOutreachRepeatCustomer, createAdminQuotation, updateAdminQuotation, duplicateAdminQuotation, sendAdminQuotation, transitionAdminQuotation, reconcileAdminQuotation } = bundle.adminOutreachCrmApi);
       ({ previewAdminFollowUp, sendAdminFollowUp, reconcileAdminFollowUp } = bundle.adminOutreachCrmApi);
@@ -350,6 +349,7 @@ function mountApp() {
   setupProductActions();
   setupProductImageLightbox();
   setupCheckoutForm();
+  setupCheckoutLockerPicker();
   setupCheckoutCouponForm();
   setupTrackOrderForm();
   setupNewsletterForm();
@@ -378,8 +378,7 @@ function mountApp() {
       setupAdminUserActions();
       setupAdminOrderStatusForm();
       setupAdminShippingForm();
-      setupAdminCourierQuoteForm();
-      setupAdminBookCourierArea();
+      setupAdminFulfilment();
       setupAdminProductFilterForm();
       setupAdminProductForm();
       setupAdminProductImages();
@@ -1231,6 +1230,86 @@ function adjustQuantity(buttonEl, delta) {
 // clear a field's error as soon as the customer edits it, and create a
 // demo order on success. Delegated (like everything else here) since
 // the form only exists while #main-content is showing the checkout page.
+// Milestone 206: checkout locker picker. Results come from the server
+// (which cleans them); they are still escaped here. Picking a result fills
+// the hidden lockerId/lockerName/lockerProvider/lockerAddress inputs.
+function renderLockerChoices(lockers) {
+  return lockers
+    .map(
+      (locker) => `
+      <li>
+        <label class="locker-option">
+          <input type="radio" name="lockerChoice" value="${escapeHtml(locker.id)}" data-name="${escapeHtml(locker.name)}" data-provider="${escapeHtml(locker.provider || "")}" data-address="${escapeHtml(locker.address || "")}" />
+          <span class="locker-option__text">
+            <strong>${escapeHtml(locker.name)}</strong>
+            ${locker.address ? `<span class="locker-option__address">${escapeHtml(locker.address)}</span>` : ""}
+          </span>
+        </label>
+      </li>`
+    )
+    .join("");
+}
+
+async function runLockerSearch(picker) {
+  const input = picker.querySelector("[data-locker-search]");
+  const status = picker.querySelector("[data-locker-status]");
+  const results = picker.querySelector("[data-locker-results]");
+  const query = (input?.value || "").trim();
+  if (query.length < 2) {
+    if (status) status.textContent = "Type at least 2 characters of a town, suburb or postal code.";
+    return;
+  }
+  if (status) status.textContent = "Searching lockers...";
+  try {
+    const response = await searchLockers(query);
+    const lockers = response?.data?.lockers || [];
+    if (results) results.innerHTML = renderLockerChoices(lockers);
+    if (status) status.textContent = lockers.length ? `${lockers.length} locker${lockers.length === 1 ? "" : "s"} found. Pick one.` : "No lockers found. Try a nearby town or postal code.";
+  } catch (error) {
+    if (results) results.innerHTML = "";
+    if (status) status.textContent = error instanceof ApiError && error.status === 429 ? "Too many searches. Please wait a minute and try again." : "Locker search isn't working right now. Please try again shortly, or choose another delivery option.";
+  }
+}
+
+function setupCheckoutLockerPicker() {
+  let timer = null;
+
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest('[data-action="search-lockers"]');
+    if (!button) return;
+    const picker = button.closest("[data-locker-picker]");
+    if (picker) runLockerSearch(picker);
+  });
+
+  document.addEventListener("keydown", (event) => {
+    const input = event.target.closest?.("[data-locker-search]");
+    if (!input || event.key !== "Enter") return;
+    // Enter here searches; it must never submit the checkout form.
+    event.preventDefault();
+    clearTimeout(timer);
+    runLockerSearch(input.closest("[data-locker-picker]"));
+  });
+
+  document.addEventListener("input", (event) => {
+    const input = event.target.closest?.("[data-locker-search]");
+    if (!input) return;
+    clearTimeout(timer);
+    if (input.value.trim().length >= 3) timer = setTimeout(() => runLockerSearch(input.closest("[data-locker-picker]")), 600);
+  });
+
+  document.addEventListener("change", (event) => {
+    if (event.target.name !== "lockerChoice") return;
+    const form = event.target.closest("#checkout-form");
+    if (!form) return;
+    const choice = event.target;
+    form.querySelector('[name="lockerId"]').value = choice.value;
+    form.querySelector('[name="lockerName"]').value = choice.dataset.name || "";
+    form.querySelector('[name="lockerProvider"]').value = choice.dataset.provider || "";
+    form.querySelector('[name="lockerAddress"]').value = choice.dataset.address || "";
+    clearFieldError(form, "lockerId");
+  });
+}
+
 function setupCheckoutForm() {
   document.addEventListener("submit", (event) => {
     const form = event.target.closest("#checkout-form");
@@ -1311,8 +1390,15 @@ function updateCheckoutDeliveryMethodUI(form, method) {
   // address would be misleading for a method that doesn't actually
   // deliver to one.
   const requiresFullAddress = method === "COURIER_DOOR";
-  const requiresAreaOnly = method === "COURIER_LOCKER";
+  const lockerPickerOn = form.dataset.lockerPickerOn === "true";
+  const requiresAreaOnly = method === "COURIER_LOCKER" && !lockerPickerOn;
   const requiresAddressFields = requiresFullAddress || requiresAreaOnly;
+
+  const lockerPicker = form.querySelector("[data-locker-picker]");
+  if (lockerPicker) {
+    lockerPicker.hidden = method !== "COURIER_LOCKER";
+    if (method !== "COURIER_LOCKER") clearFieldError(form, "lockerId");
+  }
 
   if (addressFields) {
     addressFields.hidden = !requiresAddressFields;
@@ -1662,12 +1748,14 @@ function showCheckoutErrors(form, errors) {
 }
 
 function focusFirstCheckoutError(form) {
-  const firstErrorEl = form.querySelector(".form-field__input.has-error, .payment-methods.has-error, .delivery-methods.has-error, .collection-cities.has-error");
+  const firstErrorEl = form.querySelector(".form-field__input.has-error, .payment-methods.has-error, .delivery-methods.has-error, .collection-cities.has-error, .locker-picker.has-error");
   if (!firstErrorEl) return;
 
-  const focusTarget = firstErrorEl.matches(".payment-methods, .delivery-methods, .collection-cities")
-    ? firstErrorEl.querySelector("input[type=radio]")
-    : firstErrorEl;
+  const focusTarget = firstErrorEl.matches(".locker-picker")
+    ? firstErrorEl.querySelector("[data-locker-search]")
+    : firstErrorEl.matches(".payment-methods, .delivery-methods, .collection-cities")
+      ? firstErrorEl.querySelector("input[type=radio]")
+      : firstErrorEl;
 
   focusTarget?.focus();
   firstErrorEl.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1701,6 +1789,7 @@ const BACKEND_TO_CHECKOUT_FIELD = {
   "customer.phone": "phone",
   deliveryMethod: "deliveryMethod",
   collectionCity: "collectionCity",
+  lockerPickupPoint: "lockerId",
   "deliveryAddress.streetAddress": "street",
   "deliveryAddress.suburb": "suburb",
   "deliveryAddress.city": "city",
@@ -1756,7 +1845,8 @@ async function handleCheckoutSubmit(form) {
   // exists yet — see checkoutPage.js's own comment); COLLECTION sends
   // neither.
   const requiresFullAddress = data.deliveryMethod === "COURIER_DOOR";
-  const requiresAreaOnly = data.deliveryMethod === "COURIER_LOCKER";
+  const lockerChosen = data.deliveryMethod === "COURIER_LOCKER" && data.lockerPickerAvailable === "true" && Boolean(data.lockerId);
+  const requiresAreaOnly = data.deliveryMethod === "COURIER_LOCKER" && !lockerChosen;
   const payload = buildOrderPayload({
     customer: {
       firstName: data.firstName.trim(),
@@ -1780,6 +1870,9 @@ async function handleCheckoutSubmit(form) {
           }
         : undefined,
     collectionCity: data.deliveryMethod === "COLLECTION" ? data.collectionCity : undefined,
+    lockerPickupPoint: lockerChosen
+      ? { id: data.lockerId, name: data.lockerName, provider: data.lockerProvider || undefined, address: data.lockerAddress || undefined }
+      : undefined,
     deliveryNotes: (data.deliveryNotes || "").trim(),
     paymentMethod: data.paymentMethod,
     items,
@@ -3495,274 +3588,6 @@ async function handleAdminShippingUpdateSubmit(form) {
       banner.hidden = false;
     }
     if (submitButton) submitButton.disabled = false;
-  }
-}
-
-// Admin Courier Guy rate quote (Version 7, Milestone 108) + booking
-// (Version 7, Milestone 112). Delegated the same way as the shipping
-// form above. A quote request never mutates the order —
-// courierGuy.service.ts's getCourierQuote() only ever calls Courier
-// Guy's /rates endpoint. A successful quote response is rendered
-// directly into the form's own results container as a selectable list
-// (see renderCourierQuoteOption) plus a hidden Book Courier area (see
-// renderBookCourierArea/setupAdminBookCourierArea below) — selecting a
-// service reveals the Book Courier button; nothing books automatically.
-// Disabled/error responses (Courier Guy not enabled, invalid parcel/
-// address, etc.) show the same inline banner every other admin form
-// here already uses. serviceName/serviceLevelCode come from an
-// external provider (Courier Guy), so — unlike this file's own
-// hardcoded status messages — they're escaped before being placed in
-// innerHTML.
-function setupAdminCourierQuoteForm() {
-  document.addEventListener("submit", (event) => {
-    const form = event.target.closest(".admin-courier-quote-form");
-    if (!form) return;
-
-    event.preventDefault();
-    handleAdminCourierQuoteSubmit(form);
-  });
-}
-
-function renderCourierQuoteOption(option, index) {
-  const etaFrom = option.etaFrom !== null && option.etaFrom !== undefined ? escapeHtml(String(option.etaFrom)) : null;
-  const etaTo = option.etaTo !== null && option.etaTo !== undefined ? escapeHtml(String(option.etaTo)) : null;
-  const eta = etaFrom || etaTo ? `<span class="admin-courier-quote-option__eta">ETA: ${etaFrom ?? "?"}${etaTo && etaTo !== etaFrom ? `–${etaTo}` : ""}</span>` : "";
-  const code = option.serviceLevelCode ? `<span class="admin-courier-quote-option__code">${escapeHtml(option.serviceLevelCode)}</span>` : "";
-  const price = Number(option.price);
-  const priceDisplay = Number.isFinite(price) ? `R${price.toFixed(2)}` : "N/A";
-
-  // Version 7, Milestone 112: radio, not a plain list item — this is
-  // what "quote options must become selectable" means in practice.
-  // data-service-code/-id/-name carry exactly what bookCourierShipment()
-  // needs; read back out in handleAdminBookCourierSubmit via the
-  // checked radio's own dataset, no separate state to keep in sync.
-  return `
-    <li class="admin-courier-quote-option">
-      <label class="admin-courier-quote-option__label">
-        <input
-          type="radio"
-          name="courierServiceSelection"
-          class="admin-courier-quote-option__radio"
-          value="${index}"
-          data-service-code="${option.serviceLevelCode ? escapeHtml(option.serviceLevelCode) : ""}"
-          data-service-id="${option.serviceLevelId ? escapeHtml(String(option.serviceLevelId)) : ""}"
-          data-service-name="${escapeHtml(option.serviceName)}"
-        />
-        <span class="admin-courier-quote-option__name">${escapeHtml(option.serviceName)}</span>
-        ${code}
-        <span class="admin-courier-quote-option__price">${priceDisplay}</span>
-        ${eta}
-      </label>
-    </li>
-  `;
-}
-
-// Version 7, Milestone 112: hidden until a service radio above is
-// selected. The payment-confirmation checkbox only renders when the
-// order isn't already paymentStatus PAID (courierGuy.service.ts's own
-// checkPaymentSafety() is the real enforcement — this is just the UI
-// asking for the same attestation the backend will require). Reuses
-// .admin-status-confirm/.admin-status-confirm__actions, the same
-// visual weight the order-status-update confirmation already uses for
-// "an important, deliberate action."
-function renderBookCourierArea(paymentStatus) {
-  const needsPaymentConfirmation = paymentStatus !== "PAID";
-
-  return `
-    <div class="admin-book-courier-area" data-admin-book-courier-area hidden>
-      <button type="button" class="btn btn--secondary" data-admin-book-courier-trigger>Book Courier</button>
-      <div class="admin-status-confirm" data-admin-book-courier-confirm hidden>
-        <p class="admin-status-confirm__text">This will create a real Courier Guy shipment.</p>
-        <p class="admin-status-confirm__warning">Confirm the delivery address and parcel size are correct before continuing.</p>
-        ${
-          needsPaymentConfirmation
-            ? `
-        <label class="admin-status-update__hint">
-          <input type="checkbox" data-admin-book-courier-payment-confirmed />
-          I confirm the payment has been checked and this order is ready for courier booking.
-        </label>
-        `
-            : ""
-        }
-        <div class="form-banner form-banner--error" data-admin-book-courier-banner hidden></div>
-        <div class="admin-status-confirm__actions">
-          <button type="button" class="btn btn--primary" data-admin-book-courier-confirm-button>Confirm Booking</button>
-          <button type="button" class="btn btn--secondary" data-admin-book-courier-cancel>Cancel</button>
-        </div>
-      </div>
-    </div>
-  `;
-}
-
-async function handleAdminCourierQuoteSubmit(form) {
-  const orderNumber = form.dataset.orderNumber;
-  if (!orderNumber) return;
-
-  const banner = form.querySelector("[data-admin-courier-banner]");
-  const results = form.querySelector("[data-admin-courier-results]");
-  const submitButton = form.querySelector('button[type="submit"]');
-
-  if (banner) {
-    banner.hidden = true;
-    banner.textContent = "";
-  }
-  if (results) results.innerHTML = "";
-
-  const formData = new FormData(form);
-  const payload = {
-    weightKg: formData.get("weightKg"),
-    lengthCm: formData.get("lengthCm"),
-    widthCm: formData.get("widthCm"),
-    heightCm: formData.get("heightCm"),
-    declaredValue: formData.get("declaredValue") || undefined,
-  };
-
-  if (submitButton) submitButton.disabled = true;
-
-  try {
-    const response = await getAdminCourierQuote(orderNumber, payload);
-    const { options, message } = response.data;
-
-    if (results) {
-      if (!options || options.length === 0) {
-        results.innerHTML = `<p class="admin-empty">${escapeHtml(message || "No courier quote options were returned for this address and parcel.")}</p>`;
-      } else {
-        const paymentStatus = form.dataset.paymentStatus || "";
-        results.innerHTML = `<ul class="admin-courier-quote-options">${options.map(renderCourierQuoteOption).join("")}</ul>${renderBookCourierArea(paymentStatus)}`;
-      }
-    }
-  } catch (error) {
-    if (isUnauthenticated(error)) {
-      redirectToAdminLogin();
-      return;
-    }
-
-    // 503 (Courier Guy not enabled), 400 (invalid parcel/address), 500
-    // (enabled but misconfigured), and 502 (Courier Guy unreachable or
-    // returned something this normalizer couldn't recognise) all carry
-    // a specific, already-safe message from the backend; anything else
-    // gets a generic message.
-    const message =
-      error instanceof ApiError && [400, 500, 502, 503].includes(error.status)
-        ? error.message
-        : error instanceof ApiError && error.status === 404
-          ? "Order not found."
-          : "Something went wrong. Please try again shortly.";
-
-    if (banner) {
-      banner.textContent = message;
-      banner.hidden = false;
-    }
-  } finally {
-    if (submitButton) submitButton.disabled = false;
-  }
-}
-
-// Admin Courier Guy BOOKING (Version 7, Milestone 112). Three delegated
-// interactions inside the Book Courier area rendered above: selecting
-// a service radio reveals the Book Courier button; clicking it reveals
-// the confirmation block (never books yet); clicking Confirm Booking
-// actually submits. Clicking Cancel collapses the confirmation back
-// without booking. None of this books automatically — every step is a
-// deliberate admin click, and the backend re-validates payment/parcel/
-// address/duplicate-booking regardless of what this UI already checked.
-function setupAdminBookCourierArea() {
-  document.addEventListener("change", (event) => {
-    if (event.target.name !== "courierServiceSelection") return;
-
-    const area = event.target.closest("form")?.querySelector("[data-admin-book-courier-area]");
-    if (area) area.hidden = false;
-  });
-
-  document.addEventListener("click", (event) => {
-    const trigger = event.target.closest("[data-admin-book-courier-trigger]");
-    if (trigger) {
-      const area = trigger.closest("[data-admin-book-courier-area]");
-      trigger.hidden = true;
-      area.querySelector("[data-admin-book-courier-confirm]").hidden = false;
-      return;
-    }
-
-    const cancel = event.target.closest("[data-admin-book-courier-cancel]");
-    if (cancel) {
-      const area = cancel.closest("[data-admin-book-courier-area]");
-      area.querySelector("[data-admin-book-courier-confirm]").hidden = true;
-      area.querySelector("[data-admin-book-courier-trigger]").hidden = false;
-      return;
-    }
-
-    const confirmButton = event.target.closest("[data-admin-book-courier-confirm-button]");
-    if (confirmButton) {
-      const form = confirmButton.closest(".admin-courier-quote-form");
-      if (form) handleAdminBookCourierSubmit(form);
-    }
-  });
-}
-
-async function handleAdminBookCourierSubmit(form) {
-  const orderNumber = form.dataset.orderNumber;
-  if (!orderNumber) return;
-
-  const selectedRadio = form.querySelector('input[name="courierServiceSelection"]:checked');
-  if (!selectedRadio) return;
-
-  const banner = form.querySelector("[data-admin-book-courier-banner]");
-  const confirmButton = form.querySelector("[data-admin-book-courier-confirm-button]");
-  const paymentConfirmedInput = form.querySelector("[data-admin-book-courier-payment-confirmed]");
-
-  if (banner) {
-    banner.hidden = true;
-    banner.textContent = "";
-  }
-
-  const formData = new FormData(form);
-  const payload = {
-    weightKg: formData.get("weightKg"),
-    lengthCm: formData.get("lengthCm"),
-    widthCm: formData.get("widthCm"),
-    heightCm: formData.get("heightCm"),
-    declaredValue: formData.get("declaredValue") || undefined,
-    serviceLevelCode: selectedRadio.dataset.serviceCode || undefined,
-    serviceLevelId: selectedRadio.dataset.serviceId || undefined,
-    // Only meaningful when the checkbox actually rendered (order not
-    // already PAID) — undefined otherwise, which
-    // courierGuy.service.ts's checkPaymentSafety() correctly treats as
-    // "not confirmed" for a PENDING order and simply ignores for a PAID
-    // one.
-    paymentConfirmed: paymentConfirmedInput ? paymentConfirmedInput.checked : undefined,
-  };
-
-  if (confirmButton) confirmButton.disabled = true;
-
-  try {
-    await bookAdminCourier(orderNumber, payload);
-    // Full re-render (not just a local DOM update) so the Shipping
-    // card's read-only summary, the Update Shipping form's pre-filled
-    // values, and this card's own "already booked" state (server-
-    // truth-driven, see renderCourierSection) all reflect the booking
-    // that just happened — same pattern as handleAdminShippingUpdateSubmit.
-    setPendingAdminMessage("Courier shipment booked successfully.");
-    rerenderCurrentRoute();
-  } catch (error) {
-    if (isUnauthenticated(error)) {
-      redirectToAdminLogin();
-      return;
-    }
-
-    // 400 (invalid parcel/address/unpaid), 404 (order not found), 409
-    // (already booked), 500 (misconfigured), 502 (provider error/
-    // unrecognised response), and 503 (courier/booking disabled) all
-    // carry a specific, already-safe message from the backend.
-    const message =
-      error instanceof ApiError && [400, 404, 409, 500, 502, 503].includes(error.status)
-        ? error.message
-        : "Something went wrong. Please try again shortly.";
-
-    if (banner) {
-      banner.textContent = message;
-      banner.hidden = false;
-    }
-    if (confirmButton) confirmButton.disabled = false;
   }
 }
 

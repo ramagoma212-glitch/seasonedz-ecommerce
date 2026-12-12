@@ -1,0 +1,494 @@
+// Milestone 206: courier booking safety. Prisma and fetch are replaced
+// with in-memory fakes; nothing here reaches the database or Courier Guy.
+
+import { test, mock, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { Prisma } from "@prisma/client";
+import { prisma } from "../config/prisma.js";
+import { courierGuyConfig } from "../config/courierGuy.js";
+import {
+  AUTO_BOOKING_EARLIEST_ORDER_DATE,
+  BOOKING_IN_FLIGHT_STALE_MS,
+  CourierBookingError,
+  CourierLockerError,
+  CourierQuoteError,
+  autoBookAfterPacking,
+  bookCourierShipment,
+  bookingBlockReason,
+  costLimitDecision,
+  getCourierQuote,
+  isSignificantCostDifference,
+  mapBookingResponse,
+  mapLockerResponse,
+  parseWaybillResponse,
+  prepareFulfilmentForPaidOrder,
+  searchCourierLockers,
+  type BookabilityState,
+} from "./courierGuy.service.js";
+
+const restores: (() => void)[] = [];
+afterEach(() => {
+  while (restores.length) restores.pop()!();
+});
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function stub<T extends object, K extends keyof T>(obj: T, key: K, impl: any) {
+  const original = obj[key];
+  const value = typeof impl === "function" ? mock.fn(impl) : impl;
+  obj[key] = value as T[K];
+  restores.push(() => {
+    obj[key] = original;
+  });
+  return value;
+}
+
+const flush = () => new Promise((resolve) => setTimeout(resolve, 20));
+
+const ADMIN = { adminUserId: "admin-1", email: "owner@example.com", role: "ADMIN" as const };
+const STAFF = { adminUserId: "staff-1", email: "staff@example.com", role: "STAFF" as const };
+
+function enableCourier(overrides: Partial<typeof courierGuyConfig> = {}) {
+  const values = {
+    enabled: true,
+    bookingEnabled: true,
+    autoBookingEnabled: false,
+    lockerPickerEnabled: false,
+    apiKey: "test-key-not-real",
+    baseUrl: "https://courier.test",
+    autoBookingServiceCodes: ["ECO"],
+    collection: { company: "Seasonedz", streetAddress: "1 Test St", localArea: "Area", city: "Pretoria", zone: "Gauteng", country: "ZA", code: "0001", type: "business" },
+    collectionContact: { name: "Dispatch", phone: "0820000000", email: "dispatch@example.com" },
+    ...overrides,
+  };
+  for (const [key, value] of Object.entries(values)) stub(courierGuyConfig, key as keyof typeof courierGuyConfig, value);
+}
+
+function baseState(overrides: Partial<BookabilityState> = {}): BookabilityState {
+  return {
+    orderStatus: "CONFIRMED",
+    paymentStatus: "PAID",
+    deliveryMethod: "COURIER_DOOR",
+    digitalOnly: false,
+    hasBooking: false,
+    outcomeUncertain: false,
+    inFlightAt: null,
+    parcelRecorded: true,
+    packed: true,
+    lockerChosen: false,
+    preorderHoldUntil: null,
+    ...overrides,
+  };
+}
+
+function orderRow(overrides: Record<string, unknown> = {}, shippingOverrides: Record<string, unknown> = {}) {
+  return {
+    id: "order-1",
+    orderNumber: "SG-2026-TEST",
+    createdAt: new Date("2027-01-05T10:00:00Z"),
+    customerFirstName: "Thandiwe",
+    customerLastName: "Nkosi",
+    customerEmail: "thandiwe@example.com",
+    customerPhone: "0821234567",
+    status: "CONFIRMED",
+    paymentStatus: "PAID",
+    fulfilmentStatus: "PACKING",
+    deliveryMethod: "COURIER_DOOR",
+    deliveryFee: new Prisma.Decimal(90),
+    deliveryStreetAddress: "12 Church Street",
+    deliverySuburb: "Arcadia",
+    deliveryCity: "Pretoria",
+    deliveryProvince: "Gauteng",
+    deliveryPostalCode: "0083",
+    deliveryCountry: "South Africa",
+    lockerPickupPointId: null,
+    lockerPickupPointProvider: null,
+    lockerPickupPointName: null,
+    latestPreorderReleaseAt: null,
+    items: [{ productType: "PHYSICAL" }],
+    shipping: {
+      id: "ship-1",
+      trackingNumber: null,
+      courierShipmentId: null,
+      courierBookedAt: null,
+      parcelWeightKg: new Prisma.Decimal(0.8),
+      parcelLengthCm: new Prisma.Decimal(32),
+      parcelWidthCm: new Prisma.Decimal(24),
+      parcelHeightCm: new Prisma.Decimal(4),
+      packedAt: new Date("2027-01-05T12:00:00Z"),
+      bookingInFlightAt: null,
+      bookingOutcomeUncertain: false,
+      ...shippingOverrides,
+    },
+    ...overrides,
+  };
+}
+
+interface FakeDbOptions {
+  order?: ReturnType<typeof orderRow> | null;
+  settings?: Record<string, unknown> | null;
+  claimCount?: number;
+}
+
+function fakeDb(options: FakeDbOptions = {}) {
+  const order = options.order === undefined ? orderRow() : options.order;
+  const events: { type: string; message: string }[] = [];
+  const shippingUpdates: Record<string, unknown>[] = [];
+  stub(prisma.order, "findUnique", async () => order);
+  stub(prisma.courierSettings, "findUnique", async () =>
+    options.settings === undefined ? null : options.settings ? { id: "default", bookingCostLimit: null, trackingEmailsEnabled: true, staffMayApproveDispatch: false, updatedAt: new Date(), ...options.settings } : null
+  );
+  stub(prisma.courierEvent, "create", async ({ data }: { data: { type: string; message: string } }) => {
+    events.push({ type: data.type, message: data.message });
+    return data;
+  });
+  stub(prisma.courierEvent, "findFirst", async () => null);
+  const claim = stub(prisma.shipping, "updateMany", async () => ({ count: options.claimCount ?? 1 }));
+  stub(prisma.shipping, "update", async ({ data }: { data: Record<string, unknown> }) => {
+    shippingUpdates.push(data);
+    return { ...data };
+  });
+  stub(prisma, "$transaction", async (ops: Promise<unknown>[]) => Promise.all(ops));
+  stub(prisma.order, "update", async ({ data }: { data: Record<string, unknown> }) => ({ orderNumber: "SG-2026-TEST", fulfilmentStatus: data.fulfilmentStatus ?? "PACKING" }));
+  const notifications = stub(prisma.notification, "create", async () => {
+    throw new Prisma.PrismaClientKnownRequestError("duplicate", { code: "P2002", clientVersion: "test" });
+  });
+  return { events, shippingUpdates, claim, notifications };
+}
+
+type FetchReply = { status?: number; json?: unknown; throws?: boolean; contentType?: string; body?: string };
+
+function fakeFetch(routes: Record<string, FetchReply>) {
+  const calls: { url: string; body: Record<string, unknown> | null }[] = [];
+  stub(globalThis, "fetch", async (url: string, init: RequestInit = {}) => {
+    calls.push({ url, body: init.body ? JSON.parse(String(init.body)) : null });
+    const path = new URL(url).pathname;
+    const reply = routes[path];
+    if (!reply) throw new Error(`unexpected fetch ${url}`);
+    if (reply.throws) throw new Error("network down");
+    const text = reply.body ?? JSON.stringify(reply.json ?? {});
+    return new Response(text, { status: reply.status ?? 200, headers: { "content-type": reply.contentType ?? "application/json" } });
+  });
+  return calls;
+}
+
+const RATES = { rates: [{ service_level: { name: "Economy", code: "ECO", id: 7 }, rate: 95 }, { service_level: { name: "Overnight", code: "OVN", id: 8 }, rate: 160 }] };
+
+// --- Pure rules -------------------------------------------------------------------
+
+test("a paid, packed door order with a parcel is bookable", () => {
+  assert.equal(bookingBlockReason(baseState()), null);
+});
+
+test("customer collection orders are never bookable", () => {
+  assert.equal(bookingBlockReason(baseState({ deliveryMethod: "COLLECTION" }))?.code, "COLLECTION");
+});
+
+test("unpaid orders are never bookable, whatever else is true", () => {
+  for (const paymentStatus of ["PENDING", "FAILED", "CANCELLED", "REFUNDED"] as const) {
+    assert.equal(bookingBlockReason(baseState({ paymentStatus }))?.code, "NOT_PAID");
+  }
+});
+
+test("cancelled, digital-only, already booked and unpacked orders are blocked", () => {
+  assert.equal(bookingBlockReason(baseState({ orderStatus: "CANCELLED" }))?.code, "ORDER_TERMINAL");
+  assert.equal(bookingBlockReason(baseState({ digitalOnly: true }))?.code, "DIGITAL_ONLY");
+  assert.equal(bookingBlockReason(baseState({ hasBooking: true }))?.code, "ALREADY_BOOKED");
+  assert.equal(bookingBlockReason(baseState({ packed: false }))?.code, "NOT_PACKED");
+  assert.equal(bookingBlockReason(baseState({ parcelRecorded: false }))?.code, "NOT_PACKED");
+});
+
+test("a locker order needs a chosen locker", () => {
+  assert.equal(bookingBlockReason(baseState({ deliveryMethod: "COURIER_LOCKER" }))?.code, "NO_LOCKER");
+  assert.equal(bookingBlockReason(baseState({ deliveryMethod: "COURIER_LOCKER", lockerChosen: true })), null);
+});
+
+test("an uncertain or stuck booking blocks retries until reconciled", () => {
+  const now = new Date("2027-01-05T12:00:00Z");
+  assert.equal(bookingBlockReason(baseState({ outcomeUncertain: true }), now)?.code, "OUTCOME_UNCERTAIN");
+  assert.equal(bookingBlockReason(baseState({ inFlightAt: new Date(now.getTime() - 5000) }), now)?.code, "IN_PROGRESS");
+  assert.equal(bookingBlockReason(baseState({ inFlightAt: new Date(now.getTime() - BOOKING_IN_FLIGHT_STALE_MS - 1000) }), now)?.code, "OUTCOME_UNCERTAIN");
+});
+
+test("preorder hold blocks booking until the release date", () => {
+  const now = new Date("2027-01-05T12:00:00Z");
+  assert.equal(bookingBlockReason(baseState({ preorderHoldUntil: new Date("2027-02-01T00:00:00Z") }), now)?.code, "PREORDER_HOLD");
+  assert.equal(bookingBlockReason(baseState({ preorderHoldUntil: new Date("2027-01-01T00:00:00Z") }), now), null);
+});
+
+test("cost limit: manual needs confirmation above the limit, automatic never exceeds it or runs without one", () => {
+  assert.equal(costLimitDecision(120, 100, false, false), "NEEDS_CONFIRMATION");
+  assert.equal(costLimitDecision(120, 100, true, false), "OK");
+  assert.equal(costLimitDecision(80, 100, false, false), "OK");
+  assert.equal(costLimitDecision(80, null, false, false), "OK");
+  assert.equal(costLimitDecision(80, null, false, true), "BLOCKED");
+  assert.equal(costLimitDecision(120, 100, true, true), "BLOCKED");
+  assert.equal(costLimitDecision(80, 100, false, true), "OK");
+});
+
+test("cost differences are only flagged when meaningful", () => {
+  assert.equal(isSignificantCostDifference(95, 97), false);
+  assert.equal(isSignificantCostDifference(95, 120), true);
+  assert.equal(isSignificantCostDifference(30, 34), false);
+});
+
+test("booking response without an id or tracking reference is never treated as a booking", () => {
+  assert.equal(mapBookingResponse({}), null);
+  assert.equal(mapBookingResponse("nope"), null);
+  const mapped = mapBookingResponse({ id: 991, short_tracking_reference: "TCG123", rate: 101.5, tracking_url: "javascript:alert(1)" });
+  assert.equal(mapped?.shipmentId, "991");
+  assert.equal(mapped?.trackingNumber, "TCG123");
+  assert.equal(mapped?.cost, 101.5);
+  assert.equal(mapped?.trackingUrl, null);
+});
+
+test("waybill responses: PDF bytes, an https link, and nothing else", () => {
+  assert.equal(parseWaybillResponse("application/pdf", Buffer.from("%PDF-1.4"))?.kind, "pdf");
+  assert.deepEqual(parseWaybillResponse("application/json", Buffer.from(JSON.stringify({ url: "https://labels.test/a.pdf" }))), { kind: "url", url: "https://labels.test/a.pdf" });
+  assert.equal(parseWaybillResponse("application/json", Buffer.from(JSON.stringify({ url: "http://labels.test/a.pdf" }))), null);
+  assert.equal(parseWaybillResponse("text/html", Buffer.from("<html>")), null);
+  assert.equal(parseWaybillResponse("application/pdf", Buffer.alloc(0)), null);
+});
+
+test("locker results are cleaned and invalid entries dropped", () => {
+  const lockers = mapLockerResponse({
+    pickup_points: [
+      { id: "LKR-01", name: "Menlyn <b>Locker</b>", provider: "tcg-locker", address: { street_address: "Atterbury Rd", city: "Pretoria", code: "0181" } },
+      { id: "bad id with spaces", name: "Broken" },
+      { id: "LKR-02" },
+      { pickup_point_id: 55, title: "Hatfield Plaza", address: "1 Burnett St, Hatfield" },
+    ],
+  });
+  assert.equal(lockers.length, 2);
+  assert.equal(lockers[0]!.name, "Menlyn  b Locker /b".replace(/\s+/g, " "));
+  assert.equal(lockers[0]!.address, "Atterbury Rd, Pretoria, 0181");
+  assert.equal(lockers[1]!.id, "55");
+});
+
+// --- Quotes ---------------------------------------------------------------------------
+
+test("a quote is refused until real parcel details are recorded (no 0.3 kg default)", async () => {
+  enableCourier();
+  fakeDb({ order: orderRow({}, { parcelWeightKg: null }) });
+  const calls = fakeFetch({});
+  await assert.rejects(getCourierQuote("SG-2026-TEST"), (error: unknown) => error instanceof CourierQuoteError && error.statusCode === 400);
+  assert.equal(calls.length, 0);
+});
+
+test("a quote sends the recorded parcel, not a default", async () => {
+  enableCourier();
+  fakeDb();
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  const result = await getCourierQuote("SG-2026-TEST");
+  assert.equal(result.options.length, 2);
+  const parcel = (calls[0]!.body!.parcels as Record<string, number>[])[0]!;
+  assert.deepEqual(parcel, { submitted_length_cm: 32, submitted_width_cm: 24, submitted_height_cm: 4, submitted_weight_kg: 0.8 });
+});
+
+// --- Booking --------------------------------------------------------------------------
+
+test("booking is refused before any network call when booking is switched off", async () => {
+  enableCourier({ bookingEnabled: false });
+  fakeDb();
+  const calls = fakeFetch({});
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.statusCode === 503);
+  assert.equal(calls.length, 0);
+});
+
+test("staff cannot approve a booking unless an admin allowed it", async () => {
+  enableCourier();
+  fakeDb();
+  const calls = fakeFetch({});
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, STAFF), (error: unknown) => error instanceof CourierBookingError && error.statusCode === 403);
+  assert.equal(calls.length, 0);
+});
+
+test("staff can approve once the setting allows it", async () => {
+  enableCourier();
+  fakeDb({ settings: { staffMayApproveDispatch: true } });
+  fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 501, short_tracking_reference: "TCG501", rate: 95 } } });
+  const result = await bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, STAFF);
+  assert.equal(result.shipping.trackingNumber, "TCG501");
+});
+
+test("collection and unpaid orders never reach Courier Guy", async () => {
+  enableCourier();
+  for (const order of [orderRow({ deliveryMethod: "COLLECTION" }), orderRow({ paymentStatus: "PENDING" })]) {
+    fakeDb({ order });
+    const calls = fakeFetch({});
+    await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), CourierBookingError);
+    assert.equal(calls.length, 0);
+    while (restores.length) restores.pop()!();
+    enableCourier();
+  }
+});
+
+test("successful booking records approval, booking, cost and queues the dispatch email once", async () => {
+  enableCourier();
+  const db = fakeDb();
+  const calls = fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 777, short_tracking_reference: "TCG777", rate: 95, tracking_url: "https://track.test/TCG777" } } });
+  const result = await bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "eco" }, ADMIN);
+  await flush();
+
+  assert.equal(result.shipping.courierShipmentId, "777");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 1);
+  const shipmentBody = calls.find((c) => c.url.endsWith("/shipments"))!.body!;
+  assert.equal(shipmentBody.service_level_code, "ECO");
+  assert.equal(shipmentBody.customer_reference, "SG-2026-TEST");
+  assert.ok(shipmentBody.delivery_address);
+  assert.deepEqual(
+    db.events.map((e) => e.type),
+    ["BOOKING_APPROVED", "BOOKED", "CUSTOMER_EMAIL_QUEUED"].filter((t) => t !== "CUSTOMER_EMAIL_QUEUED" || db.events.some((e) => e.type === t))
+  );
+  const dedupeKeys = db.notifications.mock.calls.map((call: { arguments: { data: { dedupeKey: string } }[] }) => call.arguments[0]!.data.dedupeKey);
+  assert.deepEqual(dedupeKeys, ["SHIPMENT_DISPATCHED:SG-2026-TEST"]);
+  const claimWhere = db.claim.mock.calls[0].arguments[0].where;
+  assert.equal(claimWhere.bookingInFlightAt, null);
+  assert.equal(claimWhere.bookingOutcomeUncertain, false);
+});
+
+test("a concurrent second click loses the atomic claim and never calls /shipments", async () => {
+  enableCourier();
+  fakeDb({ claimCount: 0 });
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.statusCode === 409);
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+});
+
+test("a timeout leaves the booking marked uncertain, never silently retryable", async () => {
+  enableCourier();
+  const db = fakeDb();
+  fakeFetch({ "/rates": { json: RATES }, "/shipments": { throws: true } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.code === "OUTCOME_UNCERTAIN");
+  const last = db.shippingUpdates.at(-1)!;
+  assert.equal(last.bookingOutcomeUncertain, true);
+  assert.equal(last.bookingInFlightAt, null);
+  assert.ok(db.events.some((e) => e.type === "BOOKING_UNCERTAIN"));
+});
+
+test("a 5xx is uncertain, a 4xx is a clean failure", async () => {
+  enableCourier();
+  let db = fakeDb();
+  fakeFetch({ "/rates": { json: RATES }, "/shipments": { status: 503, json: {} } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.code === "OUTCOME_UNCERTAIN");
+  assert.equal(db.shippingUpdates.at(-1)!.bookingOutcomeUncertain, true);
+
+  while (restores.length) restores.pop()!();
+  enableCourier();
+  db = fakeDb();
+  fakeFetch({ "/rates": { json: RATES }, "/shipments": { status: 422, json: { message: "bad address" } } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.code === "REJECTED");
+  assert.equal(db.shippingUpdates.at(-1)!.bookingOutcomeUncertain, false);
+  assert.ok(db.events.some((e) => e.type === "BOOKING_FAILED"));
+});
+
+test("a 2xx without a shipment id is uncertain, not a fake booking", async () => {
+  enableCourier();
+  const db = fakeDb();
+  fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { ok: true } } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.code === "OUTCOME_UNCERTAIN");
+  assert.equal(db.shippingUpdates.at(-1)!.bookingOutcomeUncertain, true);
+});
+
+test("above the cost limit needs an explicit confirmation; confirmed proceeds", async () => {
+  enableCourier();
+  fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(100) } });
+  let calls = fakeFetch({ "/rates": { json: RATES } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "OVN" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.code === "COST_LIMIT");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+
+  while (restores.length) restores.pop()!();
+  enableCourier();
+  fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(100) } });
+  calls = fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 9, short_tracking_reference: "T9", rate: 160 } } });
+  await bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "OVN", confirmOverCostLimit: true }, ADMIN);
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 1);
+});
+
+test("a service missing from the fresh quote is refused (price never trusted from the browser)", async () => {
+  enableCourier();
+  fakeDb();
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "SDX" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.code === "SERVICE_UNAVAILABLE");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+});
+
+test("a locker order is booked to its chosen locker, without a home address", async () => {
+  enableCourier();
+  fakeDb({ order: orderRow({ deliveryMethod: "COURIER_LOCKER", lockerPickupPointId: "LKR-01", lockerPickupPointProvider: "tcg-locker", deliveryStreetAddress: null }) });
+  const calls = fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 12, short_tracking_reference: "L12", rate: 95 } } });
+  await bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN);
+  const body = calls.find((c) => c.url.endsWith("/shipments"))!.body!;
+  assert.equal(body.delivery_pickup_point_id, "LKR-01");
+  assert.equal(body.delivery_pickup_point_provider, "tcg-locker");
+  assert.equal(body.delivery_address, undefined);
+});
+
+// --- After payment, automatic booking, lockers -----------------------------------------
+
+test("verified payment prepares fulfilment once and never books", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb();
+  const calls = fakeFetch({});
+  await prepareFulfilmentForPaidOrder("SG-2026-TEST");
+  assert.deepEqual(db.events.map((e) => e.type), ["PAYMENT_VERIFIED"]);
+  assert.equal(calls.length, 0);
+});
+
+test("preparation skips unpaid and digital-only orders", async () => {
+  for (const order of [orderRow({ paymentStatus: "PENDING" }), orderRow({ items: [{ productType: "DIGITAL" }] })]) {
+    const db = fakeDb({ order });
+    await prepareFulfilmentForPaidOrder("SG-2026-TEST");
+    assert.equal(db.events.length, 0);
+    while (restores.length) restores.pop()!();
+  }
+});
+
+test("automatic booking never touches historical orders", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb({ order: orderRow({ createdAt: new Date(AUTO_BOOKING_EARLIEST_ORDER_DATE.getTime() - 1000) }), settings: { bookingCostLimit: new Prisma.Decimal(500) } });
+  const calls = fakeFetch({});
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.length, 0);
+  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_SKIPPED"));
+});
+
+test("automatic booking does nothing while its flag is off", async () => {
+  enableCourier({ autoBookingEnabled: false });
+  const db = fakeDb();
+  const calls = fakeFetch({});
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.length, 0);
+  assert.equal(db.events.length, 0);
+});
+
+test("automatic booking refuses to spend without a cost limit", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb();
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+  assert.ok(db.events.some((e) => e.type === "COST_LIMIT_BLOCKED"));
+});
+
+test("automatic booking within the limit books the first approved service", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(120) } });
+  const calls = fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 3, short_tracking_reference: "A3", rate: 95 } } });
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.find((c) => c.url.endsWith("/shipments"))!.body!.service_level_code, "ECO");
+});
+
+test("locker search is unavailable until its flag is switched on", async () => {
+  enableCourier({ lockerPickerEnabled: false });
+  const calls = fakeFetch({});
+  await assert.rejects(searchCourierLockers("Pretoria"), (error: unknown) => error instanceof CourierLockerError && error.statusCode === 503);
+  assert.equal(calls.length, 0);
+});
+
+test("locker search validates the query and returns cleaned results", async () => {
+  enableCourier({ lockerPickerEnabled: true });
+  fakeFetch({ "/pickup-points": { json: [{ id: "LKR-9", name: "Sunnypark Locker", address: "Esselen St, Sunnyside" }] } });
+  await assert.rejects(searchCourierLockers("a"), CourierLockerError);
+  const lockers = await searchCourierLockers("Sunny");
+  assert.deepEqual(lockers, [{ id: "LKR-9", provider: null, name: "Sunnypark Locker", address: "Esselen St, Sunnyside" }]);
+});

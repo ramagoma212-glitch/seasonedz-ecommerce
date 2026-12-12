@@ -791,7 +791,7 @@ test.describe("Admin order detail: digital-only vs physical courier actions", ()
 
     await page.goto("/admin/orders/SG-2026-TEST7");
     await expect(page.locator(".admin-page")).toContainText("Digital-only order, no delivery required");
-    await expect(page.locator(".admin-courier-quote-form")).toHaveCount(0);
+    await expect(page.locator(".admin-fulfilment")).toHaveCount(0);
     await expect(page.locator(".admin-shipping-form")).toHaveCount(0);
   });
 
@@ -825,6 +825,13 @@ test.describe("Admin order detail: digital-only vs physical courier actions", ()
             hasPhysicalItems: true,
             hasDigitalItems: false,
             isDigitalOnly: false,
+            fulfilment: {
+              parcel: null, packagingProfileId: null, packagingCost: null, packedAt: null, readyForCollectionAt: null,
+              courierEstimatedCost: null, dispatchApprovedAt: null, bookingInFlightAt: null, bookingOutcomeUncertain: false, locker: null, events: [],
+              costs: { deliveryCharged: 120, estimatedCourierCost: null, actualCourierCost: null, packagingCost: null, profitOrLoss: null, costExceedsCharge: false },
+              canApproveDispatch: true,
+              courier: { connected: false, bookingEnabled: false, autoBookingEnabled: false, lockerPickerEnabled: false, bookingCostLimit: null },
+            },
           },
         }),
       })
@@ -835,6 +842,6 @@ test.describe("Admin order detail: digital-only vs physical courier actions", ()
 
     await page.goto("/admin/orders/SG-2026-TEST8");
     await expect(page.locator(".admin-page")).not.toContainText("Digital-only order, no delivery required");
-    await expect(page.locator(".admin-courier-quote-form")).toBeVisible();
+    await expect(page.locator(".admin-fulfilment [data-fulfilment-parcel-form]")).toBeVisible();
   });
 });

@@ -486,6 +486,9 @@ const routeDefs = [
   { pattern: "/admin/referrals/affiliate-products", render: lazyPage(() => import("../pages/adminReferralAffiliateProducts.js"), (m) => m.renderAdminReferralAffiliateProducts), title: "Affiliate Products", noindex: true },
   { pattern: "/admin/referrals/settings", render: lazyPage(() => import("../pages/adminReferralSettings.js"), (m) => m.renderAdminReferralSettings), title: "Referral Programme Settings", noindex: true },
   { pattern: "/admin/delivery-settings", render: lazyPage(() => import("../pages/adminDeliverySettings.js"), (m) => m.renderAdminDeliverySettings), title: "Delivery Settings", noindex: true },
+  { pattern: "/admin/courier-settings", render: lazyPage(() => import("../pages/adminCourierSettings.js"), (m) => m.renderAdminCourierSettings), title: "Courier Settings", noindex: true },
+  { pattern: "/admin/courier-products", render: lazyPage(() => import("../pages/adminCourierProducts.js"), (m) => m.renderAdminCourierProducts), title: "Product Measurements", noindex: true },
+  { pattern: "/admin/courier-costs", render: lazyPage(() => import("../pages/adminCourierCosts.js"), (m) => m.renderAdminCourierCosts), title: "Courier Costs", noindex: true },
   { pattern: "/admin/referrals", render: lazyPage(() => import("../pages/adminReferralsOverview.js"), (m) => m.renderAdminReferralsOverview), title: "Referrals", noindex: true },
 
   // Content Studio Phase 2: Brand Knowledge Foundation only — no

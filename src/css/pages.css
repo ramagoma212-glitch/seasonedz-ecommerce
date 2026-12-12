@@ -2096,3 +2096,213 @@
 .order-summary__coupon-toggle[open] > summary {
   margin-bottom: var(--space-xs);
 }
+
+/* Milestone 206: admin fulfilment */
+.admin-fulfilment__stage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs) var(--space-sm);
+  align-items: center;
+  margin-bottom: var(--space-md);
+}
+
+.admin-fulfilment__step {
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-md);
+  margin-top: var(--space-md);
+}
+
+.admin-fulfilment__step h4 {
+  margin-bottom: var(--space-sm);
+}
+
+.admin-fulfilment__step--alert {
+  border: 1px solid var(--color-error);
+  border-radius: var(--radius-md);
+  padding: var(--space-md);
+}
+
+.admin-fulfilment__note,
+.admin-fulfilment__muted {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-light);
+}
+
+.admin-fulfilment__warning {
+  color: var(--color-error);
+  font-weight: 600;
+}
+
+.admin-fulfilment__done {
+  color: var(--color-success, #2e7d32);
+  font-weight: 600;
+}
+
+.admin-fulfilment__loss {
+  color: var(--color-error);
+  font-weight: 700;
+}
+
+.admin-fulfilment__check {
+  display: flex;
+  gap: var(--space-sm);
+  align-items: flex-start;
+  margin: var(--space-sm) 0;
+}
+
+.admin-fulfilment__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  align-items: center;
+}
+
+.admin-fulfilment__row .form-field__input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.admin-fulfilment__inline-form {
+  margin-top: var(--space-sm);
+}
+
+.admin-fulfilment__confirm {
+  margin-top: var(--space-md);
+}
+
+.admin-fulfilment__list {
+  padding-left: var(--space-lg);
+  margin-bottom: var(--space-sm);
+}
+
+.admin-fulfilment__lockers {
+  list-style: none;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+  margin-top: var(--space-sm);
+}
+
+.admin-fulfilment__lockers li {
+  display: flex;
+  gap: var(--space-sm);
+  align-items: center;
+}
+
+.admin-view-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  margin-bottom: var(--space-md);
+}
+
+.admin-view-tabs__tab {
+  padding: var(--space-xs) var(--space-sm);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  font-size: var(--font-size-sm);
+  text-decoration: none;
+  color: var(--color-text);
+}
+
+.admin-view-tabs__tab.is-active {
+  border-color: var(--color-primary);
+  background-color: var(--color-bg-alt);
+  font-weight: 700;
+}
+
+.admin-view-tabs__count {
+  color: var(--color-text-light);
+}
+
+.admin-section-title {
+  margin: var(--space-xl) 0 var(--space-sm);
+}
+
+.admin-packaging-profile {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-md);
+  margin-bottom: var(--space-sm);
+}
+
+.admin-packaging-profile__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: var(--space-sm);
+}
+
+.admin-table__row--warning td {
+  background-color: rgba(220, 53, 69, 0.08);
+}
+
+/* Milestone 206: checkout locker picker */
+.locker-picker {
+  margin-top: var(--space-md);
+}
+
+.locker-picker__row {
+  display: flex;
+  gap: var(--space-sm);
+}
+
+.locker-picker__row .form-field__input {
+  flex: 1;
+  min-width: 0;
+}
+
+.locker-picker__results {
+  list-style: none;
+  padding: 0;
+  margin: var(--space-sm) 0 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-xs);
+}
+
+.locker-option {
+  display: flex;
+  gap: var(--space-sm);
+  align-items: flex-start;
+  padding: var(--space-sm);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  cursor: pointer;
+}
+
+.locker-option:has(input:checked) {
+  border-color: var(--color-primary);
+  background-color: var(--color-bg-alt);
+}
+
+.locker-option__text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.locker-option__address {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-light);
+}
+
+.admin-measurement {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-md);
+  margin-bottom: var(--space-sm);
+}
+
+.admin-measurement__head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  align-items: center;
+  margin-bottom: var(--space-sm);
+}
+
+.admin-fulfilment__contents {
+  margin-bottom: var(--space-md);
+}

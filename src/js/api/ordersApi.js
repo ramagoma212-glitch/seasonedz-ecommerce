@@ -21,8 +21,10 @@ import { getStoredReferralAttribution } from "../referral.js";
 // for COLLECTION. Still no price/fee/total field is ever sent — the
 // backend independently recomputes and validates every fee itself,
 // exactly as before.
-export function buildOrderPayload({ customer, deliveryMethod, deliveryAddress, collectionCity, deliveryNotes, paymentMethod, items, couponCode }) {
-  const requiresAddress = deliveryMethod === "COURIER_LOCKER" || deliveryMethod === "COURIER_DOOR";
+export function buildOrderPayload({ customer, deliveryMethod, deliveryAddress, collectionCity, lockerPickupPoint, deliveryNotes, paymentMethod, items, couponCode }) {
+  // Milestone 206: a locker chosen in the picker replaces the area fields.
+  const hasLocker = deliveryMethod === "COURIER_LOCKER" && Boolean(lockerPickupPoint?.id);
+  const requiresAddress = (deliveryMethod === "COURIER_LOCKER" && !hasLocker) || deliveryMethod === "COURIER_DOOR";
   const referralAttribution = getStoredReferralAttribution();
 
   return {
@@ -47,6 +49,7 @@ export function buildOrderPayload({ customer, deliveryMethod, deliveryAddress, c
         }
       : {}),
     ...(deliveryMethod === "COLLECTION" ? { collectionCity } : {}),
+    ...(hasLocker ? { lockerPickupPoint } : {}),
     paymentMethod: mapPaymentMethodToBackend(paymentMethod),
     items: items.map((item) => ({
       productSlug: item.slug,

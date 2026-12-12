@@ -96,7 +96,10 @@ export type NotificationEventType =
   // by the new application admin actions, so those two notifications
   // already fire correctly with zero new event types needed for them.
   | "AFFILIATE_APPLICATION_SUBMITTED"
-  | "AFFILIATE_APPLICATION_ACTION_REQUIRED";
+  | "AFFILIATE_APPLICATION_ACTION_REQUIRED"
+  // Milestone 206: courier booked (with tracking) and collection ready.
+  | "SHIPMENT_DISPATCHED"
+  | "COLLECTION_READY";
 
 // Version 7, Milestone 174C: a lazy-render outcome — either genuine
 // content to send, or "cancel" when the renderer determines, at the

@@ -12,6 +12,8 @@ import { parsePositiveIntParam } from "../utils/query.js";
 import * as adminDashboardService from "../services/adminDashboard.service.js";
 import { getOrderByNumber } from "../services/order.service.js";
 import { getReferralCommissionFieldsForOrder } from "../services/referralCommission.service.js";
+import { countFulfilmentViews, getFulfilmentDetail, isFulfilmentView } from "../services/courierFulfilment.service.js";
+import type { UserRole } from "@prisma/client";
 
 const DEFAULT_LIST_LIMIT = 20;
 const MAX_LIST_LIMIT = 50;
@@ -71,9 +73,13 @@ export async function listOrdersHandler(req: Request, res: Response, next: NextF
     const limit = parseLimit(req.query.limit);
     const status = parseOrderStatus(req.query.status);
     const paymentStatus = parsePaymentStatus(req.query.paymentStatus);
+    const view = isFulfilmentView(req.query.view) ? req.query.view : undefined;
 
-    const result = await adminDashboardService.listOrdersForAdmin({ page, limit, status, paymentStatus });
-    sendSuccess(res, { message: "Orders retrieved successfully", data: result });
+    const [result, viewCounts] = await Promise.all([
+      adminDashboardService.listOrdersForAdmin({ page, limit, status, paymentStatus, view }),
+      countFulfilmentViews(),
+    ]);
+    sendSuccess(res, { message: "Orders retrieved successfully", data: { ...result, view: view ?? null, viewCounts } });
   } catch (error) {
     next(error);
   }
@@ -117,7 +123,11 @@ export async function getOrderDetailHandler(req: Request, res: Response, next: N
     const referralFields = await getReferralCommissionFieldsForOrder(orderNumber);
     const orderWithReferralFields = referralFields ? { ...orderWithCourierFields, referral: referralFields } : orderWithCourierFields;
 
-    sendSuccess(res, { message: "Order retrieved successfully", data: orderWithReferralFields });
+    // Milestone 206: admin-only fulfilment detail (parcel, approvals,
+    // locker, costs, courier history). Never part of the customer shape.
+    const fulfilment = req.adminUser ? await getFulfilmentDetail(orderNumber, req.adminUser.role as UserRole) : null;
+
+    sendSuccess(res, { message: "Order retrieved successfully", data: { ...orderWithReferralFields, fulfilment } });
   } catch (error) {
     next(error);
   }

@@ -41,6 +41,8 @@ const NAV_LINKS = [
   // Milestone 205: delivery fees and the free-delivery threshold —
   // previously hardcoded config/*.ts constants, now admin-editable.
   { key: "delivery", href: "/admin/delivery-settings", label: "Delivery" },
+  // Milestone 206: Courier Guy connection, booking rules, packaging, costs.
+  { key: "courier", href: "/admin/courier-settings", label: "Courier" },
   // Milestone 198: B2B outreach contact/campaign management —
   // Contacts/Campaigns/Suppression List/Sending History live under this
   // one flat link, with their own local sub-navigation

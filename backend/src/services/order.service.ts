@@ -375,6 +375,8 @@ export interface OrderOutput {
   } | null;
   // Only set for COLLECTION orders — "Pretoria" or "Thohoyandou".
   collectionCity: string | null;
+  // Milestone 206: the customer's chosen locker (name/address only).
+  locker: { name: string; address: string | null } | null;
   status: OrderStatus;
   paymentStatus: PaymentStatus;
   fulfilmentStatus: FulfilmentStatus;
@@ -472,6 +474,7 @@ function toOrderOutput(order: OrderWithRelations): OrderOutput {
             deliveryNotes: order.deliveryNotes,
           },
     collectionCity: order.collectionCity,
+    locker: order.lockerPickupPointName ? { name: order.lockerPickupPointName, address: order.lockerPickupPointAddress } : null,
     status: order.status,
     paymentStatus: order.paymentStatus,
     fulfilmentStatus: order.fulfilmentStatus,
@@ -993,6 +996,10 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
         deliveryNotes: input.deliveryAddress?.deliveryNotes ?? null,
         deliveryMethod: input.deliveryMethod as DeliveryMethod,
         collectionCity: input.collectionCity,
+        lockerPickupPointId: input.lockerPickupPoint?.id ?? null,
+        lockerPickupPointProvider: input.lockerPickupPoint?.provider ?? null,
+        lockerPickupPointName: input.lockerPickupPoint?.name ?? null,
+        lockerPickupPointAddress: input.lockerPickupPoint?.address ?? null,
         // A zero-total order is genuinely complete the moment it's
         // created — there is nothing left to confirm, so it jumps
         // straight past PENDING, the same way payfast.service.ts's own

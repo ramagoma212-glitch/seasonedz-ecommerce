@@ -34,6 +34,7 @@ import type { OrderEmailData } from "./email/email.types.js";
 import { env } from "../config/env.js";
 import * as notificationEngine from "./notificationEngine.service.js";
 import { scheduleProductReviewRequestForDeliveredOrder } from "./productReviewRequest.service.js";
+import { recordCourierEvent } from "./courierSettings.service.js";
 
 // The seven stages this backend recognises a courier event as meaning.
 // Deliberately coarser than ShipLogic's own vocabulary (see brief
@@ -280,9 +281,12 @@ async function notifyCourierStatusChange(outcome: CourierStatusEventOutcome, raw
 
   if (outcome.outcome !== "applied") return;
 
-  const order = await prisma.order.findUnique({ where: { orderNumber: outcome.orderNumber } });
+  const order = await prisma.order.findUnique({
+    where: { orderNumber: outcome.orderNumber },
+    include: { shipping: { select: { trackingNumber: true, trackingUrl: true } } },
+  });
   if (!order) return;
-  const emailData = toCourierEmailData(order);
+  const emailData = { ...toCourierEmailData(order), trackingNumber: order.shipping?.trackingNumber ?? null, trackingUrl: order.shipping?.trackingUrl ?? null };
 
   if (outcome.stage === "IN_TRANSIT" && outcome.shippingStatusChanged) {
     await notificationEngine.enqueueAndSendNow({
@@ -337,8 +341,25 @@ async function notifyCourierStatusChange(outcome: CourierStatusEventOutcome, raw
   }
 }
 
+// Milestone 206: every courier update that matched an order is kept in
+// that order's courier history, whether or not it changed a status.
+async function recordCourierStatusHistory(outcome: CourierStatusEventOutcome, rawStatus: string | null): Promise<void> {
+  if (!("orderNumber" in outcome) || !outcome.orderNumber) return;
+  const order = await prisma.order.findUnique({ where: { orderNumber: outcome.orderNumber }, select: { id: true } });
+  if (!order) return;
+  const status = rawStatus?.trim() ? rawStatus.trim().toLowerCase() : "unknown";
+  await recordCourierEvent({
+    orderId: order.id,
+    type: "COURIER_STATUS",
+    source: "COURIER",
+    message: `Courier update: ${status} (${outcome.outcome === "applied" ? "status updated" : outcome.outcome.replace(/_/g, " ")}).`,
+  });
+}
+
 export async function applyCourierStatusEvent(input: CourierStatusEventInput): Promise<CourierStatusEventOutcome> {
   const outcome = await applyCourierStatusEventTransactional(input);
+
+  void recordCourierStatusHistory(outcome, input.rawStatus).catch(() => {});
 
   void notifyCourierStatusChange(outcome, input.rawStatus).catch((error) => {
     console.warn(`[notifications] failed to notify courier status change: ${error instanceof Error ? error.message : "Unknown error"}`);

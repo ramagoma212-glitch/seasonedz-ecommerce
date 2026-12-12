@@ -275,11 +275,11 @@ model Product {
   // "is this product an ACTIVE preorder right now" is actually decided
   // — never trust a frontend flag, always re-derive from this
   // configuration plus server time.
-  isPreorderEnabled         Boolean   @default(false)
-  preorderStartAt           DateTime?
-  preorderEndAt             DateTime?
-  preorderReleaseAt         DateTime?
-  isPreorderDiscountEligible Boolean  @default(false)
+  isPreorderEnabled          Boolean   @default(false)
+  preorderStartAt            DateTime?
+  preorderEndAt              DateTime?
+  preorderReleaseAt          DateTime?
+  isPreorderDiscountEligible Boolean   @default(false)
 
   // Milestone 182: campaign briefs prepared for Zeely that reference
   // this product. A brief snapshots the facts it used at generation
@@ -307,9 +307,23 @@ model Product {
   // a group) before being written — never a raw pass-through, same
   // discipline as `features` above. Null/empty for every simple
   // product, including every product that exists today.
-  hasVariants    Boolean @default(false)
+  hasVariants    Boolean          @default(false)
   variantOptions Json?
   variants       ProductVariant[]
+
+  // Milestone 206: shipping measurements of ONE unit, for parcel
+  // estimates only (never customer pricing). Weight in grams. A value is
+  // only trusted when its *Verified flag is true; missing or unverified
+  // values are flagged to staff, never guessed.
+  shippingWeightGrams        Int?
+  shippingWeightVerified     Boolean                  @default(false)
+  shippingLengthCm           Decimal?                 @db.Decimal(10, 1)
+  shippingWidthCm            Decimal?                 @db.Decimal(10, 1)
+  shippingHeightCm           Decimal?                 @db.Decimal(10, 1)
+  shippingDimensionsVerified Boolean                  @default(false)
+  // A bundle's weight is the sum of its parts; its own weight is ignored.
+  bundleComponents           ProductBundleComponent[] @relation("BundleParent")
+  usedInBundles              ProductBundleComponent[] @relation("BundleComponentProduct")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -432,11 +446,42 @@ model ProductVariant {
   // that was ever actually ordered).
   images ProductImage[]
 
+  // Milestone 206: overrides the parent Product's measurements when set.
+
+  // Milestone 206: shipping measurements of ONE unit, for parcel
+  // estimates only (never customer pricing). Weight in grams. A value is
+  // only trusted when its *Verified flag is true; missing or unverified
+  // values are flagged to staff, never guessed.
+  shippingWeightGrams        Int?
+  shippingWeightVerified     Boolean                  @default(false)
+  shippingLengthCm           Decimal?                 @db.Decimal(10, 1)
+  shippingWidthCm            Decimal?                 @db.Decimal(10, 1)
+  shippingHeightCm           Decimal?                 @db.Decimal(10, 1)
+  shippingDimensionsVerified Boolean                  @default(false)
+  usedInBundles              ProductBundleComponent[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
   @@index([productId])
   @@index([productId, isActive])
+}
+
+// Milestone 206: what physical items a bundle product contains, so its
+// parcel weight is calculated from real parts and never counted twice.
+model ProductBundleComponent {
+  id                 String          @id @default(cuid())
+  bundleProductId    String
+  bundleProduct      Product         @relation("BundleParent", fields: [bundleProductId], references: [id], onDelete: Cascade)
+  componentProductId String
+  componentProduct   Product         @relation("BundleComponentProduct", fields: [componentProductId], references: [id], onDelete: Restrict)
+  componentVariantId String?
+  componentVariant   ProductVariant? @relation(fields: [componentVariantId], references: [id], onDelete: SetNull)
+  quantity           Int             @default(1)
+  createdAt          DateTime        @default(now())
+
+  @@unique([bundleProductId, componentProductId, componentVariantId])
+  @@index([bundleProductId])
 }
 
 // Version 7, Milestone 152: the one digital file attached to a DIGITAL
@@ -560,35 +605,35 @@ model Customer {
   // See socialAuth.service.ts.
   profileImageUrl String?
 
-  orders                  Order[]
-  addresses               Address[]
-  sessions                CustomerSession[]
+  orders                      Order[]
+  addresses                   Address[]
+  sessions                    CustomerSession[]
   // Version 7, Milestone 152: best-effort admin-view linkage only — see
   // DigitalDownloadLog's own comment for why real entitlement checks
   // never rely on this relation.
-  digitalDownloadLogs     DigitalDownloadLog[]
+  digitalDownloadLogs         DigitalDownloadLog[]
   // Version 7, Milestone 171C: genuine, verified-purchase product
   // reviews this customer has submitted — see ProductReview.
-  productReviews          ProductReview[]
+  productReviews              ProductReview[]
   // Version 7, Milestone 171F: connected social sign-in identities —
   // see AuthAccount below. A customer may have zero (password-only),
   // one, or several (one per provider, never two of the same provider).
-  authAccounts            AuthAccount[]
+  authAccounts                AuthAccount[]
   // Version 7, Milestone 172B.3: optional link to Seasonedz's own
   // affiliate/referral programme — see Affiliate's own comment. Zero
   // or one, never more (Affiliate.customerId is @unique): one Customer
   // can never be linked to two affiliate records.
-  affiliate               Affiliate?
+  affiliate                   Affiliate?
   // Version 7, Milestone 174C: customer engagement — see each model's
   // own header comment.
-  stockAlertSubscriptions StockAlertSubscription[]
-  wishlistItems           WishlistItem[]
-  checkoutIntents         CheckoutIntent[]
-  notificationPreference  NotificationPreference?
+  stockAlertSubscriptions     StockAlertSubscription[]
+  wishlistItems               WishlistItem[]
+  checkoutIntents             CheckoutIntent[]
+  notificationPreference      NotificationPreference?
   // Version 7, Milestone 176: at most one in-progress/completed
   // affiliate application per customer — see AffiliateApplication's own
   // header comment.
-  affiliateApplication    AffiliateApplication?
+  affiliateApplication        AffiliateApplication?
   // Milestone 181, Part F: the customer's own first-preorder-discount
   // redemption history — see PreorderDiscountRedemption's own header
   // comment for the full lifecycle. Usually zero or one row; may
@@ -596,7 +641,7 @@ model Customer {
   preorderDiscountRedemptions PreorderDiscountRedemption[]
   // Milestone 197: this customer's own coupon-redemption history — see
   // CouponRedemption's own header comment.
-  couponRedemptions CouponRedemption[]
+  couponRedemptions           CouponRedemption[]
   // Milestone 189: at most one ever, per customer — see
   // WelcomeGiftDelivery's own header comment for why customerId is
   // @unique there (the one-time-delivery guarantee itself).
@@ -727,10 +772,17 @@ model Order {
   // fulfilment methods the customer chose. Defaults to COURIER_DOOR only
   // to give existing pre-168C rows a valid backfilled value — every new
   // order always sets this explicitly from validated request input.
-  deliveryMethod DeliveryMethod @default(COURIER_DOOR)
+  deliveryMethod            DeliveryMethod @default(COURIER_DOOR)
   // Only populated when deliveryMethod = COLLECTION ("Pretoria" or
   // "Thohoyandou"); null for courier-delivered orders.
-  collectionCity String?
+  collectionCity            String?
+  // Milestone 206: the Courier Guy locker the customer chose (only for
+  // COURIER_LOCKER, only when the locker picker is switched on). The
+  // name/address are a display snapshot; the id is what booking sends.
+  lockerPickupPointId       String?
+  lockerPickupPointProvider String?
+  lockerPickupPointName     String?
+  lockerPickupPointAddress  String?
 
   status           OrderStatus      @default(PENDING)
   paymentStatus    PaymentStatus    @default(PENDING)
@@ -752,18 +804,20 @@ model Order {
   // Internal/admin notes — not shown to the customer.
   notes String?
 
-  items               OrderItem[]
-  payment             Payment?
-  shipping            Shipping?
+  items                       OrderItem[]
+  payment                     Payment?
+  shipping                    Shipping?
   // Version 7, Milestone 62: audit trail for future admin status
   // updates — see OrderStatusHistory below. Empty for every order that
   // predates this feature; that is expected, not backfilled.
-  statusHistory       OrderStatusHistory[]
+  statusHistory               OrderStatusHistory[]
+  // Milestone 206: auditable courier/fulfilment history (see CourierEvent).
+  courierEvents               CourierEvent[]
   // Version 7, Milestone 152: guest secure digital-download tokens —
   // see GuestDownloadToken below. Empty for every order with no digital
   // items and for every order placed by a logged-in customer (who
   // downloads via their account instead, never a token).
-  guestDownloadTokens GuestDownloadToken[]
+  guestDownloadTokens         GuestDownloadToken[]
   // Version 7, Milestone 172B.3: Seasonedz's own affiliate/referral
   // programme (distinct from the dormant, external-merchant
   // AffiliateProduct/AffiliateClick/AffiliateCommission models above —
@@ -771,7 +825,7 @@ model Order {
   // one-to-one: most orders are never referred at all, and no code in
   // this milestone ever creates one automatically yet — that's
   // Milestone 172B.4.
-  affiliateCommission OrderAffiliateCommission?
+  affiliateCommission         OrderAffiliateCommission?
   // Milestone 178, Part C: the per-product commission breakdown behind
   // affiliateCommission's own aggregate commissionAmount — see
   // OrderAffiliateProductCommission's own header comment.
@@ -998,9 +1052,9 @@ model GuestDownloadToken {
 // until an admin first touches that asset key — both read as "not
 // ready" by maybeSendWelcomeGift().
 model WelcomeGiftAsset {
-  id          String  @id @default(cuid())
-  assetKey    String  @unique
-  displayName String
+  id           String  @id @default(cuid())
+  assetKey     String  @unique
+  displayName  String
   isConfigured Boolean @default(false)
 
   storageBucket String?
@@ -1028,8 +1082,8 @@ model WelcomeGiftAsset {
 // tokenHash/expiresAt mirror GuestDownloadToken exactly (random 32-byte
 // token, SHA-256 hash stored, raw token only ever exists in the email).
 model WelcomeGiftDelivery {
-  id         String @id @default(cuid())
-  customerId String @unique
+  id         String   @id @default(cuid())
+  customerId String   @unique
   customer   Customer @relation(fields: [customerId], references: [id], onDelete: Cascade)
 
   status    WelcomeGiftDeliveryStatus @default(CLAIMED)
@@ -1165,8 +1219,76 @@ model Shipping {
   lastCourierStatus   String?
   lastCourierStatusAt DateTime?
 
+  // Milestone 206: real parcel details entered by staff before booking.
+  // Never defaulted: booking is refused while any of these is missing.
+  parcelWeightKg      Decimal?          @db.Decimal(10, 3)
+  parcelLengthCm      Decimal?          @db.Decimal(10, 1)
+  parcelWidthCm       Decimal?          @db.Decimal(10, 1)
+  parcelHeightCm      Decimal?          @db.Decimal(10, 1)
+  packagingProfileId  String?
+  packagingProfile    PackagingProfile? @relation(fields: [packagingProfileId], references: [id], onDelete: SetNull)
+  packagingCost       Decimal?          @db.Decimal(10, 2)
+  packedAt            DateTime?
+  packedByAdminUserId String?
+
+  // Approval and booking safety. bookingInFlightAt is an atomic claim so
+  // two clicks can never book twice; bookingOutcomeUncertain blocks any
+  // retry until staff reconcile with the Courier Guy portal.
+  courierEstimatedCost          Decimal?  @db.Decimal(10, 2)
+  dispatchApprovedAt            DateTime?
+  dispatchApprovedByAdminUserId String?
+  bookingInFlightAt             DateTime?
+  bookingOutcomeUncertain       Boolean   @default(false)
+
+  readyForCollectionAt DateTime?
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+}
+
+// Milestone 206: staff-entered packaging presets. No rows are seeded:
+// measurements must come from the real boxes and envelopes in use.
+model PackagingProfile {
+  id                String     @id @default(cuid())
+  name              String     @unique
+  // Weight of the EMPTY packaging, and its OUTSIDE size when packed.
+  packagingWeightKg Decimal    @db.Decimal(10, 3)
+  lengthCm          Decimal    @db.Decimal(10, 1)
+  widthCm           Decimal    @db.Decimal(10, 1)
+  heightCm          Decimal    @db.Decimal(10, 1)
+  packagingCost     Decimal    @default(0) @db.Decimal(10, 2)
+  isActive          Boolean    @default(true)
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+  shippings         Shipping[]
+}
+
+// Milestone 206: single row (id "default") of admin-editable courier
+// settings. Connection details stay in Render environment variables.
+model CourierSettings {
+  id                      String   @id
+  bookingCostLimit        Decimal? @db.Decimal(10, 2)
+  trackingEmailsEnabled   Boolean  @default(true)
+  staffMayApproveDispatch Boolean  @default(false)
+  updatedByAdminUserId    String?
+  createdAt               DateTime @default(now())
+  updatedAt               DateTime @updatedAt
+}
+
+// Milestone 206: append-only courier and fulfilment audit trail.
+model CourierEvent {
+  id               String   @id @default(cuid())
+  orderId          String
+  order            Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  type             String
+  source           String
+  message          String
+  actorAdminUserId String?
+  actorEmail       String?
+  createdAt        DateTime @default(now())
+
+  @@index([orderId, createdAt])
+  @@index([type, createdAt])
 }
 
 // ============================================================================
@@ -1288,9 +1410,9 @@ model Enquiry {
 // with real values supplied as environment variables at invocation
 // time, never hardcoded and never run automatically.
 model AdminUser {
-  id   String @id @default(cuid())
-  name String
-  email String @unique
+  id           String    @id @default(cuid())
+  name         String
+  email        String    @unique
   // Milestone 179: nullable, same "account exists, no usable password
   // yet" convention Customer.passwordHash already established in this
   // schema — an invited STAFF account has a real row here (name/email/
@@ -1307,15 +1429,15 @@ model AdminUser {
   sessions                          AdminSession[]
   // Milestone 179: admin authentication security — see each model's
   // own header comment.
-  otpChallenges       AdminOtpChallenge[]
-  passwordResetTokens AdminPasswordResetToken[]
-  securityEvents      AdminSecurityEvent[]
+  otpChallenges                     AdminOtpChallenge[]
+  passwordResetTokens               AdminPasswordResetToken[]
+  securityEvents                    AdminSecurityEvent[]
   // At most one invitation per account (the one that created it) —
   // still an optional to-one, not an array, since a row here either
   // was invited (exactly one AdminInvitation) or was created directly
   // (the bootstrap script / pre-179 accounts, none).
-  invitation      AdminInvitation?  @relation("AdminInvitationAccount")
-  invitationsSent AdminInvitation[] @relation("AdminInvitationInvitedBy")
+  invitation                        AdminInvitation?             @relation("AdminInvitationAccount")
+  invitationsSent                   AdminInvitation[]            @relation("AdminInvitationInvitedBy")
   // Version 7, Milestone 62: SetNull (not Cascade) — deleting an admin
   // user must never delete the audit history of what they did. See
   // OrderStatusHistory below and
@@ -1330,10 +1452,10 @@ model AdminUser {
   affiliateProgrammeSettingsUpdates AffiliateProgrammeSettings[]
   // Milestone 181, Part D: same singleton-settings audit-trail pattern
   // as affiliateProgrammeSettingsUpdates above.
-  preorderProgrammeSettingsUpdates PreorderProgrammeSettings[] @relation("PreorderProgrammeSettingsUpdatedBy")
+  preorderProgrammeSettingsUpdates  PreorderProgrammeSettings[]  @relation("PreorderProgrammeSettingsUpdatedBy")
   // Milestone 205: same singleton-settings audit-trail pattern as
   // affiliateProgrammeSettingsUpdates/preorderProgrammeSettingsUpdates above.
-  deliverySettingsUpdates DeliverySettings[] @relation("DeliverySettingsUpdatedBy")
+  deliverySettingsUpdates           DeliverySettings[]           @relation("DeliverySettingsUpdatedBy")
   // Version 7, Milestone 176: audit trail entries this admin generated
   // reviewing an affiliate application — SetNull (not Cascade), same
   // "deleting an admin must never delete the audit history of what they
@@ -1347,13 +1469,13 @@ model AdminUser {
   brandKnowledgeEntriesUpdated      BrandKnowledgeEntry[]        @relation("BrandKnowledgeEntryUpdatedBy")
   // Milestone 182: same SetNull, two-named-relation discipline as
   // brandKnowledgeEntriesCreated/Updated above.
-  campaignBriefsCreated         CampaignBrief[]         @relation("CampaignBriefCreatedBy")
-  campaignBriefsUpdated         CampaignBrief[]         @relation("CampaignBriefUpdatedBy")
-  campaignContentRecordsCreated CampaignContentRecord[] @relation("CampaignContentRecordCreatedBy")
+  campaignBriefsCreated             CampaignBrief[]              @relation("CampaignBriefCreatedBy")
+  campaignBriefsUpdated             CampaignBrief[]              @relation("CampaignBriefUpdatedBy")
+  campaignContentRecordsCreated     CampaignContentRecord[]      @relation("CampaignContentRecordCreatedBy")
   // Milestone 198: same SetNull discipline as campaignBriefsCreated
   // above — deleting an admin must never delete a B2B outreach
   // campaign's own history of who created it.
-  outreachCampaignsCreated OutreachCampaign[] @relation("OutreachCampaignCreatedBy")
+  outreachCampaignsCreated          OutreachCampaign[]           @relation("OutreachCampaignCreatedBy")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -1778,7 +1900,7 @@ model Affiliate {
   // Admin-authored context only — never customer-facing.
   notes      String?
 
-  commissions OrderAffiliateCommission[]
+  commissions        OrderAffiliateCommission[]
   // Milestone 178, Part C: the per-product breakdown behind each
   // commissions[] row's own aggregate amount.
   productCommissions OrderAffiliateProductCommission[]
@@ -1788,7 +1910,7 @@ model Affiliate {
   // milestone, or by an admin directly via "Add Affiliate") may have no
   // application at all; see AffiliateApplication's own header comment
   // for how a legacy PENDING affiliate is handled.
-  application AffiliateApplication?
+  application        AffiliateApplication?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2095,33 +2217,33 @@ model AffiliateProductSetting {
   productId String  @unique
   product   Product @relation(fields: [productId], references: [id], onDelete: Cascade)
 
-  commissionType AffiliateProductCommissionType @default(PERCENTAGE)
+  commissionType        AffiliateProductCommissionType @default(PERCENTAGE)
   // PERCENTAGE only. Null means "use the affiliate's own resolved rate"
   // (their commissionRateOverride, or else AffiliateProgrammeSettings'
   // current default) — the exact same null-means-current-default
   // convention Affiliate.commissionRateOverride already uses, never a
   // frozen copy of whatever the default happened to be when this row
   // was created.
-  commissionPercent Decimal? @db.Decimal(5, 2)
+  commissionPercent     Decimal?                       @db.Decimal(5, 2)
   // FIXED_AMOUNT only — a flat amount per unit, multiplied by the
   // ordered quantity at commission-calculation time (see
   // affiliateProductCommission.service.ts). Never a percentage.
-  fixedCommissionAmount Decimal? @db.Decimal(10, 2)
+  fixedCommissionAmount Decimal?                       @db.Decimal(10, 2)
 
   // Whether this product currently earns a commission at all — the
   // admin's on/off switch, independent of the product's own Product.status
   // (a product can be for sale but temporarily excluded from the
   // affiliate programme, or vice versa in spirit, though an unpublished
   // product can't actually be ordered either way).
-  isAffiliateAvailable Boolean @default(true)
+  isAffiliateAvailable Boolean   @default(true)
   // Optional promotional window — both null means "no date restriction".
   // Evaluated against the order's own createdAt at commission-calculation
   // time, never against "now" at a later read.
-  startsAt DateTime?
-  endsAt   DateTime?
+  startsAt             DateTime?
+  endsAt               DateTime?
   // Optional per-order-line cap — applies to BOTH commission types
   // identically (see affiliateProductCommission.service.ts).
-  maximumCommission Decimal? @db.Decimal(10, 2)
+  maximumCommission    Decimal?  @db.Decimal(10, 2)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -2168,17 +2290,17 @@ model OrderAffiliateProductCommission {
   product   Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
 
   commissionType          AffiliateProductCommissionType
-  commissionPercent       Decimal? @db.Decimal(5, 2)
-  fixedCommissionAmount   Decimal? @db.Decimal(10, 2)
+  commissionPercent       Decimal?                       @db.Decimal(5, 2)
+  fixedCommissionAmount   Decimal?                       @db.Decimal(10, 2)
   // This line's own qualifying subtotal (unitPrice * quantity, before
   // the referral discount) — the PERCENTAGE-type basis; irrelevant to
   // FIXED_AMOUNT but always populated for a complete audit trail.
-  eligibleProductSubtotal Decimal  @db.Decimal(10, 2)
+  eligibleProductSubtotal Decimal                        @db.Decimal(10, 2)
   quantity                Int
-  maximumCommission       Decimal? @db.Decimal(10, 2)
+  maximumCommission       Decimal?                       @db.Decimal(10, 2)
   // The final, already-capped figure — this line's own contribution to
   // OrderAffiliateCommission.commissionAmount.
-  calculatedCommission    Decimal  @db.Decimal(10, 2)
+  calculatedCommission    Decimal                        @db.Decimal(10, 2)
 
   createdAt DateTime @default(now())
 
@@ -2996,12 +3118,12 @@ model CampaignBrief {
   // All three optional and SetNull — a brief remains readable (its own
   // generatedBriefText snapshot is unaffected) even if the Product/
   // Audience/Pillar it referenced is later removed.
-  productId String?
-  product   Product? @relation(fields: [productId], references: [id], onDelete: SetNull)
+  productId  String?
+  product    Product?       @relation(fields: [productId], references: [id], onDelete: SetNull)
   audienceId String?
-  audience   Audience? @relation(fields: [audienceId], references: [id], onDelete: SetNull)
-  pillarId String?
-  pillar   ContentPillar? @relation(fields: [pillarId], references: [id], onDelete: SetNull)
+  audience   Audience?      @relation(fields: [audienceId], references: [id], onDelete: SetNull)
+  pillarId   String?
+  pillar     ContentPillar? @relation(fields: [pillarId], references: [id], onDelete: SetNull)
 
   platforms CampaignPlatform[]
   goal      CampaignGoal
@@ -3010,17 +3132,17 @@ model CampaignBrief {
   // as plain text rather than a closed enum, since Zeely's own content-
   // type vocabulary is outside this system's control and may not match
   // a fixed list here.
-  campaignType    String?
-  contentQuantity Int?
-  campaignStartAt DateTime?
-  campaignEndAt   DateTime?
-  callToAction    String?  @db.Text
-  additionalInstructions String? @db.Text
+  campaignType           String?
+  contentQuantity        Int?
+  campaignStartAt        DateTime?
+  campaignEndAt          DateTime?
+  callToAction           String?   @db.Text
+  additionalInstructions String?   @db.Text
 
   // The deterministically-generated brief text — see this section's own
   // header comment on the snapshot discipline.
   generatedBriefText String   @db.Text
-  generatedAt         DateTime @default(now())
+  generatedAt        DateTime @default(now())
 
   status CampaignBriefStatus @default(DRAFT)
 
@@ -3047,16 +3169,16 @@ model CampaignBrief {
 // NOT a social media management platform: no publishing action, no
 // scheduling engine, just a record.
 model CampaignContentRecord {
-  id              String @id @default(cuid())
+  id              String        @id @default(cuid())
   campaignBriefId String
   campaignBrief   CampaignBrief @relation(fields: [campaignBriefId], references: [id], onDelete: Cascade)
 
-  contentType String // free text, e.g. "Image", "Video", "Carousel", "Story"
-  platform    CampaignPlatform?
-  caption     String? @db.Text
-  notes       String? @db.Text
-  scheduledAt DateTime?
-  publishedAt DateTime?
+  contentType       String // free text, e.g. "Image", "Video", "Carousel", "Story"
+  platform          CampaignPlatform?
+  caption           String?           @db.Text
+  notes             String?           @db.Text
+  scheduledAt       DateTime?
+  publishedAt       DateTime?
   // A Zeely permalink or other external reference the staff member
   // pastes in by hand — never fetched or verified by this backend.
   externalReference String?
@@ -3116,10 +3238,10 @@ model Coupon {
 
   isActive Boolean @default(true)
 
-  discountType CouponDiscountType
+  discountType  CouponDiscountType
   // PERCENTAGE: 0 < value <= 100. FIXED_AMOUNT: value > 0, in Rand.
   // Validated in coupon.service.ts, never trusted from a raw request body.
-  discountValue Decimal @db.Decimal(10, 2)
+  discountValue Decimal            @db.Decimal(10, 2)
 
   // Optional — null means no minimum. Judged against the same
   // "coupon-eligible subtotal" order.service.ts already computes for the
@@ -3157,7 +3279,7 @@ model Coupon {
   // limit.
   maxTotalUses       Int?
   maxUsesPerCustomer Int?
-  timesRedeemed      Int @default(0)
+  timesRedeemed      Int  @default(0)
 
   customerEligibility CouponCustomerEligibility @default(ALL)
 
@@ -3266,7 +3388,7 @@ model CouponRedemption {
   // never reinterpret a historical order's own receipt. Defaults false
   // so every CouponRedemption row written before this milestone is
   // correctly read as "no free delivery" without a backfill.
-  freeDeliverySnapshot Boolean @default(false)
+  freeDeliverySnapshot   Boolean @default(false)
 
   createdAt DateTime @default(now())
 
@@ -3338,9 +3460,9 @@ model OutreachContact {
   // treated as two different contacts or two different suppression
   // states — the same "one canonical form" discipline Coupon.code and
   // NewsletterSubscriber.email already document elsewhere in this file.
-  email String @unique
+  email            String  @unique
 
-  phone String?
+  phone            String?
   // Free text, not an enum — Part 3 of this milestone's own brief:
   // "do not hard-code these if the existing architecture has a better
   // extensible pattern" (the same choice NewsletterSubscriber.source
@@ -3353,16 +3475,16 @@ model OutreachContact {
   // Where this contact came from (e.g. "Google Maps", "Referral",
   // "Manual research") — also free text, same reasoning as
   // organisationType above.
-  source    String?
-  sourceUrl String?
-  notes     String? @db.Text
+  source           String?
+  sourceUrl        String?
+  notes            String?  @db.Text
   // Native Postgres array — a full Tag entity/join table would be
   // premature for a V1 "filter/label contacts" feature with no
   // per-tag metadata of its own; Prisma's array `has`/`hasSome`
   // operators are enough to filter and to build a campaign audience.
-  tags String[] @default([])
+  tags             String[] @default([])
 
-  status OutreachContactStatus @default(ACTIVE)
+  status           OutreachContactStatus @default(ACTIVE)
   // Set once, the first time status ever moves away from ACTIVE — never
   // overwritten by a later status change, so "when did this contact
   // first stop being contactable" stays answerable regardless of how
@@ -3386,7 +3508,7 @@ model OutreachContact {
   // Milestone 201: the admin's own plain-text description of the next
   // step ("Call principal", "Send catalogue"). Lives beside nextFollowUpAt
   // (the single follow-up date field) rather than in a second date table.
-  nextAction String?
+  nextAction          String?
   // Latest CATALOGUE_SENT activity's occurredAt — a convenience column
   // so the CRM list can show it without scanning activities. Only ever
   // moved forward, never backdated.
@@ -3401,9 +3523,9 @@ model OutreachContact {
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
-  recipients OutreachCampaignRecipient[]
-  activities OutreachActivity[]
-  quotations B2bQuotation[]
+  recipients    OutreachCampaignRecipient[]
+  activities    OutreachActivity[]
+  quotations    B2bQuotation[]
   emailAttempts OutreachEmailAttempt[]
 
   @@index([status])
@@ -3437,7 +3559,7 @@ model OutreachCampaign {
   // {{contact_name}} tokens are rendered by outreachCampaign.service.ts's
   // renderPersonalizedBody() as plain substring replacement, never
   // interpreted as markup.
-  body String @db.Text
+  body    String @db.Text
 
   status OutreachCampaignStatus @default(DRAFT)
 
@@ -3460,8 +3582,8 @@ model OutreachCampaign {
   // is set only once zero PENDING rows remain (whether or not some ended
   // FAILED — see status, which distinguishes COMPLETED from
   // PARTIALLY_FAILED at that point).
-  sendStartedAt   DateTime?
-  sendCompletedAt DateTime?
+  sendStartedAt     DateTime?
+  sendCompletedAt   DateTime?
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3555,9 +3677,9 @@ enum OutreachActivityChannel {
 }
 
 model OutreachActivity {
-  id        String                  @id @default(cuid())
+  id        String                   @id @default(cuid())
   contactId String
-  contact   OutreachContact         @relation(fields: [contactId], references: [id], onDelete: Restrict)
+  contact   OutreachContact          @relation(fields: [contactId], references: [id], onDelete: Restrict)
   type      OutreachActivityType
   channel   OutreachActivityChannel?
 
@@ -3566,7 +3688,7 @@ model OutreachActivity {
   // admin recorded it.
   occurredAt DateTime
   title      String
-  details    String? @db.Text
+  details    String?  @db.Text
 
   // Only set on LEAD_STATUS_CHANGED rows.
   fromLeadStatus OutreachLeadStatus?
@@ -3583,9 +3705,9 @@ model OutreachActivity {
   // are existing models this milestone must not alter, and an activity
   // is a historical note that should survive if the referenced row is
   // ever removed.
-  orderId      String?
-  quotationId  String?
-  quotation    B2bQuotation? @relation(fields: [quotationId], references: [id], onDelete: SetNull)
+  orderId     String?
+  quotationId String?
+  quotation   B2bQuotation? @relation(fields: [quotationId], references: [id], onDelete: SetNull)
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -3644,9 +3766,9 @@ model B2bQuotation {
 
   // Send-attempt evidence. Written before the provider call and kept after
   // every outcome, so a quotation that was emailed can never look untouched.
-  sendAttemptCount Int       @default(0)
+  sendAttemptCount  Int       @default(0)
   lastSendAttemptAt DateTime?
-  lastSendError     String?  @db.Text
+  lastSendError     String?   @db.Text
 
   createdByAdminUserId        String?
   createdByAdminNameSnapshot  String?
@@ -3670,9 +3792,9 @@ model B2bQuotationLine {
   position    Int
 
   // Plain reference, not a foreign key — see OutreachActivity.orderId.
-  productId          String?
+  productId           String?
   descriptionSnapshot String
-  skuSnapshot        String?
+  skuSnapshot         String?
 
   quantity  Int
   unitPrice Decimal @db.Decimal(10, 2)
@@ -3705,18 +3827,18 @@ enum OutreachEmailAttemptStatus {
 }
 
 model OutreachEmailAttempt {
-  id             String  @id @default(cuid())
-  idempotencyKey String  @unique
+  id             String                     @id @default(cuid())
+  idempotencyKey String                     @unique
   contactId      String
-  contact        OutreachContact @relation(fields: [contactId], references: [id], onDelete: Restrict)
+  contact        OutreachContact            @relation(fields: [contactId], references: [id], onDelete: Restrict)
   kind           String
   templateKey    String?
   status         OutreachEmailAttemptStatus
 
-  recipientEmail String
-  subject        String
-  body           String @db.Text
-  failureReason  String? @db.Text
+  recipientEmail     String
+  subject            String
+  body               String  @db.Text
+  failureReason      String? @db.Text
   reconciliationNote String? @db.Text
 
   createdByAdminUserId        String?
