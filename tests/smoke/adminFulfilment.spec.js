@@ -128,7 +128,7 @@ test.describe("Admin fulfilment panel", () => {
         }),
       })
     );
-    await expect(page.locator(".admin-fulfilment__parcel")).toContainText("Chosen automatically (standard packaging for this product)");
+    await expect(page.locator(".admin-fulfilment__parcel")).toContainText("Chosen automatically (standard packaging)");
     await expect(page.locator(".admin-fulfilment__parcel")).toContainText("A4 mailer");
     await expect(page.locator(".admin-fulfilment__parcel")).toContainText("0.168 kg");
     await expect(page.locator(".admin-fulfilment__parcel")).toContainText("108 g + packaging 0.06 kg");
@@ -136,6 +136,71 @@ test.describe("Admin fulfilment panel", () => {
     await page.locator('[data-action="fulfilment-confirm-packed"]').click();
     await expect.poll(() => calls.parcel.length).toBe(1);
     expect(calls.parcel[0]).toEqual({ confirmPacked: true });
+  });
+
+  test("Milestone 206.2: an unverified A4 flyer estimate shows what is unknown, can be packed in one click, and can't be booked", async ({ page }) => {
+    const note = "Standard packaging for all 1 item(s). Before booking: ABC Colouring Book: thickness unknown; Courier Guy A4 Flyer: empty weight unknown; Courier Guy A4 Flyer: packaging not verified yet.";
+    const calls = await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          parcel: null,
+          parcelEstimate: { weightKg: null, lengthCm: 35, widthCm: 25, heightCm: null },
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: false,
+          packagingProfileName: "Courier Guy A4 Flyer",
+          contentsWeightGrams: 108,
+          autoPackagingNote: note,
+        }),
+      })
+    );
+    const parcel = page.locator(".admin-fulfilment__parcel");
+    await expect(parcel).toContainText("Courier Guy A4 Flyer");
+    await expect(parcel).toContainText("Estimate, not verified");
+    await expect(parcel).toContainText("35 cm × 25 cm");
+    await expect(parcel.locator(".order-confirmation__row").filter({ hasText: "Packed weight" })).toContainText("Unknown");
+    await expect(parcel.locator(".order-confirmation__row").filter({ hasText: "Packed height" })).toContainText("Unknown");
+    await expect(page.locator(".admin-fulfilment__warning").first()).toContainText("thickness unknown");
+    await expect(page.locator(".admin-fulfilment__stage")).toContainText("estimate until verified");
+    await expect(page.locator('[data-action="fulfilment-recalculate"]')).toBeVisible();
+    // Staff never type measurements for a standard order; the hand form stays folded away.
+    await expect(page.locator("#fulfilmentWeight")).toBeHidden();
+    await page.locator('[data-action="fulfilment-confirm-packed"]').click();
+    await expect.poll(() => calls.parcel.length).toBe(1);
+    expect(calls.parcel[0]).toEqual({ confirmPacked: true });
+  });
+
+  test("Milestone 206.2: a packed but unverified parcel says booking is blocked", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          parcel: { weightKg: 0.13, lengthCm: 35, widthCm: 25, heightCm: 1.1 },
+          parcelEstimate: { weightKg: 0.13, lengthCm: 35, widthCm: 25, heightCm: 1.1 },
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: false,
+          packagingProfileName: "Courier Guy A4 Flyer",
+          packedAt: "2026-12-13T09:00:00.000Z",
+        }),
+      })
+    );
+    await expect(page.locator(".admin-fulfilment__stage")).toContainText("Packed, measurements not verified");
+    await expect(page.locator("[data-fulfilment-approve]")).toContainText("can't be booked");
+  });
+
+  test("Milestone 206.2: an order that doesn't fit one flyer is flagged for staff with the hand form open", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          packagingNeedsStaff: true,
+          autoPackagingNote: "Does not fit one Courier Guy A4 Flyer. The items stack 4.8 cm thick, which is too thick for one Courier Guy A4 Flyer (35 x 25 cm). Pack it in suitable packaging and enter the measured parcel.",
+        }),
+      })
+    );
+    await expect(page.locator(".admin-fulfilment__stage")).toContainText("Needs staff");
+    await expect(page.locator(".admin-fulfilment__step").first()).toContainText("Does not fit one Courier Guy A4 Flyer");
+    await expect(page.locator("#fulfilmentWeight")).toBeVisible();
   });
 
   test("exceptional order: the reason is shown, measurements are entered by hand, packaging can be chosen again", async ({ page }) => {
@@ -235,7 +300,7 @@ test.describe("Admin fulfilment panel", () => {
   });
 
   test("ready for dispatch: quote, then approve; above the cost limit needs an extra confirmation", async ({ page }) => {
-    const calls = await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcel: { weightKg: 0.75, lengthCm: 32, widthCm: 24, heightCm: 4 } }) }));
+    const calls = await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcelSource: "MANUAL", parcelMeasurementsVerified: true, parcel: { weightKg: 0.75, lengthCm: 32, widthCm: 24, heightCm: 4 } }) }));
     await expect(page.locator(".admin-fulfilment__stage")).toContainText("Ready for dispatch");
     await page.locator('[data-action="fulfilment-quote"]').click();
     await expect(page.locator('input[name="fulfilmentService"]')).toHaveCount(2);
@@ -253,20 +318,20 @@ test.describe("Admin fulfilment panel", () => {
   });
 
   test("staff without approval rights see why they cannot book", async ({ page }) => {
-    await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcel: { weightKg: 1, lengthCm: 30, widthCm: 20, heightCm: 5 }, canApproveDispatch: false }) }));
+    await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcelSource: "MANUAL", parcelMeasurementsVerified: true, parcel: { weightKg: 1, lengthCm: 30, widthCm: 20, heightCm: 5 }, canApproveDispatch: false }) }));
     await expect(page.getByText("Only an admin can approve a courier booking")).toBeVisible();
     await expect(page.locator('[data-action="fulfilment-book"]')).toBeDisabled();
   });
 
   test("not connected: the panel says so and quotes are off", async ({ page }) => {
-    await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcel: { weightKg: 1, lengthCm: 30, widthCm: 20, heightCm: 5 }, courier: { connected: false, bookingEnabled: false, autoBookingEnabled: false, lockerPickerEnabled: false, bookingCostLimit: null } }) }));
+    await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcelSource: "MANUAL", parcelMeasurementsVerified: true, parcel: { weightKg: 1, lengthCm: 30, widthCm: 20, heightCm: 5 }, courier: { connected: false, bookingEnabled: false, autoBookingEnabled: false, lockerPickerEnabled: false, bookingCostLimit: null } }) }));
     await expect(page.getByText("Courier Guy is not connected yet")).toBeVisible();
     await expect(page.locator('[data-action="fulfilment-quote"]')).toBeDisabled();
   });
 
   test("an uncertain booking is locked until reconciled", async ({ page }) => {
     page.on("dialog", (dialog) => dialog.accept());
-    const calls = await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcel: { weightKg: 1, lengthCm: 30, widthCm: 20, heightCm: 5 }, bookingOutcomeUncertain: true }) }));
+    const calls = await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcelSource: "MANUAL", parcelMeasurementsVerified: true, parcel: { weightKg: 1, lengthCm: 30, widthCm: 20, heightCm: 5 }, bookingOutcomeUncertain: true }) }));
     await expect(page.locator(".admin-fulfilment__stage")).toContainText("Booking needs checking");
     await expect(page.locator('[data-action="fulfilment-quote"]')).toHaveCount(0);
     await page.locator("#reconcileTracking").fill("TCG777");
@@ -299,7 +364,7 @@ test.describe("Admin fulfilment panel", () => {
   test("locker order without a locker: staff enter it, and booking waits for it", async ({ page }) => {
     const calls = await openOrder(
       page,
-      order({ deliveryMethod: "COURIER_LOCKER", deliveryAddress: { streetAddress: "", suburb: "", city: "Pretoria", province: "Gauteng", postalCode: "", country: "South Africa", deliveryNotes: null }, fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcel: { weightKg: 1, lengthCm: 30, widthCm: 20, heightCm: 5 } }) })
+      order({ deliveryMethod: "COURIER_LOCKER", deliveryAddress: { streetAddress: "", suburb: "", city: "Pretoria", province: "Gauteng", postalCode: "", country: "South Africa", deliveryNotes: null }, fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcelSource: "MANUAL", parcelMeasurementsVerified: true, parcel: { weightKg: 1, lengthCm: 30, widthCm: 20, heightCm: 5 } }) })
     );
     await expect(page.getByText("No locker chosen yet")).toBeVisible();
     await expect(page.locator('[data-action="fulfilment-quote"]')).toHaveCount(0);
@@ -328,7 +393,7 @@ test.describe("Admin fulfilment panel", () => {
 
   test("admin order page at 375px has no horizontal scroll", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 800 });
-    await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcel: { weightKg: 0.75, lengthCm: 32, widthCm: 24, heightCm: 4 } }) }));
+    await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcelSource: "MANUAL", parcelMeasurementsVerified: true, parcel: { weightKg: 0.75, lengthCm: 32, widthCm: 24, heightCm: 4 } }) }));
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow).toBeLessThanOrEqual(0);
     await page.locator(".admin-fulfilment").screenshot({ path: "test-results/m206-admin-fulfilment-mobile.png" });
@@ -428,7 +493,98 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
     await page.locator("#courierCostLimit").fill("120");
     await page.locator("[data-admin-courier-settings-form] button[type=submit]").click();
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0]).toEqual({ bookingCostLimit: "120", trackingEmailsEnabled: true, staffMayApproveDispatch: false });
+    expect(saved[0]).toEqual({ defaultPackagingProfileId: null, bookingCostLimit: "120", trackingEmailsEnabled: true, staffMayApproveDispatch: false });
+  });
+
+  test("Milestone 206.2: Courier Settings shows the A4 flyer as a bag, the store standard, and saves unknown values as empty", async ({ page }) => {
+    await mockAdminAuth(page);
+    const saved = { settings: [], profiles: [] };
+    const flyer = { id: "courier-guy-a4-flyer", name: "Courier Guy A4 Flyer", packagingType: "FLEXIBLE", packagingWeightKg: null, lengthCm: 35, widthCm: 25, heightCm: null, heightAllowanceCm: null, packagingCost: null, innerLengthCm: null, innerWidthCm: null, innerHeightCm: null, maxContentsWeightKg: null, isActive: true, isVerified: false };
+    await page.route("**/api/admin/courier/settings", (route) => {
+      if (route.request().method() === "PUT") {
+        saved.settings.push(route.request().postDataJSON());
+        return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ settings: {} }) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: envelope({
+          settings: { defaultPackagingProfileId: "courier-guy-a4-flyer", bookingCostLimit: null, trackingEmailsEnabled: true, staffMayApproveDispatch: false, updatedAt: null },
+          packagingProfiles: [flyer],
+          status: {
+            connected: false,
+            apiKeyConfigured: false,
+            mode: "production",
+            baseUrlHost: null,
+            flags: { quotes: false, booking: false, autoBooking: false, statusSync: false, lockerPicker: false },
+            dispatchAddress: { company: null, streetAddress: null, localArea: null, city: null, zone: null, code: null },
+            dispatchContactConfigured: false,
+            approvedServiceCodes: [],
+            webhook: { secretConfigured: false, url: "https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event", lastEventAt: null },
+            recentErrors: [],
+          },
+        }),
+      });
+    });
+    await page.route("**/api/admin/courier/packaging-profiles/*", (route) => {
+      saved.profiles.push(route.request().postDataJSON());
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ profile: flyer }) });
+    });
+    await page.goto("/admin/courier-settings");
+    await expect(page.locator("#courierDefaultPackaging")).toHaveValue("courier-guy-a4-flyer");
+    const form = page.locator('[data-admin-packaging-profile-form][data-profile-id="courier-guy-a4-flyer"]');
+    await expect(form).toContainText("Not verified yet");
+    await expect(form.locator('[name="packagingType"]')).toHaveValue("FLEXIBLE");
+    await expect(form.locator('[name="heightCm"]')).toBeHidden();
+    await expect(form.locator('[name="heightAllowanceCm"]')).toBeVisible();
+    await expect(form.locator('[name="innerLengthCm"]')).toBeHidden();
+    await expect(form).toContainText("Usable flat length (cm)");
+    await form.locator("button[type=submit]").click();
+    await expect.poll(() => saved.profiles.length).toBe(1);
+    expect(saved.profiles[0]).toMatchObject({ name: "Courier Guy A4 Flyer", packagingType: "FLEXIBLE", packagingWeightKg: null, lengthCm: "35", widthCm: "25", heightCm: null, heightAllowanceCm: null, packagingCost: null, isVerified: false });
+
+    // Switching the type to a box asks for a fixed height instead.
+    const blank = page.locator('[data-admin-packaging-profile-form][data-profile-id=""]');
+    await expect(blank.locator('[name="heightCm"]')).toBeVisible();
+    await blank.locator('[name="packagingType"]').selectOption("FLEXIBLE");
+    await expect(blank.locator('[name="heightCm"]')).toBeHidden();
+    await expect(blank.locator('[name="heightAllowanceCm"]')).toBeVisible();
+
+    await page.locator("[data-admin-courier-settings-form] button[type=submit]").click();
+    await expect.poll(() => saved.settings.length).toBe(1);
+    expect(saved.settings[0].defaultPackagingProfileId).toBe("courier-guy-a4-flyer");
+  });
+
+  test("Milestone 206.2: Product measurements shows inherited packaging and flags missing book thickness", async ({ page }) => {
+    await mockAdminAuth(page);
+    await page.route("**/api/admin/courier/packaging-profiles", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: envelope({ profiles: [{ id: "courier-guy-a4-flyer", name: "Courier Guy A4 Flyer", packagingType: "FLEXIBLE", packagingWeightKg: null, lengthCm: 35, widthCm: 25, heightCm: null, isActive: true, isVerified: false }] }) })
+    );
+    const m = (overrides) => ({ defaultPackagingProfileId: null, shippingWeightGrams: 108, shippingWeightVerified: true, shippingLengthCm: 29.7, shippingWidthCm: 21, shippingHeightCm: null, shippingDimensionsVerified: false, ...overrides });
+    await page.route("**/api/admin/courier/product-measurements", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: envelope({
+          storeDefaultPackagingProfileId: "courier-guy-a4-flyer",
+          products: [
+            { id: "p1", slug: "abc", name: "ABC Colouring Book", status: "ACTIVE", ...m({ defaultPackagingProfileId: "courier-guy-a4-flyer" }), variants: [], bundle: null },
+            { id: "p2", slug: "new-book", name: "New Book", status: "ACTIVE", ...m({}), variants: [], bundle: null },
+            { id: "p3", slug: "paint", name: "Acrylic Paint Markers", status: "ACTIVE", ...m({ defaultPackagingProfileId: "courier-guy-a4-flyer" }), variants: [{ id: "v1", sku: "AP24", label: "24 Colours", ...m({ shippingWeightGrams: 250, shippingHeightCm: 3, shippingLengthCm: 20, shippingWidthCm: 18 }) }], bundle: null },
+          ],
+        }),
+      })
+    );
+    await page.goto("/admin/courier-products");
+    const abc = page.locator("[data-admin-measurement-form]").filter({ hasText: "ABC Colouring Book" });
+    await expect(abc).toContainText("Thickness not measured");
+    await expect(abc.locator('[name="defaultPackagingProfileId"]')).toHaveValue("courier-guy-a4-flyer");
+    await expect(abc).toContainText("Courier Guy A4 Flyer is not verified yet");
+    const newBook = page.locator("[data-admin-measurement-form]").filter({ hasText: "New Book" });
+    await expect(newBook.locator('[name="defaultPackagingProfileId"] option').first()).toHaveText("Store standard (Courier Guy A4 Flyer)");
+    const variant = page.locator("[data-admin-measurement-form]").filter({ hasText: "24 Colours" });
+    await expect(variant.locator('[name="defaultPackagingProfileId"] option').first()).toHaveText("Same as the product (Courier Guy A4 Flyer)");
+    await expect(variant).toContainText("Size not verified");
   });
 
   test("Courier Costs shows totals and flags loss-making orders", async ({ page }) => {

@@ -415,7 +415,9 @@ export async function autoQuoteForOrder(orderNumber: string): Promise<void> {
     const order = await loadCourierOrder(orderNumber);
     if (!order || order.deliveryMethod === DeliveryMethod.COLLECTION || isDigitalOnlyOrder(order.items)) return;
     const parcel = storedParcel(order);
-    if (!parcel || !order.shipping?.parcelMeasurementsVerified) return;
+    // An unverified estimate may be quoted (shown as an estimate); booking
+    // still needs verified measurements and fetches its own fresh quote.
+    if (!parcel || !order.shipping) return;
     if (order.shipping.courierShipmentId || order.shipping.courierBookedAt) return;
     if (order.deliveryMethod === DeliveryMethod.COURIER_LOCKER && !order.lockerPickupPointId) {
       await recordCourierEvent({ orderId: order.id, type: "QUOTE_SKIPPED", source: "SYSTEM", message: "Quote waits until the customer's locker is chosen." });

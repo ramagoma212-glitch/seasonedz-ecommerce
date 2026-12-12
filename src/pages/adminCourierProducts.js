@@ -24,36 +24,57 @@ function flag(row) {
   return `<span class="admin-badge admin-badge--success">Weight verified</span>`;
 }
 
-function renderPackagingSelect(row, profiles) {
+let packagingProfilesForPage = [];
+let storeDefaultProfileId = null;
+
+const profileName = (id) => packagingProfilesForPage.find((p) => p.id === id)?.name || null;
+
+// An empty choice is not "nothing": a variant uses its product's
+// packaging, and a product uses the store's standard packaging.
+function inheritedLabel(inheritFromProductId) {
+  if (inheritFromProductId !== undefined) {
+    const name = profileName(inheritFromProductId ?? storeDefaultProfileId);
+    return name ? `Same as the product (${name})` : "Same as the product";
+  }
+  const name = profileName(storeDefaultProfileId);
+  return name ? `Store standard (${name})` : "None (staff measure by hand)";
+}
+
+function renderPackagingSelect(row, profiles, inheritFromProductId) {
   const options = profiles
-    .map((p) => `<option value="${escapeHtml(p.id)}" ${row.defaultPackagingProfileId === p.id ? "selected" : ""}>${escapeHtml(p.name)}${p.isVerified ? "" : " (not verified)"}</option>`)
+    .map((p) => `<option value="${escapeHtml(p.id)}" ${row.defaultPackagingProfileId === p.id ? "selected" : ""}>${escapeHtml(p.name)}${p.isVerified ? "" : " (not verified yet)"}</option>`)
     .join("");
-  const current = profiles.find((p) => p.id === row.defaultPackagingProfileId);
+  const effectiveId = row.defaultPackagingProfileId ?? (inheritFromProductId !== undefined ? inheritFromProductId ?? storeDefaultProfileId : storeDefaultProfileId);
+  const effective = profiles.find((p) => p.id === effectiveId);
   return `
     <div class="form-field form-field--full">
-      <label class="form-field__label">Default packaging for one unit</label>
+      <label class="form-field__label">Packaging</label>
       <select name="defaultPackagingProfileId" class="form-field__input">
-        <option value="">None (staff measure by hand)</option>
+        <option value="">${escapeHtml(inheritedLabel(inheritFromProductId))}</option>
         ${options}
       </select>
-      ${row.defaultPackagingProfileId && current && !current.isVerified ? `<p class="admin-fulfilment__warning">This packaging is not verified, so it won't be used automatically.</p>` : ""}
+      ${effective && !effective.isVerified ? `<p class="admin-fulfilment__warning">${escapeHtml(effective.name)} is not verified yet, so its parcels are estimates only and can't be booked until it is verified.</p>` : ""}
     </div>
   `;
 }
 
-let packagingProfilesForPage = [];
+function sizeBadge(row) {
+  if (row.shippingDimensionsVerified) return `<span class="admin-badge admin-badge--success">Size verified</span>`;
+  if (row.shippingLengthCm !== null && row.shippingWidthCm !== null && row.shippingHeightCm === null) return `<span class="admin-badge admin-badge--danger">Thickness not measured</span>`;
+  return `<span class="admin-badge admin-badge--neutral">Size not verified</span>`;
+}
 
-function renderForm(kind, id, label, row) {
+function renderForm(kind, id, label, row, inheritFromProductId) {
   return `
     <form class="admin-measurement" data-admin-measurement-form data-kind="${kind}" data-id="${escapeHtml(id)}" novalidate>
-      <div class="admin-measurement__head"><strong>${escapeHtml(label)}</strong> ${flag(row)} ${row.shippingDimensionsVerified ? `<span class="admin-badge admin-badge--success">Size verified</span>` : `<span class="admin-badge admin-badge--neutral">Size not verified</span>`}</div>
+      <div class="admin-measurement__head"><strong>${escapeHtml(label)}</strong> ${flag(row)} ${sizeBadge(row)}</div>
       <div class="admin-packaging-profile__fields">
         <div class="form-field"><label class="form-field__label">Weight (g)</label><input type="number" name="shippingWeightGrams" class="form-field__input" min="1" max="50000" step="1" inputmode="numeric" value="${value(row.shippingWeightGrams)}" /></div>
         <div class="form-field"><label class="form-field__label">Length (cm)</label><input type="number" name="shippingLengthCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${value(row.shippingLengthCm)}" /></div>
         <div class="form-field"><label class="form-field__label">Width (cm)</label><input type="number" name="shippingWidthCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${value(row.shippingWidthCm)}" /></div>
-        <div class="form-field"><label class="form-field__label">Height (cm)</label><input type="number" name="shippingHeightCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${value(row.shippingHeightCm)}" /></div>
+        <div class="form-field"><label class="form-field__label">Height or thickness (cm)</label><input type="number" name="shippingHeightCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${value(row.shippingHeightCm)}" /></div>
       </div>
-      ${renderPackagingSelect(row, packagingProfilesForPage)}
+      ${renderPackagingSelect(row, packagingProfilesForPage, inheritFromProductId)}
       <label class="admin-fulfilment__check"><input type="checkbox" name="shippingWeightVerified" ${row.shippingWeightVerified ? "checked" : ""} /> Weight measured on a scale</label>
       <label class="admin-fulfilment__check"><input type="checkbox" name="shippingDimensionsVerified" ${row.shippingDimensionsVerified ? "checked" : ""} /> Length, width and height measured</label>
       <div class="form-banner form-banner--error" data-admin-measurement-banner hidden></div>
@@ -94,6 +115,7 @@ export async function renderAdminCourierProducts() {
     const [response, profilesResponse] = await Promise.all([listProductMeasurements(), listPackagingProfiles().catch(() => null)]);
     const products = response.data.products || [];
     packagingProfilesForPage = profilesResponse?.data?.profiles || [];
+    storeDefaultProfileId = response.data.storeDefaultPackagingProfileId ?? null;
     const successMessage = consumePendingAdminMessage();
     const singles = products.filter((p) => !p.bundle);
     const bundles = products.filter((p) => p.bundle);
@@ -104,13 +126,13 @@ export async function renderAdminCourierProducts() {
         ${renderAdminNav("courier")}
         <a class="admin-back-link" href="/admin/courier-settings">&larr; Courier Settings</a>
         <h1 class="admin-page__title">Product measurements</h1>
-        <p class="admin-page__subtitle">The weight and size of one unit of each product, used to estimate parcels. Staff always confirm the final packed weight and size before a courier is booked. ${missing ? `<strong>${missing} item${missing === 1 ? " has" : "s have"} no weight yet.</strong>` : ""}</p>
+        <p class="admin-page__subtitle">The weight and size of one unit of each product. Paid orders get their packed weight and size from these automatically; a parcel can only be booked once every value it uses is verified. For books in the A4 flyer, measure the thickness too. ${missing ? `<strong>${missing} item${missing === 1 ? " has" : "s have"} no weight yet.</strong>` : ""}</p>
         ${successMessage ? `<div class="form-banner form-banner--success">${escapeHtml(successMessage)}</div>` : ""}
         <h2 class="admin-section-title">Products</h2>
         ${singles
           .map((p) =>
             p.variants.length
-              ? `<h3>${escapeHtml(p.name)}</h3>${p.variants.map((v) => renderForm("variant", v.id, v.label, v)).join("")}`
+              ? `<h3>${escapeHtml(p.name)}</h3>${p.variants.map((v) => renderForm("variant", v.id, v.label, v, p.defaultPackagingProfileId ?? null)).join("")}`
               : renderForm("product", p.id, p.name, p)
           )
           .join("")}

@@ -122,6 +122,7 @@ function setupCourierSettingsForms() {
       const data = new FormData(form);
       submitSettingsForm(form, "[data-admin-courier-settings-banner]", async () => {
         await api.updateCourierSettings({
+          defaultPackagingProfileId: data.get("defaultPackagingProfileId") || null,
           bookingCostLimit: data.get("bookingCostLimit") || null,
           trackingEmailsEnabled: data.get("trackingEmailsEnabled") === "on",
           staffMayApproveDispatch: data.get("staffMayApproveDispatch") === "on",
@@ -151,13 +152,16 @@ function setupCourierSettingsForms() {
     if (form.matches("[data-admin-packaging-profile-form]")) {
       event.preventDefault();
       const data = new FormData(form);
+      const flexible = data.get("packagingType") === "FLEXIBLE";
       const payload = {
         name: data.get("name"),
-        packagingWeightKg: data.get("packagingWeightKg"),
+        packagingType: flexible ? "FLEXIBLE" : "RIGID",
+        packagingWeightKg: data.get("packagingWeightKg") || null,
         lengthCm: data.get("lengthCm"),
         widthCm: data.get("widthCm"),
-        heightCm: data.get("heightCm"),
-        packagingCost: data.get("packagingCost") || 0,
+        heightCm: flexible ? null : data.get("heightCm") || null,
+        heightAllowanceCm: flexible ? data.get("heightAllowanceCm") || null : null,
+        packagingCost: data.get("packagingCost") || null,
         innerLengthCm: data.get("innerLengthCm") || null,
         innerWidthCm: data.get("innerWidthCm") || null,
         innerHeightCm: data.get("innerHeightCm") || null,
@@ -178,6 +182,15 @@ function setupCourierSettingsForms() {
 export function setupAdminFulfilment() {
   setupCourierSettingsForms();
   document.addEventListener("change", (event) => {
+    const typeSelect = event.target.closest("[data-packaging-type-select]");
+    if (typeSelect) {
+      // Bags and boxes need different measurements.
+      const form = typeSelect.closest("form");
+      const flexible = typeSelect.value === "FLEXIBLE";
+      form?.querySelectorAll("[data-packaging-rigid-only]").forEach((el) => (el.hidden = flexible));
+      form?.querySelectorAll("[data-packaging-flexible-only]").forEach((el) => (el.hidden = !flexible));
+      return;
+    }
     const select = event.target.closest("[data-packaging-profile]");
     if (select) {
       const option = select.selectedOptions[0];
@@ -291,12 +304,17 @@ export function setupAdminFulfilment() {
         if (note) note.textContent = "Choose the packaging first so its weight and size are included.";
         return;
       }
-      const totalKg = (contentsGrams + Number(option.dataset.packagingWeight) * 1000) / 1000;
-      form.querySelector('[name="weightKg"]').value = String(Math.round(totalKg * 1000) / 1000);
       for (const [field, key] of [["lengthCm", "length"], ["widthCm", "width"], ["heightCm", "height"]]) {
         form.querySelector(`[name="${field}"]`).value = option.dataset[key] || "";
       }
-      if (note) note.textContent = `Estimate filled in: ${contentsGrams} g of products plus the packaging. Check it on the scale before saving.`;
+      // Never treat an unknown packaging weight as zero.
+      if (option.dataset.packagingWeight === "") {
+        if (note) note.textContent = "Size filled in. This packaging's empty weight is unknown, so weigh the packed parcel.";
+        return;
+      }
+      const totalKg = (contentsGrams + Number(option.dataset.packagingWeight) * 1000) / 1000;
+      form.querySelector('[name="weightKg"]').value = String(Math.round(totalKg * 1000) / 1000);
+      if (note) note.textContent = `Estimate filled in: ${contentsGrams} g of products plus the packaging.${option.dataset.height ? "" : " Measure the packed height."} Check it on the scale before saving.`;
       return;
     }
 

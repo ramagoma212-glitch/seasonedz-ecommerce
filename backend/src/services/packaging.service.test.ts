@@ -1,12 +1,23 @@
-// Milestone 206.1: automatic packaging. Pure selection rules plus the
-// order-level apply/prepare steps with Prisma replaced by fakes.
+// Milestone 206.1/206.2: automatic packaging. Pure selection rules
+// (boxes and the A4 flyer bag) plus the order-level apply, prepare and
+// refresh steps with Prisma replaced by fakes.
 
 import { test, mock, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
 import { courierGuyConfig } from "../config/courierGuy.js";
-import { applyAutomaticPackaging, choosePackaging, fitsStacked, prepareFulfilmentForPaidOrder, type PackLine, type PackUnit, type ProfileForSelection } from "./packaging.service.js";
+import {
+  applyAutomaticPackaging,
+  choosePackaging,
+  evaluateFlexibleBag,
+  fitsStacked,
+  prepareFulfilmentForPaidOrder,
+  refreshOpenOrderPackaging,
+  type PackLine,
+  type PackUnit,
+  type ProfileForSelection,
+} from "./packaging.service.js";
 
 const restores: (() => void)[] = [];
 afterEach(() => {
@@ -55,19 +66,31 @@ test("standard bundle: the bundle's own default profile is used and its weight c
   if ("profile" in decision) assert.equal(decision.parcel.weightKg, 0.587);
 });
 
-test("an unverified default profile is never used", () => {
+test("an unverified default profile gives an estimate only, never a verified parcel", () => {
   const decision = choosePackaging([line("ABC", 1, [book("ABC", 108, null)], "draft")], [UNVERIFIED]);
-  assert.equal(decision.status, "MANUAL");
-  if (decision.status === "MANUAL") assert.match(decision.reason, /no verified size|not verified/);
+  assert.equal(decision.status, "AUTO_STANDARD");
+  if ("profile" in decision) {
+    assert.equal(decision.verified, false);
+    assert.ok(decision.issues.some((i) => /Draft box: packaging not verified/.test(i)));
+  }
 });
 
-test("missing or unverified product weight always needs staff", () => {
+test("missing or unverified product weight never gives a verified parcel and is never guessed", () => {
   const crayons: PackUnit = { label: "Crayons", quantity: 1, weightGrams: null, weightVerified: false, dims: null, dimsVerified: false };
   const decision = choosePackaging([line("ABC + crayons", 1, [book("ABC", 108, null), crayons], "box")], [BOX]);
-  assert.equal(decision.status, "MANUAL");
-  if (decision.status === "MANUAL") assert.match(decision.reason, /Crayons has no verified weight/);
+  assert.equal(decision.status, "AUTO_STANDARD");
+  if ("profile" in decision) {
+    assert.equal(decision.parcel.weightKg, null);
+    assert.equal(decision.contentsWeightGrams, null);
+    assert.equal(decision.verified, false);
+    assert.ok(decision.issues.includes("Crayons: weight unknown"));
+  }
   const unverified = choosePackaging([line("X", 1, [{ ...MARKERS, weightVerified: false }], "box")], [BOX]);
-  assert.equal(unverified.status, "MANUAL");
+  assert.ok("profile" in unverified && unverified.verified === false && unverified.issues.includes("Markers 24: weight not verified"));
+  // With no default packaging at all, unknown weight still needs staff.
+  const noDefault = choosePackaging([line("ABC + crayons", 2, [book("ABC", 108, null), crayons])], [BOX]);
+  assert.equal(noDefault.status, "MANUAL");
+  if (noDefault.status === "MANUAL") assert.match(noDefault.reason, /Crayons has no verified weight/);
 });
 
 test("multiple quantities: the smallest verified packaging that really fits is chosen", () => {
@@ -106,6 +129,113 @@ test("profiles without an inside size or weight limit are never used for capacit
   const noLimit: ProfileForSelection = { ...BOX, id: "nolimit", maxContentsWeightKg: null };
   const decision = choosePackaging([line("OT", 2, [book("OT", 187, 0.8)])], [noInner, noLimit]);
   assert.equal(decision.status, "MANUAL");
+});
+
+// --- Milestone 206.2: the Courier Guy A4 flyer bag ------------------------------------
+
+const FLYER_UNVERIFIED: ProfileForSelection = {
+  id: "courier-guy-a4-flyer",
+  name: "Courier Guy A4 Flyer",
+  isVerified: false,
+  isActive: true,
+  packagingType: "FLEXIBLE",
+  packagingWeightKg: null,
+  packagingCost: null,
+  outer: [35, 25, null],
+  heightAllowanceCm: null,
+  inner: null,
+  maxContentsWeightKg: null,
+};
+const FLYER: ProfileForSelection = { ...FLYER_UNVERIFIED, isVerified: true, packagingWeightKg: 0.02, packagingCost: 3.5, heightAllowanceCm: 0.5 };
+const measuredBook = (label: string, grams: number, thickness: number): PackUnit => ({ ...book(label, grams, thickness) });
+const footprintBook = (label: string, grams: number): PackUnit => ({ ...book(label, grams, null), footprint: [29.7, 21] });
+
+test("flyer: a standard book order is fully automatic once everything is verified", () => {
+  const decision = choosePackaging([line("ABC", 1, [measuredBook("ABC", 108, 0.6)])], [FLYER], "courier-guy-a4-flyer");
+  assert.equal(decision.status, "AUTO_STANDARD");
+  if ("profile" in decision) {
+    assert.equal(decision.profile.id, "courier-guy-a4-flyer");
+    // Weight: products + empty bag. Height: stack thickness + allowance.
+    assert.deepEqual(decision.parcel, { weightKg: 0.128, lengthCm: 35, widthCm: 25, heightCm: 1.1 });
+    assert.equal(decision.verified, true);
+    assert.deepEqual(decision.issues, []);
+  }
+});
+
+test("flyer: the store default applies to products without their own packaging", () => {
+  const decision = choosePackaging([line("OT", 1, [measuredBook("OT", 187, 0.8)]), line("NT", 1, [measuredBook("NT", 187, 0.8)])], [FLYER, BOX], "courier-guy-a4-flyer");
+  assert.equal(decision.status, "AUTO_STANDARD");
+  if ("profile" in decision) {
+    assert.equal(decision.profile.id, "courier-guy-a4-flyer");
+    assert.deepEqual(decision.parcel, { weightKg: 0.394, lengthCm: 35, widthCm: 25, heightCm: 2.1 });
+  }
+});
+
+test("flyer: today's data (unverified bag, unknown book thickness) gives an honest partial estimate", () => {
+  const decision = choosePackaging([line("ABC", 1, [footprintBook("ABC", 108)])], [FLYER_UNVERIFIED], "courier-guy-a4-flyer");
+  assert.equal(decision.status, "AUTO_STANDARD");
+  if ("profile" in decision) {
+    assert.equal(decision.verified, false);
+    // Nothing is invented: unknown bag weight and book thickness stay unknown.
+    assert.deepEqual(decision.parcel, { weightKg: null, lengthCm: 35, widthCm: 25, heightCm: null });
+    assert.equal(decision.contentsWeightGrams, 108);
+    assert.deepEqual(decision.issues, ["ABC: thickness unknown", "Courier Guy A4 Flyer: empty weight unknown", "Courier Guy A4 Flyer: packaging not verified yet"]);
+  }
+});
+
+test("flyer: an unverified size or weight keeps the parcel unverified even when the bag is verified", () => {
+  const decision = choosePackaging([line("Markers", 1, [{ ...MARKERS, dimsVerified: false }])], [FLYER], "courier-guy-a4-flyer");
+  assert.ok("profile" in decision);
+  if ("profile" in decision) {
+    assert.deepEqual(decision.parcel, { weightKg: 0.27, lengthCm: 35, widthCm: 25, heightCm: 3.5 });
+    assert.equal(decision.verified, false);
+    assert.deepEqual(decision.issues, ["Markers 24: size not verified"]);
+  }
+});
+
+test("flyer: orders that can't safely fit one bag are flagged for staff", () => {
+  // Six books of 0.8 cm: 21 cm + 4.8 cm is wider than the 25 cm bag.
+  const six = choosePackaging([line("OT", 6, [measuredBook("OT", 187, 0.8)])], [FLYER], "courier-guy-a4-flyer");
+  assert.equal(six.status, "MANUAL");
+  if (six.status === "MANUAL") {
+    assert.equal(six.doesNotFit, true);
+    assert.match(six.reason, /Does not fit one Courier Guy A4 Flyer/);
+    assert.equal(six.contentsWeightGrams, 1122);
+  }
+  // Five fit exactly (21 + 4.0 = 25).
+  assert.equal(choosePackaging([line("OT", 5, [measuredBook("OT", 187, 0.8)])], [FLYER], "courier-guy-a4-flyer").status, "AUTO_STANDARD");
+  // Larger than the bag itself.
+  const poster: PackUnit = { label: "Poster", quantity: 1, weightGrams: 200, weightVerified: true, dims: [42, 30, 0.2], dimsVerified: true };
+  const big = choosePackaging([line("Poster", 1, [poster])], [FLYER], "courier-guy-a4-flyer");
+  assert.ok(big.status === "MANUAL" && /larger than one Courier Guy A4 Flyer/.test(big.reason));
+  // Too heavy for the bag's limit.
+  const heavy = choosePackaging([line("OT", 4, [measuredBook("OT", 187, 0.8)])], [{ ...FLYER, maxContentsWeightKg: 0.5 }], "courier-guy-a4-flyer");
+  assert.ok(heavy.status === "MANUAL" && heavy.doesNotFit && /more than one Courier Guy A4 Flyer may hold/.test(heavy.reason));
+  // Even with unknown thicknesses, a stack that is already too thick is flagged.
+  const unknownPlus = choosePackaging(
+    [line("Markers", 2, [MARKERS]), line("ABC", 1, [footprintBook("ABC", 108)])],
+    [FLYER_UNVERIFIED],
+    "courier-guy-a4-flyer"
+  );
+  assert.ok(unknownPlus.status === "MANUAL" && /6 cm thick or more/.test(unknownPlus.reason));
+});
+
+test("flyer: a verified box that fits is preferred over an unverified bag, and a fitting order never goes to staff", () => {
+  const decision = choosePackaging([line("OT", 2, [measuredBook("OT", 187, 0.8)])], [FLYER_UNVERIFIED, MAILER], "courier-guy-a4-flyer");
+  assert.equal(decision.status, "AUTO_CAPACITY");
+  if ("profile" in decision) {
+    assert.equal(decision.profile.id, "mailer");
+    assert.equal(decision.verified, true);
+  }
+});
+
+test("flexible bag rule: length and width each need room for the stack thickness", () => {
+  const units = (thickness: number, count: number) => [{ unit: measuredBook("Book", 100, thickness), count }];
+  assert.equal(evaluateFlexibleBag(FLYER, units(4, 1), 100).fits, true);
+  assert.equal(evaluateFlexibleBag(FLYER, units(4.1, 1), 100).fits, false);
+  const tiny = evaluateFlexibleBag(FLYER, [{ unit: { label: "Card", quantity: 1, weightGrams: 5, weightVerified: true, dims: [10, 8, 0.1], dimsVerified: true }, count: 1 }], 5);
+  // Never below the courier's 1 cm minimum.
+  assert.ok(tiny.fits && tiny.parcel.heightCm === 1);
 });
 
 test("stacked fit check respects footprint and total thickness", () => {
@@ -152,6 +282,8 @@ const PROFILE_ROW = {
   name: "A4 mailer",
   isVerified: true,
   isActive: true,
+  packagingType: "RIGID",
+  heightAllowanceCm: null,
   packagingWeightKg: new Prisma.Decimal(0.06),
   packagingCost: new Prisma.Decimal(6),
   lengthCm: new Prisma.Decimal(32),
@@ -163,10 +295,29 @@ const PROFILE_ROW = {
   maxContentsWeightKg: null,
 };
 
-function fakeDb(order: ReturnType<typeof orderRow> | null, items: unknown[] = [ITEM_ABC], profiles: unknown[] = [PROFILE_ROW], prepared = false) {
+const FLYER_ROW = {
+  id: "courier-guy-a4-flyer",
+  name: "Courier Guy A4 Flyer",
+  isVerified: false,
+  isActive: true,
+  packagingType: "FLEXIBLE",
+  packagingWeightKg: null,
+  packagingCost: null,
+  lengthCm: new Prisma.Decimal(35),
+  widthCm: new Prisma.Decimal(25),
+  heightCm: null,
+  heightAllowanceCm: null,
+  innerLengthCm: null,
+  innerWidthCm: null,
+  innerHeightCm: null,
+  maxContentsWeightKg: null,
+};
+
+function fakeDb(order: ReturnType<typeof orderRow> | null, items: unknown[] = [ITEM_ABC], profiles: unknown[] = [PROFILE_ROW], prepared = false, storeDefault: string | null = null) {
   const events: { type: string; message: string }[] = [];
   const updates: Record<string, unknown>[] = [];
   stub(prisma.order, "findUnique", async () => order);
+  stub(prisma.courierSettings, "findUnique", async () => (storeDefault ? { defaultPackagingProfileId: storeDefault } : null));
   stub(prisma.orderItem, "findMany", async () => items);
   stub(prisma.packagingProfile, "findMany", async () => profiles);
   stub(prisma.shipping, "update", async ({ data }: { data: Record<string, unknown> }) => {
@@ -198,7 +349,15 @@ test("apply: a standard paid order gets packaging and a verified measurement sna
 });
 
 test("apply: never overrides staff measurements, a packed parcel or a booking", async () => {
-  for (const shipping of [{ parcelSource: "MANUAL" }, { packedAt: new Date() }, { courierShipmentId: "9" }, { bookingOutcomeUncertain: true }]) {
+  for (const shipping of [
+    { parcelSource: "MANUAL" },
+    { parcelSource: "MANUAL", packedAt: new Date() },
+    { packedAt: new Date() },
+    { courierShipmentId: "9" },
+    { parcelSource: "AUTO_STANDARD", courierBookedAt: new Date() },
+    { bookingOutcomeUncertain: true },
+    { parcelSource: "AUTO_STANDARD", bookingInFlightAt: new Date() },
+  ]) {
     const db = fakeDb(orderRow({}, shipping));
     const outcome = await applyAutomaticPackaging("SG-2026-TEST");
     assert.equal(outcome.applied, false);
@@ -248,4 +407,89 @@ test("prepare: collection orders are never packaged for a courier; unpaid orders
   db = fakeDb(orderRow({ paymentStatus: "PENDING" }));
   await prepareFulfilmentForPaidOrder("SG-2026-TEST");
   assert.equal(db.events.length, 0);
+});
+
+// --- Milestone 206.2: applying the A4 flyer ----------------------------------------------
+
+const ITEM_ABC_NO_DEFAULT = { ...ITEM_ABC, product: { ...ITEM_ABC.product, defaultPackagingProfileId: null } };
+
+test("apply: today's flyer gives a stored estimate with unknowns left empty, never verified", async () => {
+  const db = fakeDb(orderRow(), [ITEM_ABC_NO_DEFAULT], [FLYER_ROW], false, "courier-guy-a4-flyer");
+  const outcome = await applyAutomaticPackaging("SG-2026-TEST");
+  assert.equal(outcome.applied, true);
+  const u = db.updates[0]!;
+  assert.equal(u.parcelSource, "AUTO_STANDARD");
+  assert.equal(u.parcelMeasurementsVerified, false);
+  assert.equal(u.parcelWeightKg, null);
+  assert.equal(String(u.parcelLengthCm), "35");
+  assert.equal(String(u.parcelWidthCm), "25");
+  assert.equal(u.parcelHeightCm, null);
+  assert.equal(u.packagingProfileName, "Courier Guy A4 Flyer");
+  assert.equal(u.packagingWeightKgSnapshot, null);
+  assert.equal(u.packagingCost, null);
+  assert.equal(u.contentsWeightGrams, 108);
+  assert.match(String(u.autoPackagingNote), /Before booking: ABC Colouring Book: thickness unknown; Courier Guy A4 Flyer: empty weight unknown; Courier Guy A4 Flyer: packaging not verified yet\./);
+  assert.equal(db.events[0]!.type, "PACKAGING_ASSIGNED");
+  assert.match(db.events[0]!.message, /Estimate only, not verified/);
+});
+
+test("apply: once the flyer and the book are verified, the parcel becomes verified with no typing", async () => {
+  const verifiedFlyer = { ...FLYER_ROW, isVerified: true, packagingWeightKg: new Prisma.Decimal(0.02), heightAllowanceCm: new Prisma.Decimal(0.5) };
+  const measured = { ...ITEM_ABC_NO_DEFAULT, product: { ...ITEM_ABC_NO_DEFAULT.product, shippingHeightCm: new Prisma.Decimal(0.6), shippingDimensionsVerified: true } };
+  const db = fakeDb(orderRow(), [measured], [verifiedFlyer], false, "courier-guy-a4-flyer");
+  await applyAutomaticPackaging("SG-2026-TEST");
+  const u = db.updates[0]!;
+  assert.equal(u.parcelMeasurementsVerified, true);
+  assert.equal(String(u.parcelWeightKg), "0.128");
+  assert.equal(String(u.parcelHeightCm), "1.1");
+  assert.equal(u.autoPackagingNote, "Standard packaging for all 1 item(s).");
+});
+
+test("apply: an automatic parcel is recalculated after packing, but an unchanged one is left alone", async () => {
+  const packedAuto = { parcelSource: "AUTO_STANDARD", packedAt: new Date(), parcelLengthCm: new Prisma.Decimal(35), parcelWidthCm: new Prisma.Decimal(25), parcelWeightKg: null, parcelHeightCm: null, packagingProfileId: "courier-guy-a4-flyer", parcelMeasurementsVerified: false, autoPackagingNote: "old" };
+  let db = fakeDb(orderRow({}, packedAuto), [ITEM_ABC_NO_DEFAULT], [FLYER_ROW], false, "courier-guy-a4-flyer");
+  let outcome = await applyAutomaticPackaging("SG-2026-TEST");
+  assert.ok(outcome.applied && outcome.changed);
+  assert.equal(db.updates[0]!.packedAt, undefined);
+  const note = String(db.updates[0]!.autoPackagingNote);
+  while (restores.length) restores.pop()!();
+
+  db = fakeDb(orderRow({}, { ...packedAuto, autoPackagingNote: note }), [ITEM_ABC_NO_DEFAULT], [FLYER_ROW], false, "courier-guy-a4-flyer");
+  outcome = await applyAutomaticPackaging("SG-2026-TEST");
+  assert.ok(outcome.applied && !outcome.changed);
+  assert.equal(db.updates.length, 0);
+  assert.equal(db.events.length, 0);
+});
+
+test("apply: an order that no longer fits loses its old automatic estimate and is flagged", async () => {
+  const sixBooks = { ...ITEM_ABC_NO_DEFAULT, quantity: 6, product: { ...ITEM_ABC_NO_DEFAULT.product, shippingHeightCm: new Prisma.Decimal(0.8), shippingDimensionsVerified: true } };
+  const db = fakeDb(orderRow({}, { parcelSource: "AUTO_STANDARD", parcelMeasurementsVerified: true }), [sixBooks], [FLYER_ROW], false, "courier-guy-a4-flyer");
+  const outcome = await applyAutomaticPackaging("SG-2026-TEST");
+  assert.equal(outcome.applied, false);
+  const u = db.updates[0]!;
+  assert.equal(u.parcelSource, null);
+  assert.equal(u.parcelMeasurementsVerified, false);
+  assert.equal(u.parcelWeightKg, null);
+  assert.match(String(u.autoPackagingNote), /Does not fit one Courier Guy A4 Flyer/);
+  assert.equal(db.events[0]!.type, "PACKAGING_NEEDS_STAFF");
+});
+
+test("refresh: only recent, paid, unbooked courier orders without hand measurements are looked at", async () => {
+  let where: Record<string, any> = {};
+  stub(prisma.order, "findMany", async (args: { where: Record<string, unknown> }) => {
+    where = args.where;
+    return [];
+  });
+  const result = await refreshOpenOrderPackaging();
+  assert.deepEqual(result, { checked: 0, changed: 0 });
+  assert.equal(where.paymentStatus, "PAID");
+  assert.deepEqual(where.deliveryMethod, { not: "COLLECTION" });
+  assert.equal(where.createdAt.gte.toISOString(), "2026-12-12T22:00:00.000Z");
+  assert.deepEqual(where.status, { notIn: ["CANCELLED", "REFUNDED"] });
+  const shipping = where.shipping.is;
+  assert.equal(shipping.courierShipmentId, null);
+  assert.equal(shipping.courierBookedAt, null);
+  assert.equal(shipping.bookingInFlightAt, null);
+  assert.equal(shipping.bookingOutcomeUncertain, false);
+  assert.deepEqual(shipping.OR, [{ parcelSource: null }, { parcelSource: { in: ["AUTO_STANDARD", "AUTO_CAPACITY"] } }]);
 });

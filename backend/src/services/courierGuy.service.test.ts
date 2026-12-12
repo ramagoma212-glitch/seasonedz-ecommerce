@@ -13,6 +13,7 @@ import {
   CourierLockerError,
   CourierQuoteError,
   autoBookAfterPacking,
+  autoQuoteForOrder,
   bookCourierShipment,
   bookingBlockReason,
   costLimitDecision,
@@ -302,6 +303,28 @@ test("a quote sends the recorded parcel, not a default", async () => {
   assert.equal(result.options.length, 2);
   const parcel = (calls[0]!.body!.parcels as Record<string, number>[])[0]!;
   assert.deepEqual(parcel, { submitted_length_cm: 32, submitted_width_cm: 24, submitted_height_cm: 4, submitted_weight_kg: 0.8 });
+});
+
+test("Milestone 206.2: a complete but unverified estimate is quoted automatically, never booked", async () => {
+  enableCourier();
+  const estimate = orderRow({}, { parcelMeasurementsVerified: false, parcelLengthCm: new Prisma.Decimal(35), parcelWidthCm: new Prisma.Decimal(25), parcelHeightCm: new Prisma.Decimal(1.4) });
+  const db = fakeDb({ order: estimate, settings: { bookingCostLimit: new Prisma.Decimal(500) } });
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  await autoQuoteForOrder("SG-2026-TEST");
+  assert.equal(calls.length, 1);
+  assert.ok(calls[0]!.url.endsWith("/rates"));
+  assert.ok(db.events.some((e) => e.type === "QUOTE_REQUESTED"));
+  // Booking the same estimate is refused before any shipment call.
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), CourierBookingError);
+  assert.ok(!calls.some((c) => c.url.endsWith("/shipments")));
+});
+
+test("Milestone 206.2: an incomplete estimate (unknown weight or height) is never quoted", async () => {
+  enableCourier();
+  fakeDb({ order: orderRow({}, { parcelMeasurementsVerified: false, parcelWeightKg: null, parcelHeightCm: null }) });
+  const calls = fakeFetch({});
+  await autoQuoteForOrder("SG-2026-TEST");
+  assert.equal(calls.length, 0);
 });
 
 // --- Booking --------------------------------------------------------------------------

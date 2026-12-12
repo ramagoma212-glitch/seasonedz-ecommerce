@@ -500,8 +500,10 @@ How the site chooses:
    verified packaging that fits): the order shows the reason and staff
    weigh and measure that parcel by hand. Nothing is guessed.
 
-The measurements are saved on the order as a snapshot, so later changes to
-products or packaging never alter an existing shipment record.
+The measurements are saved on the order as a snapshot. A booked shipment
+never changes. Since Milestone 206.2, open orders that are not booked and
+were not measured by hand are refreshed automatically when packaging or
+product measurements change.
 
 One-time setup:
 
@@ -516,3 +518,50 @@ One-time setup:
    is verified, orders with more than one book are measured by hand.
 4. For orders paid before this was set up, open the order and click
    **Choose packaging again**.
+
+### Milestone 206.2: standard A4 courier packaging
+
+Every physical product, variant and bundle now ships in one shared
+packaging profile, **Courier Guy A4 Flyer** (a flexible plastic bag,
+nominal 35 x 25 cm). It is also the store's standard packaging (Courier
+Settings, **Standard packaging for every order**), so new products get it
+automatically. Variants use their product's packaging unless one is chosen
+for the variant itself.
+
+How a bag differs from a box:
+
+- **Packed weight** = the products' recorded weights + the bag's empty
+  weight. If either is unknown, the weight stays unknown.
+- **Packed height** = the stacked thickness of the items + the bag's height
+  allowance (never below 1 cm). If any item's thickness is unknown, the
+  height stays unknown.
+- **Length and width** = the bag's usable flat size.
+- **Fit rule:** an item fits when its length plus the total stack thickness
+  fits the bag's length, and its width plus the stack thickness fits the
+  bag's width. An A4 book (29.7 x 21 cm) fits up to 4 cm of stacked
+  thickness in a 35 x 25 cm bag.
+- Orders that are larger, thicker or heavier than one bag allows are
+  flagged **Needs staff** and listed under **Exceptions**. Staff pack them
+  in suitable packaging and enter the measured parcel.
+
+Until everything is verified, each paid order gets an **estimate**: the
+known values are filled in, unknown ones say "Unknown", and the order lists
+what is still needed. Staff can confirm it packed, but booking stays
+blocked. A quote is fetched automatically (once Courier Guy is connected)
+only when all four values are known; it is shown for guidance.
+
+What the owner does once, so standard orders need no typing at all:
+
+1. Take one empty flyer bag. Weigh it, measure its usable flat length and
+   width (without the seal flap), and decide whether you want a small
+   height allowance. In Courier Settings, enter these on **Courier Guy A4
+   Flyer** and tick **Verified**. A profile can't be marked verified
+   without its empty weight. Optionally add the bag's cost and the most
+   its contents may weigh.
+2. In Product measurements, enter each book's thickness, check the
+   lengths, widths and weights, and tick **Length, width and height
+   measured**. Do the same for the marker sets and the crayons.
+3. Open orders update by themselves. Booking still needs an owner to
+   approve it, and chargeable booking stays switched off in Render until a
+   live test booking is authorised.
+

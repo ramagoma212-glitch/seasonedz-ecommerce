@@ -18,6 +18,7 @@ export class CourierSettingsError extends Error {
 export const COURIER_SETTINGS_ID = "default";
 
 export interface CourierSettingsOutput {
+  defaultPackagingProfileId: string | null;
   bookingCostLimit: number | null;
   trackingEmailsEnabled: boolean;
   staffMayApproveDispatch: boolean;
@@ -25,6 +26,7 @@ export interface CourierSettingsOutput {
 }
 
 const DEFAULT_SETTINGS: CourierSettingsOutput = {
+  defaultPackagingProfileId: null,
   bookingCostLimit: null,
   trackingEmailsEnabled: true,
   staffMayApproveDispatch: false,
@@ -38,6 +40,7 @@ export async function getCourierSettings(): Promise<CourierSettingsOutput> {
   const row = await prisma.courierSettings.findUnique({ where: { id: COURIER_SETTINGS_ID } });
   if (!row) return { ...DEFAULT_SETTINGS };
   return {
+    defaultPackagingProfileId: row.defaultPackagingProfileId,
     bookingCostLimit: row.bookingCostLimit ? row.bookingCostLimit.toNumber() : null,
     trackingEmailsEnabled: row.trackingEmailsEnabled,
     staffMayApproveDispatch: row.staffMayApproveDispatch,
@@ -46,6 +49,7 @@ export async function getCourierSettings(): Promise<CourierSettingsOutput> {
 }
 
 export interface CourierSettingsInput {
+  defaultPackagingProfileId?: unknown;
   bookingCostLimit?: unknown;
   trackingEmailsEnabled?: unknown;
   staffMayApproveDispatch?: unknown;
@@ -65,11 +69,21 @@ function parseBoolean(raw: unknown, label: string): boolean {
   return raw;
 }
 
+async function parseStoreDefault(raw: unknown): Promise<{ defaultPackagingProfileId?: string | null }> {
+  if (raw === undefined) return {};
+  if (raw === null || raw === "") return { defaultPackagingProfileId: null };
+  if (typeof raw !== "string") throw new CourierSettingsError("Default packaging must be a packaging profile.");
+  const exists = await prisma.packagingProfile.findUnique({ where: { id: raw }, select: { id: true } });
+  if (!exists) throw new CourierSettingsError("That packaging profile does not exist.");
+  return { defaultPackagingProfileId: raw };
+}
+
 export async function updateCourierSettings(input: CourierSettingsInput, adminUserId: string): Promise<CourierSettingsOutput> {
   const data = {
     bookingCostLimit: parseOptionalMoney(input.bookingCostLimit, "Booking cost limit"),
     trackingEmailsEnabled: parseBoolean(input.trackingEmailsEnabled, "Tracking emails"),
     staffMayApproveDispatch: parseBoolean(input.staffMayApproveDispatch, "Staff dispatch approval"),
+    ...(await parseStoreDefault(input.defaultPackagingProfileId)),
     updatedByAdminUserId: adminUserId,
   };
   await prisma.courierSettings.upsert({
@@ -94,11 +108,13 @@ export function canApproveDispatch(role: UserRole, settings: Pick<CourierSetting
 export interface PackagingProfileOutput {
   id: string;
   name: string;
-  packagingWeightKg: number;
+  packagingType: "RIGID" | "FLEXIBLE";
+  packagingWeightKg: number | null;
   lengthCm: number;
   widthCm: number;
-  heightCm: number;
-  packagingCost: number;
+  heightCm: number | null;
+  heightAllowanceCm: number | null;
+  packagingCost: number | null;
   isActive: boolean;
   isVerified: boolean;
   innerLengthCm: number | null;
@@ -110,11 +126,13 @@ export interface PackagingProfileOutput {
 function toProfileOutput(row: {
   id: string;
   name: string;
-  packagingWeightKg: Prisma.Decimal;
+  packagingType: string;
+  packagingWeightKg: Prisma.Decimal | null;
   lengthCm: Prisma.Decimal;
   widthCm: Prisma.Decimal;
-  heightCm: Prisma.Decimal;
-  packagingCost: Prisma.Decimal;
+  heightCm: Prisma.Decimal | null;
+  heightAllowanceCm: Prisma.Decimal | null;
+  packagingCost: Prisma.Decimal | null;
   isActive: boolean;
   isVerified: boolean;
   innerLengthCm: Prisma.Decimal | null;
@@ -125,11 +143,13 @@ function toProfileOutput(row: {
   return {
     id: row.id,
     name: row.name,
-    packagingWeightKg: row.packagingWeightKg.toNumber(),
+    packagingType: row.packagingType === "FLEXIBLE" ? "FLEXIBLE" : "RIGID",
+    packagingWeightKg: row.packagingWeightKg ? row.packagingWeightKg.toNumber() : null,
     lengthCm: row.lengthCm.toNumber(),
     widthCm: row.widthCm.toNumber(),
-    heightCm: row.heightCm.toNumber(),
-    packagingCost: row.packagingCost.toNumber(),
+    heightCm: row.heightCm ? row.heightCm.toNumber() : null,
+    heightAllowanceCm: row.heightAllowanceCm ? row.heightAllowanceCm.toNumber() : null,
+    packagingCost: row.packagingCost ? row.packagingCost.toNumber() : null,
     isActive: row.isActive,
     isVerified: row.isVerified,
     innerLengthCm: row.innerLengthCm ? row.innerLengthCm.toNumber() : null,
@@ -184,27 +204,40 @@ export function parseParcelMeasurements(input: Record<string, unknown>, ErrorCla
   return out;
 }
 
-function parsePackagingProfileMeasurements(input: Record<string, unknown>) {
-  const fields: [string, string, number, number][] = [
-    ["packagingWeightKg", "Empty packaging weight (kg)", 0.001, 10],
-    ["lengthCm", "Outside length (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm],
-    ["widthCm", "Outside width (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm],
-    ["heightCm", "Outside height (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm],
-  ];
-  const out: Record<string, number> = {};
-  for (const [key, label, min, max] of fields) {
+// Length and width are always required. A box (RIGID) also has a fixed
+// outside height; a bag (FLEXIBLE) gets its height from the contents.
+// Empty weight may be left unknown, but then the profile can't be verified.
+export function parsePackagingProfileMeasurements(input: Record<string, unknown>) {
+  const read = (key: string, label: string, min: number, max: number, required: boolean) => {
     const raw = input[key];
-    if (raw === undefined || raw === null || raw === "") throw new CourierSettingsError(`${label} is required. Measure the real packaging.`);
+    if (raw === undefined || raw === null || raw === "") {
+      if (required) throw new CourierSettingsError(`${label} is required. Measure the real packaging.`);
+      return null;
+    }
     const value = typeof raw === "number" ? raw : Number(raw);
     if (!Number.isFinite(value) || value < min || value > max) throw new CourierSettingsError(`${label} must be between ${min} and ${max}.`);
-    out[key] = value;
+    return value;
+  };
+  const packagingType = input.packagingType === "FLEXIBLE" ? "FLEXIBLE" : "RIGID";
+  const out = {
+    packagingType,
+    packagingWeightKg: read("packagingWeightKg", "Empty packaging weight (kg)", 0.001, 10, false),
+    lengthCm: read("lengthCm", "Outside length (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm, true)!,
+    widthCm: read("widthCm", "Outside width (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm, true)!,
+    heightCm: packagingType === "RIGID" ? read("heightCm", "Outside height (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm, true) : null,
+    heightAllowanceCm: packagingType === "FLEXIBLE" ? read("heightAllowanceCm", "Height allowance (cm)", 0, 20, false) : null,
+  };
+  if (input.isVerified === true && out.packagingWeightKg === null) {
+    throw new CourierSettingsError("Weigh the empty packaging before marking it verified.");
   }
-  return out as { packagingWeightKg: number; lengthCm: number; widthCm: number; heightCm: number };
+  return out;
 }
 
 // Inside size and weight limit are optional (needed only for mixed or
 // multiple-item orders) but come as a complete set.
-function parseCapacity(input: Record<string, unknown>) {
+// A flexible bag has no fixed inside box, so inside measurements are not
+// stored for it; its usable flat size is its length and width.
+function parseCapacity(input: Record<string, unknown>, packagingType: string = "RIGID") {
   const read = (key: string, label: string, min: number, max: number) => {
     const raw = input[key];
     if (raw === undefined || raw === null || raw === "") return null;
@@ -215,17 +248,18 @@ function parseCapacity(input: Record<string, unknown>) {
   const inner = [read("innerLengthCm", "Inside length (cm)", 1, 200), read("innerWidthCm", "Inside width (cm)", 1, 200), read("innerHeightCm", "Inside height (cm)", 0.1, 200)];
   const filled = inner.filter(Boolean).length;
   if (filled !== 0 && filled !== 3) throw new CourierSettingsError("Enter all three inside measurements, or none.");
+  const flexible = packagingType === "FLEXIBLE";
   return {
-    innerLengthCm: inner[0],
-    innerWidthCm: inner[1],
-    innerHeightCm: inner[2],
+    innerLengthCm: flexible ? null : inner[0],
+    innerWidthCm: flexible ? null : inner[1],
+    innerHeightCm: flexible ? null : inner[2],
     maxContentsWeightKg: read("maxContentsWeightKg", "Maximum contents weight (kg)", 0.01, 50),
     isVerified: input.isVerified === true,
   };
 }
 
-function parsePackagingCost(raw: unknown): Prisma.Decimal {
-  if (raw === undefined || raw === null || raw === "") return new Prisma.Decimal(0);
+function parsePackagingCost(raw: unknown): Prisma.Decimal | null {
+  if (raw === undefined || raw === null || raw === "") return null;
   const value = typeof raw === "number" ? raw : Number(raw);
   if (!Number.isFinite(value) || value < 0 || value > 1000) {
     throw new CourierSettingsError("Packaging cost must be between 0 and 1000.");
@@ -245,7 +279,7 @@ export async function createPackagingProfile(input: Record<string, unknown>): Pr
   const parcel = parsePackagingProfileMeasurements(input);
   try {
     const row = await prisma.packagingProfile.create({
-      data: { name, ...parcel, ...parseCapacity(input), packagingCost: parsePackagingCost(input.packagingCost), isActive: input.isActive !== false },
+      data: { name, ...parcel, ...parseCapacity(input, parcel.packagingType), packagingCost: parsePackagingCost(input.packagingCost), isActive: input.isActive !== false },
     });
     return toProfileOutput(row);
   } catch (error) {
@@ -264,7 +298,7 @@ export async function updatePackagingProfile(id: string, input: Record<string, u
   try {
     const row = await prisma.packagingProfile.update({
       where: { id },
-      data: { name, ...parcel, ...parseCapacity(input), packagingCost: parsePackagingCost(input.packagingCost), isActive: input.isActive !== false },
+      data: { name, ...parcel, ...parseCapacity(input, parcel.packagingType), packagingCost: parsePackagingCost(input.packagingCost), isActive: input.isActive !== false },
     });
     return toProfileOutput(row);
   } catch (error) {

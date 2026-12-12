@@ -66,10 +66,29 @@ function renderStatus(status) {
   `;
 }
 
-function renderSettingsForm(settings) {
+function renderDefaultPackagingSelect(settings, profiles) {
+  const options = profiles
+    .filter((p) => p.isActive || p.id === settings.defaultPackagingProfileId)
+    .map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === settings.defaultPackagingProfileId ? "selected" : ""}>${escapeHtml(p.name)}${p.isVerified ? "" : " (not verified yet)"}</option>`)
+    .join("");
+  return `
+      <div class="admin-product-form__row">
+        <div class="form-field">
+          <label class="form-field__label" for="courierDefaultPackaging">Standard packaging for every order</label>
+          <select id="courierDefaultPackaging" name="defaultPackagingProfileId" class="form-field__input" data-admin-default-packaging>
+            <option value="">None (staff choose packaging for each order)</option>
+            ${options}
+          </select>
+          <p class="admin-product-form__hint">Used for every product that has no packaging of its own, including new products. Orders that don't fit are flagged for staff.</p>
+        </div>
+      </div>`;
+}
+
+function renderSettingsForm(settings, profiles) {
   return `
     <form class="admin-product-form" data-admin-courier-settings-form novalidate>
       <h2 class="admin-section-title">Booking rules</h2>
+      ${renderDefaultPackagingSelect(settings, profiles)}
       <div class="admin-product-form__row">
         <div class="form-field">
           <label class="form-field__label" for="courierCostLimit">Booking cost limit (R) <span class="form-field__optional">(optional)</span></label>
@@ -86,24 +105,39 @@ function renderSettingsForm(settings) {
 }
 
 function renderProfileRow(profile) {
+  const flexible = profile?.packagingType === "FLEXIBLE";
+  const status = profile
+    ? profile.isVerified
+      ? `<span class="admin-badge admin-badge--success">Verified</span>`
+      : `<span class="admin-badge admin-badge--warning">Not verified yet: estimates only, booking blocked</span>`
+    : "";
   return `
-    <form class="admin-packaging-profile" data-admin-packaging-profile-form data-profile-id="${escapeHtml(profile?.id || "")}" novalidate>
+    <form class="admin-packaging-profile" data-admin-packaging-profile-form data-profile-id="${escapeHtml(profile?.id || "")}" data-packaging-type="${flexible ? "FLEXIBLE" : "RIGID"}" novalidate>
+      ${status ? `<p>${status}</p>` : ""}
       <div class="admin-packaging-profile__fields">
         <div class="form-field"><label class="form-field__label">Name</label><input name="name" class="form-field__input" maxlength="80" value="${escapeHtml(profile?.name || "")}" required /></div>
-        <div class="form-field"><label class="form-field__label">Empty packaging weight (kg)</label><input type="number" name="packagingWeightKg" class="form-field__input" min="0.001" max="10" step="0.001" inputmode="decimal" value="${profile?.packagingWeightKg ?? ""}" required /></div>
-        <div class="form-field"><label class="form-field__label">Outside length (cm)</label><input type="number" name="lengthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.lengthCm ?? ""}" required /></div>
-        <div class="form-field"><label class="form-field__label">Outside width (cm)</label><input type="number" name="widthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.widthCm ?? ""}" required /></div>
-        <div class="form-field"><label class="form-field__label">Outside height (cm)</label><input type="number" name="heightCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.heightCm ?? ""}" required /></div>
-        <div class="form-field"><label class="form-field__label">Packaging cost (R)</label><input type="number" name="packagingCost" class="form-field__input" min="0" max="1000" step="0.01" inputmode="decimal" value="${profile?.packagingCost ?? ""}" /></div>
+        <div class="form-field"><label class="form-field__label">Type</label>
+          <select name="packagingType" class="form-field__input" data-packaging-type-select>
+            <option value="RIGID" ${flexible ? "" : "selected"}>Box (fixed size)</option>
+            <option value="FLEXIBLE" ${flexible ? "selected" : ""}>Flexible plastic bag</option>
+          </select>
+        </div>
+        <div class="form-field"><label class="form-field__label">Empty packaging weight (kg) <span class="form-field__optional">(needed to verify)</span></label><input type="number" name="packagingWeightKg" class="form-field__input" min="0.001" max="10" step="0.001" inputmode="decimal" value="${profile?.packagingWeightKg ?? ""}" /></div>
+        <div class="form-field"><label class="form-field__label">${flexible ? "Usable flat length (cm)" : "Outside length (cm)"}</label><input type="number" name="lengthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.lengthCm ?? ""}" required /></div>
+        <div class="form-field"><label class="form-field__label">${flexible ? "Usable flat width (cm)" : "Outside width (cm)"}</label><input type="number" name="widthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.widthCm ?? ""}" required /></div>
+        <div class="form-field" data-packaging-rigid-only ${flexible ? "hidden" : ""}><label class="form-field__label">Outside height (cm)</label><input type="number" name="heightCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.heightCm ?? ""}" /></div>
+        <div class="form-field" data-packaging-flexible-only ${flexible ? "" : "hidden"}><label class="form-field__label">Height allowance (cm) <span class="form-field__optional">(optional)</span></label><input type="number" name="heightAllowanceCm" class="form-field__input" min="0" max="20" step="0.1" inputmode="decimal" value="${profile?.heightAllowanceCm ?? ""}" /></div>
+        <div class="form-field"><label class="form-field__label">Packaging cost (R) <span class="form-field__optional">(optional)</span></label><input type="number" name="packagingCost" class="form-field__input" min="0" max="1000" step="0.01" inputmode="decimal" value="${profile?.packagingCost ?? ""}" /></div>
       </div>
-      <p class="admin-product-form__hint">For orders with several items, also give the inside size and the most it can safely hold:</p>
+      <p class="admin-product-form__hint" data-packaging-flexible-only ${flexible ? "" : "hidden"}>A bag's packed height is worked out from the items inside (their stacked thickness plus the allowance). An item fits when its length plus the stack thickness fits the bag's length, and its width plus the stack thickness fits the bag's width. Measure the usable flat size, without the seal flap.</p>
+      <p class="admin-product-form__hint">${flexible ? "Optional limit on how heavy the contents may be:" : "For orders with several items, also give the inside size and the most it can safely hold:"}</p>
       <div class="admin-packaging-profile__fields">
-        <div class="form-field"><label class="form-field__label">Inside length (cm)</label><input type="number" name="innerLengthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerLengthCm ?? ""}" /></div>
-        <div class="form-field"><label class="form-field__label">Inside width (cm)</label><input type="number" name="innerWidthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerWidthCm ?? ""}" /></div>
-        <div class="form-field"><label class="form-field__label">Inside height (cm)</label><input type="number" name="innerHeightCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerHeightCm ?? ""}" /></div>
+        <div class="form-field" data-packaging-rigid-only ${flexible ? "hidden" : ""}><label class="form-field__label">Inside length (cm)</label><input type="number" name="innerLengthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerLengthCm ?? ""}" /></div>
+        <div class="form-field" data-packaging-rigid-only ${flexible ? "hidden" : ""}><label class="form-field__label">Inside width (cm)</label><input type="number" name="innerWidthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerWidthCm ?? ""}" /></div>
+        <div class="form-field" data-packaging-rigid-only ${flexible ? "hidden" : ""}><label class="form-field__label">Inside height (cm)</label><input type="number" name="innerHeightCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerHeightCm ?? ""}" /></div>
         <div class="form-field"><label class="form-field__label">Max contents weight (kg)</label><input type="number" name="maxContentsWeightKg" class="form-field__input" min="0.01" max="50" step="0.01" inputmode="decimal" value="${profile?.maxContentsWeightKg ?? ""}" /></div>
       </div>
-      <label class="admin-fulfilment__check"><input type="checkbox" name="isVerified" ${profile?.isVerified ? "checked" : ""} /> Verified: weighed and measured from the real packaging (only verified profiles are used automatically)</label>
+      <label class="admin-fulfilment__check"><input type="checkbox" name="isVerified" ${profile?.isVerified ? "checked" : ""} /> Verified: I weighed the empty packaging and measured the real thing. Until then its parcels are estimates and can't be booked.</label>
       <label class="admin-fulfilment__check"><input type="checkbox" name="isActive" ${profile === null || profile.isActive ? "checked" : ""} /> Active</label>
       <div class="form-banner form-banner--error" data-admin-packaging-profile-banner hidden></div>
       <button type="submit" class="btn btn--secondary btn--sm">${profile ? "Save profile" : "Add profile"}</button>
@@ -124,9 +158,9 @@ export async function renderAdminCourierSettings() {
         <p class="admin-page__subtitle">The Courier Guy connection, booking rules and packaging sizes. <a href="/admin/courier-products">Product measurements</a> · <a href="/admin/courier-costs">Courier costs</a></p>
         ${successMessage ? `<div class="form-banner form-banner--success">${escapeHtml(successMessage)}</div>` : ""}
         <div class="admin-order-detail__grid">${renderStatus(status)}</div>
-        ${renderSettingsForm(settings)}
+        ${renderSettingsForm(settings, packagingProfiles)}
         <h2 class="admin-section-title">Packaging profiles</h2>
-        <p class="admin-product-form__hint">Save each real box or envelope you use: its weight when empty and its outside size when packed. Staff pick one per order; the order page adds the products' recorded weights to give an estimate, which staff confirm on the scale. ${packagingProfiles.length ? "" : "None saved yet."}</p>
+        <p class="admin-product-form__hint">Save each real bag or box you use. Paid orders get packaging and a packed weight and size automatically: the products' recorded weights plus the empty packaging. Staff only pack, confirm and approve. ${packagingProfiles.length ? "" : "None saved yet."}</p>
         ${packagingProfiles.map(renderProfileRow).join("")}
         <h3>Add a packaging profile</h3>
         ${renderProfileRow(null)}

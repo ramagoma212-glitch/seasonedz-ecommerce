@@ -24,6 +24,7 @@ import {
   reconcileUncertainBooking,
   setOrderLocker,
 } from "../services/courierFulfilment.service.js";
+import { loadStoreDefaultProfileId, refreshOpenOrderPackaging } from "../services/packaging.service.js";
 import { ProductMeasurementError, listProductMeasurements, updateProductMeasurements, updateVariantMeasurements } from "../services/productMeasurements.service.js";
 import {
   CourierSettingsError,
@@ -36,6 +37,17 @@ import {
 } from "../services/courierSettings.service.js";
 
 const ORDER_NUMBER_PATTERN = /^SG-\d{4}-[A-Z0-9]{4}$/i;
+// Generated ids, plus readable seeded ids such as "courier-guy-a4-flyer".
+const PROFILE_ID_PATTERN = /^[a-z0-9][a-z0-9-]{9,39}$/i;
+
+// Packaging, the store default or product sizes changed: refresh the
+// automatic packaging of open, unbooked orders in the background. Never
+// books anything.
+function refreshOpenOrdersInBackground() {
+  void refreshOpenOrderPackaging().catch((error) => {
+    console.warn(`[packaging] open-order refresh failed: ${error instanceof Error ? error.message : "unknown error"}`);
+  });
+}
 
 type KnownError = CourierQuoteError | CourierBookingError | CourierLockerError | FulfilmentError | CourierSettingsError | ProductMeasurementError;
 
@@ -181,6 +193,7 @@ export const getCourierSettingsHandler = handler(async (_req, res) => {
 export const updateCourierSettingsHandler = handler(async (req, res, actor) => {
   if (!requireAdminRole(actor, res)) return;
   const settings = await updateCourierSettings(body(req), actor.adminUserId);
+  refreshOpenOrdersInBackground();
   sendSuccess(res, { message: "Courier settings saved.", data: { settings } });
 });
 
@@ -192,17 +205,19 @@ export const listPackagingProfilesHandler = handler(async (_req, res) => {
 export const createPackagingProfileHandler = handler(async (req, res, actor) => {
   if (!requireAdminRole(actor, res)) return;
   const profile = await createPackagingProfile(body(req));
+  refreshOpenOrdersInBackground();
   sendSuccess(res, { message: "Packaging profile created.", statusCode: 201, data: { profile } });
 });
 
 export const updatePackagingProfileHandler = handler(async (req, res, actor) => {
   if (!requireAdminRole(actor, res)) return;
   const id = typeof req.params.id === "string" ? req.params.id : "";
-  if (!/^[a-z0-9]{10,40}$/i.test(id)) {
+  if (!PROFILE_ID_PATTERN.test(id)) {
     sendError(res, { message: "Packaging profile not found.", statusCode: 404 });
     return;
   }
   const profile = await updatePackagingProfile(id, body(req));
+  refreshOpenOrdersInBackground();
   sendSuccess(res, { message: "Packaging profile saved.", data: { profile } });
 });
 
@@ -212,8 +227,8 @@ export const courierCostReportHandler = handler(async (req, res) => {
 });
 
 export const listProductMeasurementsHandler = handler(async (_req, res) => {
-  const products = await listProductMeasurements();
-  sendSuccess(res, { message: "Product measurements retrieved", data: { products } });
+  const [products, storeDefaultPackagingProfileId] = await Promise.all([listProductMeasurements(), loadStoreDefaultProfileId()]);
+  sendSuccess(res, { message: "Product measurements retrieved", data: { products, storeDefaultPackagingProfileId } });
 });
 
 function idParam(req: Request, res: Response): string | null {
@@ -230,6 +245,7 @@ export const updateProductMeasurementsHandler = handler(async (req, res, actor) 
   const id = idParam(req, res);
   if (!id) return;
   const measurements = await updateProductMeasurements(id, body(req));
+  refreshOpenOrdersInBackground();
   sendSuccess(res, { message: "Product measurements saved.", data: { measurements } });
 });
 
@@ -238,6 +254,7 @@ export const updateVariantMeasurementsHandler = handler(async (req, res, actor) 
   const id = idParam(req, res);
   if (!id) return;
   const measurements = await updateVariantMeasurements(id, body(req));
+  refreshOpenOrdersInBackground();
   sendSuccess(res, { message: "Variant measurements saved.", data: { measurements } });
 });
 

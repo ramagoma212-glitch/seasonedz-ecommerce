@@ -124,12 +124,31 @@ test("staff-entered measurements are recorded as a verified, staff-measured snap
   assert.equal(update.packedAt, undefined);
 });
 
+const AUTO_PARCEL = {
+  parcelSource: "AUTO_STANDARD",
+  parcelWeightKg: new Prisma.Decimal(0.557),
+  parcelLengthCm: new Prisma.Decimal(35),
+  parcelWidthCm: new Prisma.Decimal(25),
+  parcelHeightCm: new Prisma.Decimal(1.4),
+  parcelMeasurementsVerified: true,
+};
+
 test("one-click packed confirmation uses the automatic parcel and needs no typing", async () => {
-  const db = fakeDb(order({}, { parcelWeightKg: new Prisma.Decimal(0.557), parcelMeasurementsVerified: true }));
+  const db = fakeDb(order({}, AUTO_PARCEL));
   const result = await recordParcelAndPacking("SG-2026-TEST", { confirmPacked: true }, STAFF);
   assert.equal(result.packed, true);
   assert.ok(db.shippingUpdates[0]!.packedAt instanceof Date);
   assert.equal(db.shippingUpdates[0]!.parcelWeightKg, undefined);
+  assert.deepEqual(db.events, ["PACKED"]);
+});
+
+test("Milestone 206.2: an unverified automatic estimate can be confirmed packed, but stays unbookable", async () => {
+  const db = fakeDb(order({}, { ...AUTO_PARCEL, parcelWeightKg: null, parcelHeightCm: null, parcelMeasurementsVerified: false }));
+  const result = await recordParcelAndPacking("SG-2026-TEST", { confirmPacked: true }, STAFF);
+  assert.equal(result.packed, true);
+  assert.ok(db.shippingUpdates[0]!.packedAt instanceof Date);
+  // Packing never marks measurements verified.
+  assert.equal(db.shippingUpdates[0]!.parcelMeasurementsVerified, undefined);
   assert.deepEqual(db.events, ["PACKED"]);
 });
 

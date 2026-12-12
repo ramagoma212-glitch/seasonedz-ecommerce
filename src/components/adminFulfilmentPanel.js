@@ -23,6 +23,10 @@ function renderLatestCourierStatus(s) {
   `;
 }
 
+function isAutomatic(f) {
+  return f.parcelSource === "AUTO_STANDARD" || f.parcelSource === "AUTO_CAPACITY";
+}
+
 function isBooked(order) {
   const s = order.shipping || {};
   return Boolean(s.courierShipmentId || s.trackingNumber || s.courierBookedAt);
@@ -50,8 +54,13 @@ export function fulfilmentStage(order) {
   if (s.status === "SHIPPED") return { label: "In transit", hint: "The courier has the parcel." };
   if (isUnresolved(f)) return { label: "Booking needs checking", hint: "A booking attempt has an unknown outcome. Check the Courier Guy portal, then reconcile below." };
   if (isBooked(order)) return { label: "Courier booked", hint: "Print the waybill, attach it, and hand the parcel to the courier." };
-  if (f.packedAt) return { label: "Ready for dispatch", hint: `Check the quote, then approve and book the courier.${paidNote}` };
-  if (f.parcel && f.parcelMeasurementsVerified) return { label: "Awaiting packing", hint: `Packaging is chosen. Pack the order and confirm.${paidNote}` };
+  const verified = Boolean(f.parcel && f.parcelMeasurementsVerified);
+  const automatic = isAutomatic(f);
+  if (f.packedAt && verified) return { label: "Ready for dispatch", hint: `Check the quote, then approve and book the courier.${paidNote}` };
+  if (f.packedAt) return { label: "Packed, measurements not verified", hint: `Booking stays blocked until the packaging and product measurements are verified, or the measured parcel is entered below.${paidNote}` };
+  if (automatic && verified) return { label: "Awaiting packing", hint: `Packaging is chosen. Pack the order and confirm.${paidNote}` };
+  if (automatic) return { label: "Awaiting packing", hint: `Standard packaging is chosen. Pack the order and confirm. The measurements are an estimate until verified.${paidNote}` };
+  if (f.packagingNeedsStaff) return { label: "Needs staff", hint: `Automatic packaging can't handle this order. Pack it and enter the measured parcel.${paidNote}` };
   return { label: "Awaiting packing", hint: `This order needs its parcel measured by hand.${paidNote}` };
 }
 
@@ -147,18 +156,25 @@ function renderContents(contents) {
 }
 
 const SOURCE_LABELS = {
-  AUTO_STANDARD: "Chosen automatically (standard packaging for this product)",
+  AUTO_STANDARD: "Chosen automatically (standard packaging)",
   AUTO_CAPACITY: "Chosen automatically (smallest verified packaging that fits)",
   MANUAL: "Measured by staff",
 };
 
 function renderManualForm(f, profiles, { open }) {
-  const parcel = f.parcel || {};
+  // Only staff-confirmed or verified values are prefilled, so an estimate
+  // can't be saved as a measured parcel by accident.
+  const parcel = (f.parcelMeasurementsVerified && f.parcel) || {};
   const contentsGrams = f.contents?.contentsWeightGrams ?? null;
+  const describe = (p) => {
+    const weight = p.packagingWeightKg === null || p.packagingWeightKg === undefined ? "empty weight unknown" : `empty ${p.packagingWeightKg} kg`;
+    const size = p.packagingType === "FLEXIBLE" ? `bag ${p.lengthCm}×${p.widthCm} cm` : `outside ${p.lengthCm}×${p.widthCm}×${p.heightCm} cm`;
+    return `${weight}, ${size}`;
+  };
   const profileOptions = profiles
     .map(
       (p) =>
-        `<option value="${escapeHtml(p.id)}" data-packaging-weight="${p.packagingWeightKg}" data-length="${p.lengthCm}" data-width="${p.widthCm}" data-height="${p.heightCm}" ${f.packagingProfileId === p.id ? "selected" : ""}>${escapeHtml(p.name)}${p.isVerified ? "" : " (not verified)"} (empty ${p.packagingWeightKg} kg, outside ${p.lengthCm}×${p.widthCm}×${p.heightCm} cm)</option>`
+        `<option value="${escapeHtml(p.id)}" data-packaging-weight="${numberValue(p.packagingWeightKg)}" data-length="${p.lengthCm}" data-width="${p.widthCm}" data-height="${numberValue(p.heightCm)}" ${f.packagingProfileId === p.id ? "selected" : ""}>${escapeHtml(p.name)}${p.isVerified ? "" : " (not verified)"} (${escapeHtml(describe(p))})</option>`
     )
     .join("");
   const form = `
@@ -167,7 +183,7 @@ function renderManualForm(f, profiles, { open }) {
           <div class="form-field form-field--full">
             <label class="form-field__label" for="fulfilmentProfile">Packaging used</label>
             <select id="fulfilmentProfile" name="packagingProfileId" class="form-field__input" data-packaging-profile>
-              <option value="">${profiles.length ? "Choose the box or envelope" : "No packaging profiles yet (add them in Courier Settings)"}</option>
+              <option value="">${profiles.length ? "Choose the bag or box" : "No packaging profiles yet (add them in Courier Settings)"}</option>
               ${profileOptions}
             </select>
           </div>
@@ -191,13 +207,18 @@ function renderManualForm(f, profiles, { open }) {
 }
 
 function renderParcelSummary(f) {
-  const p = f.parcel;
+  const p = f.parcel || f.parcelEstimate || {};
+  const known = (value, unit) => (value === null || value === undefined ? "Unknown" : `${value} ${unit}`);
+  const badge = f.parcelMeasurementsVerified && f.parcel
+    ? `<span class="admin-badge admin-badge--success">Verified</span>`
+    : `<span class="admin-badge admin-badge--warning">Estimate, not verified</span>`;
   return `
     <div class="admin-fulfilment__parcel">
-      <p><strong>${escapeHtml(SOURCE_LABELS[f.parcelSource] || "Parcel")}</strong></p>
+      <p><strong>${escapeHtml(SOURCE_LABELS[f.parcelSource] || "Parcel")}</strong> ${badge}</p>
       ${f.packagingProfileName ? `<div class="order-confirmation__row"><span>Packaging</span><span>${escapeHtml(f.packagingProfileName)}</span></div>` : ""}
-      <div class="order-confirmation__row"><span>Packed weight</span><span>${p.weightKg} kg</span></div>
-      <div class="order-confirmation__row"><span>Outside size</span><span>${p.lengthCm} × ${p.widthCm} × ${p.heightCm} cm</span></div>
+      <div class="order-confirmation__row"><span>Packed weight</span><span>${known(p.weightKg, "kg")}</span></div>
+      <div class="order-confirmation__row"><span>Length × width</span><span>${known(p.lengthCm, "cm")} × ${known(p.widthCm, "cm")}</span></div>
+      <div class="order-confirmation__row"><span>Packed height</span><span>${known(p.heightCm, "cm")}</span></div>
       ${f.contentsWeightGrams !== null && f.contentsWeightGrams !== undefined ? `<div class="order-confirmation__row"><span>Products</span><span>${f.contentsWeightGrams} g${f.packagingWeightKg !== null && f.packagingWeightKg !== undefined ? ` + packaging ${f.packagingWeightKg} kg` : ""}</span></div>` : ""}
     </div>
   `;
@@ -208,19 +229,27 @@ function renderParcelStep(order, f, profiles) {
     return f.parcel ? `<div class="admin-fulfilment__step"><h4>Parcel</h4>${renderParcelSummary(f)}</div>` : "";
   }
   const ready = f.parcel && f.parcelMeasurementsVerified;
-  const contents = f.contents && f.contents.lines.length ? `<details class="admin-fulfilment__override"${ready ? "" : " open"}><summary>What's in this parcel</summary>${renderContents(f.contents)}</details>` : "";
+  const automatic = isAutomatic(f);
+  const contents = f.contents && f.contents.lines.length ? `<details class="admin-fulfilment__override"${ready || automatic ? "" : " open"}><summary>What's in this parcel</summary>${renderContents(f.contents)}</details>` : "";
 
-  if (ready) {
+  if (ready || automatic) {
+    // Standard orders: packaging is chosen automatically. An unverified
+    // estimate can still be packed; booking waits for verified values.
+    const estimateNote = ready
+      ? ""
+      : `<p class="admin-fulfilment__warning">${escapeHtml(f.autoPackagingNote || "These measurements are an estimate.")} Booking stays blocked until every value is verified. Update <a href="/admin/courier-settings">packaging</a> or <a href="/admin/courier-products">product measurements</a> (open orders update automatically), or enter the measured parcel below.</p>`;
     return `
       <div class="admin-fulfilment__step">
         <h4>1. Pack the order</h4>
         ${renderParcelSummary(f)}
+        ${estimateNote}
         ${
           f.packedAt
             ? `<p class="admin-fulfilment__done">Packed ${formatDateTime(f.packedAt)}.</p>`
             : `<p>Pack the items in this packaging, then confirm. Nothing needs typing.</p>
                <button type="button" class="btn btn--primary btn--sm" data-action="fulfilment-confirm-packed">Confirm packed</button>`
         }
+        ${!ready ? `<p class="admin-fulfilment__muted"><button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-recalculate">Choose packaging again</button></p>` : ""}
         ${contents}
         ${renderManualForm(f, profiles, { open: false })}
       </div>
@@ -230,7 +259,8 @@ function renderParcelStep(order, f, profiles) {
   return `
     <div class="admin-fulfilment__step">
       <h4>1. Pack and measure the parcel</h4>
-      <p class="admin-fulfilment__warning">${escapeHtml(f.autoPackagingNote || "No verified packaging was chosen automatically for this order.")}</p>
+      ${f.packagingNeedsStaff ? `<p><span class="admin-badge admin-badge--danger">Needs staff</span></p>` : ""}
+      <p class="admin-fulfilment__warning">${escapeHtml(f.autoPackagingNote || "No packaging was chosen automatically for this order.")}</p>
       <p class="admin-fulfilment__muted">Weigh and measure this parcel by hand, or add the missing verified measurements and packaging, then <button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-recalculate">Choose packaging again</button></p>
       ${contents}
       ${renderManualForm(f, profiles, { open: true })}
@@ -277,6 +307,7 @@ function renderApproveStep(order, f) {
       <button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-quote" ${f.courier.connected ? "" : "disabled"}>${f.quote ? "Refresh quote" : "Get courier quote"}</button>
       <div data-fulfilment-quote-results>${renderStoredQuote(f)}</div>
       ${approveNote}
+      ${f.parcel && f.parcelMeasurementsVerified ? "" : `<p class="admin-fulfilment__warning">The parcel measurements are not verified yet, so this order can't be booked. A quote on the estimate is for guidance only.</p>`}
       <div class="admin-fulfilment__confirm" data-fulfilment-book-area hidden>
         <p class="admin-fulfilment__warning" data-fulfilment-book-summary></p>
         <label class="admin-fulfilment__check" data-fulfilment-over-limit hidden><input type="checkbox" name="confirmOverCostLimit" /> I accept this cost above our booking limit</label>

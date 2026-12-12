@@ -1419,6 +1419,14 @@
   color: var(--color-white);
 }
 
+/* Milestone 206.2: unverified packaging and parcel estimates. Wraps,
+   because its text is longer than the other badges. */
+.admin-badge--warning {
+  background-color: var(--color-accent-dark);
+  color: var(--color-text);
+  white-space: normal;
+}
+
 /* Milestone 181, Part Q: shown next to an order number in Admin Orders
    so staff can identify a preorder order at a glance, without opening
    it — see pages/adminOrders.js. */
