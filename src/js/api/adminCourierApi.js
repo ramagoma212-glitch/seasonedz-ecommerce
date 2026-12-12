@@ -7,6 +7,7 @@ const orderPath = (orderNumber) => `/admin/orders/${encodeURIComponent(orderNumb
 const post = (path, payload = {}) => adminRequest(path, { method: "POST", body: JSON.stringify(payload) });
 
 export const recordParcel = (orderNumber, payload) => post(`${orderPath(orderNumber)}/fulfilment/parcel`, payload);
+export const recalculatePackaging = (orderNumber) => post(`${orderPath(orderNumber)}/fulfilment/auto-packaging`);
 export const markReadyForCollection = (orderNumber) => post(`${orderPath(orderNumber)}/fulfilment/ready-for-collection`);
 export const reconcileBooking = (orderNumber, payload) => post(`${orderPath(orderNumber)}/courier/reconcile`, payload);
 export const setOrderLocker = (orderNumber, payload) => post(`${orderPath(orderNumber)}/courier/locker`, payload);

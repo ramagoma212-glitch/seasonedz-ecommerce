@@ -40,6 +40,11 @@ export const TEST_DELIVERY_SETTINGS = {
   updatedAt: new Date(),
 };
 stub(prisma.deliverySettings, "findFirst", async () => TEST_DELIVERY_SETTINGS);
+// Milestone 206.1: generateOrderNumber() checks the real Order table for
+// collisions. Stubbed file-wide so these unit tests never depend on the
+// shared database being reachable (six of them failed on a flaky
+// connection before this). No test here reads an order back by number.
+stub(prisma.order, "findUnique", async () => null);
 
 function baseInput(overrides: Partial<ValidatedOrderInput> = {}): ValidatedOrderInput {
   return {

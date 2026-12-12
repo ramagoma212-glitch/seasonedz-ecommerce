@@ -321,6 +321,9 @@ model Product {
   shippingWidthCm            Decimal?                 @db.Decimal(10, 1)
   shippingHeightCm           Decimal?                 @db.Decimal(10, 1)
   shippingDimensionsVerified Boolean                  @default(false)
+  // Milestone 206.1: the packaging one unit of this product ships in.
+  defaultPackagingProfileId  String?
+  defaultPackagingProfile    PackagingProfile?        @relation("ProductDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
   // A bundle's weight is the sum of its parts; its own weight is ignored.
   bundleComponents           ProductBundleComponent[] @relation("BundleParent")
   usedInBundles              ProductBundleComponent[] @relation("BundleComponentProduct")
@@ -458,6 +461,8 @@ model ProductVariant {
   shippingWidthCm            Decimal?                 @db.Decimal(10, 1)
   shippingHeightCm           Decimal?                 @db.Decimal(10, 1)
   shippingDimensionsVerified Boolean                  @default(false)
+  defaultPackagingProfileId  String?
+  defaultPackagingProfile    PackagingProfile?        @relation("VariantDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
   usedInBundles              ProductBundleComponent[]
 
   createdAt DateTime @default(now())
@@ -1221,15 +1226,26 @@ model Shipping {
 
   // Milestone 206: real parcel details entered by staff before booking.
   // Never defaulted: booking is refused while any of these is missing.
-  parcelWeightKg      Decimal?          @db.Decimal(10, 3)
-  parcelLengthCm      Decimal?          @db.Decimal(10, 1)
-  parcelWidthCm       Decimal?          @db.Decimal(10, 1)
-  parcelHeightCm      Decimal?          @db.Decimal(10, 1)
-  packagingProfileId  String?
-  packagingProfile    PackagingProfile? @relation(fields: [packagingProfileId], references: [id], onDelete: SetNull)
-  packagingCost       Decimal?          @db.Decimal(10, 2)
-  packedAt            DateTime?
-  packedByAdminUserId String?
+  parcelWeightKg             Decimal?          @db.Decimal(10, 3)
+  parcelLengthCm             Decimal?          @db.Decimal(10, 1)
+  parcelWidthCm              Decimal?          @db.Decimal(10, 1)
+  parcelHeightCm             Decimal?          @db.Decimal(10, 1)
+  packagingProfileId         String?
+  packagingProfile           PackagingProfile? @relation(fields: [packagingProfileId], references: [id], onDelete: SetNull)
+  packagingCost              Decimal?          @db.Decimal(10, 2)
+  packedAt                   DateTime?
+  packedByAdminUserId        String?
+  // Milestone 206.1: snapshot of how the parcel was measured, so later
+  // profile or product edits never change this shipment's record.
+  // parcelSource: AUTO_STANDARD | AUTO_CAPACITY | MANUAL.
+  parcelSource               String?
+  parcelMeasurementsVerified Boolean           @default(false)
+  packagingProfileName       String?
+  packagingWeightKgSnapshot  Decimal?          @db.Decimal(10, 3)
+  contentsWeightGrams        Int?
+  autoPackagingNote          String?
+  courierQuoteOptions        Json?
+  courierQuotedAt            DateTime?
 
   // Approval and booking safety. bookingInFlightAt is an atomic claim so
   // two clicks can never book twice; bookingOutcomeUncertain blocks any
@@ -1249,18 +1265,28 @@ model Shipping {
 // Milestone 206: staff-entered packaging presets. No rows are seeded:
 // measurements must come from the real boxes and envelopes in use.
 model PackagingProfile {
-  id                String     @id @default(cuid())
-  name              String     @unique
+  id                  String           @id @default(cuid())
+  name                String           @unique
   // Weight of the EMPTY packaging, and its OUTSIDE size when packed.
-  packagingWeightKg Decimal    @db.Decimal(10, 3)
-  lengthCm          Decimal    @db.Decimal(10, 1)
-  widthCm           Decimal    @db.Decimal(10, 1)
-  heightCm          Decimal    @db.Decimal(10, 1)
-  packagingCost     Decimal    @default(0) @db.Decimal(10, 2)
-  isActive          Boolean    @default(true)
-  createdAt         DateTime   @default(now())
-  updatedAt         DateTime   @updatedAt
-  shippings         Shipping[]
+  packagingWeightKg   Decimal          @db.Decimal(10, 3)
+  lengthCm            Decimal          @db.Decimal(10, 1)
+  widthCm             Decimal          @db.Decimal(10, 1)
+  heightCm            Decimal          @db.Decimal(10, 1)
+  packagingCost       Decimal          @default(0) @db.Decimal(10, 2)
+  isActive            Boolean          @default(true)
+  // Milestone 206.1: only verified profiles are ever chosen automatically.
+  // Inside size and contents weight limit let mixed or multiple-item
+  // orders be matched to a box that really fits.
+  isVerified          Boolean          @default(false)
+  innerLengthCm       Decimal?         @db.Decimal(10, 1)
+  innerWidthCm        Decimal?         @db.Decimal(10, 1)
+  innerHeightCm       Decimal?         @db.Decimal(10, 1)
+  maxContentsWeightKg Decimal?         @db.Decimal(10, 3)
+  defaultForProducts  Product[]        @relation("ProductDefaultPackaging")
+  defaultForVariants  ProductVariant[] @relation("VariantDefaultPackaging")
+  createdAt           DateTime         @default(now())
+  updatedAt           DateTime         @updatedAt
+  shippings           Shipping[]
 }
 
 // Milestone 206: single row (id "default") of admin-editable courier

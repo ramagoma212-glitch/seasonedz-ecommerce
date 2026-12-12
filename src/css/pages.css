@@ -2306,3 +2306,21 @@
 .admin-fulfilment__contents {
   margin-bottom: var(--space-md);
 }
+
+.admin-fulfilment__parcel {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  padding: var(--space-sm) var(--space-md);
+  margin-bottom: var(--space-sm);
+}
+
+.admin-fulfilment__override {
+  margin-top: var(--space-sm);
+}
+
+.admin-fulfilment__override > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--color-primary);
+  padding-block: var(--space-xs);
+}

@@ -8,7 +8,7 @@ import type { OrderEmailData } from "../services/email/email.types.js";
 import { env } from "../config/env.js";
 import * as notificationEngine from "../services/notificationEngine.service.js";
 import { markCheckoutIntentRecovered } from "../services/checkoutIntent.service.js";
-import { prepareFulfilmentForPaidOrder } from "../services/courierGuy.service.js";
+import { prepareFulfilmentForPaidOrder } from "../services/packaging.service.js";
 
 // Version 7, Milestone 117: maps the full, already-safe OrderOutput
 // shape onto the small, independent OrderEmailData shape the email

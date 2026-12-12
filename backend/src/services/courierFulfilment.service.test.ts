@@ -44,6 +44,8 @@ function order(overrides: Record<string, unknown> = {}, shipping: Record<string,
     orderNumber: "SG-2026-TEST",
     status: "CONFIRMED",
     paymentStatus: "PAID",
+    paymentMethod: "PAYFAST",
+    total: new Prisma.Decimal(190),
     deliveryMethod: "COURIER_DOOR",
     collectionCity: null,
     customerEmail: "thandiwe@example.com",
@@ -59,6 +61,8 @@ function order(overrides: Record<string, unknown> = {}, shipping: Record<string,
       bookingOutcomeUncertain: false,
       readyForCollectionAt: null,
       packedAt: null,
+      parcelWeightKg: null,
+      parcelMeasurementsVerified: false,
       ...shipping,
     },
     ...overrides,
@@ -109,6 +113,38 @@ test("recording a parcel and confirming packed stores real values and an audit t
   assert.ok(update.packedAt instanceof Date);
   assert.equal(update.packedByAdminUserId, "staff-1");
   assert.deepEqual(db.events, ["PARCEL_RECORDED", "PACKED"]);
+});
+
+test("staff-entered measurements are recorded as a verified, staff-measured snapshot", async () => {
+  const db = fakeDb(order());
+  await recordParcelAndPacking("SG-2026-TEST", { weightKg: 0.6, lengthCm: 30, widthCm: 22, heightCm: 4 }, STAFF);
+  const update = db.shippingUpdates[0]!;
+  assert.equal(update.parcelSource, "MANUAL");
+  assert.equal(update.parcelMeasurementsVerified, true);
+  assert.equal(update.packedAt, undefined);
+});
+
+test("one-click packed confirmation uses the automatic parcel and needs no typing", async () => {
+  const db = fakeDb(order({}, { parcelWeightKg: new Prisma.Decimal(0.557), parcelMeasurementsVerified: true }));
+  const result = await recordParcelAndPacking("SG-2026-TEST", { confirmPacked: true }, STAFF);
+  assert.equal(result.packed, true);
+  assert.ok(db.shippingUpdates[0]!.packedAt instanceof Date);
+  assert.equal(db.shippingUpdates[0]!.parcelWeightKg, undefined);
+  assert.deepEqual(db.events, ["PACKED"]);
+});
+
+test("one-click confirmation is refused when no verified parcel exists", async () => {
+  fakeDb(order({}, { parcelWeightKg: new Prisma.Decimal(0.5), parcelMeasurementsVerified: false }));
+  await assert.rejects(recordParcelAndPacking("SG-2026-TEST", { confirmPacked: true }, STAFF), FulfilmentError);
+  while (restores.length) restores.pop()!();
+  fakeDb(order());
+  await assert.rejects(recordParcelAndPacking("SG-2026-TEST", { confirmPacked: true }, STAFF), FulfilmentError);
+});
+
+test("ready for collection treats a fully discounted order as paid", async () => {
+  const db = fakeDb(order({ deliveryMethod: "COLLECTION", paymentMethod: "MANUAL", total: new Prisma.Decimal(0) }));
+  await markReadyForCollection("SG-2026-TEST", STAFF);
+  assert.ok(db.events.includes("READY_FOR_COLLECTION"));
 });
 
 test("missing parcel values are refused", async () => {

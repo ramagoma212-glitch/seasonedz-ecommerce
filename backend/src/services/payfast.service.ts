@@ -41,7 +41,7 @@ import { verifyPayfastSource } from "../utils/payfastSourceVerification.js";
 import { validateWithPayfastServer } from "../utils/payfastServerValidation.js";
 import { renderPaymentConfirmedEmail, renderPaymentFailedOrCancelledEmail } from "./email/emailTemplates.js";
 import type { OrderEmailData } from "./email/email.types.js";
-import { prepareFulfilmentForPaidOrder } from "./courierGuy.service.js";
+import { prepareFulfilmentForPaidOrder } from "./packaging.service.js";
 import { createGuestDownloadToken } from "./digitalDownload.service.js";
 import { preferredFrontendBaseUrl } from "../utils/frontendUrl.js";
 import * as notificationEngine from "./notificationEngine.service.js";

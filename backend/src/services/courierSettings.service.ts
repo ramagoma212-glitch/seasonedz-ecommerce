@@ -100,6 +100,11 @@ export interface PackagingProfileOutput {
   heightCm: number;
   packagingCost: number;
   isActive: boolean;
+  isVerified: boolean;
+  innerLengthCm: number | null;
+  innerWidthCm: number | null;
+  innerHeightCm: number | null;
+  maxContentsWeightKg: number | null;
 }
 
 function toProfileOutput(row: {
@@ -111,6 +116,11 @@ function toProfileOutput(row: {
   heightCm: Prisma.Decimal;
   packagingCost: Prisma.Decimal;
   isActive: boolean;
+  isVerified: boolean;
+  innerLengthCm: Prisma.Decimal | null;
+  innerWidthCm: Prisma.Decimal | null;
+  innerHeightCm: Prisma.Decimal | null;
+  maxContentsWeightKg: Prisma.Decimal | null;
 }): PackagingProfileOutput {
   return {
     id: row.id,
@@ -121,6 +131,11 @@ function toProfileOutput(row: {
     heightCm: row.heightCm.toNumber(),
     packagingCost: row.packagingCost.toNumber(),
     isActive: row.isActive,
+    isVerified: row.isVerified,
+    innerLengthCm: row.innerLengthCm ? row.innerLengthCm.toNumber() : null,
+    innerWidthCm: row.innerWidthCm ? row.innerWidthCm.toNumber() : null,
+    innerHeightCm: row.innerHeightCm ? row.innerHeightCm.toNumber() : null,
+    maxContentsWeightKg: row.maxContentsWeightKg ? row.maxContentsWeightKg.toNumber() : null,
   };
 }
 
@@ -187,6 +202,28 @@ function parsePackagingProfileMeasurements(input: Record<string, unknown>) {
   return out as { packagingWeightKg: number; lengthCm: number; widthCm: number; heightCm: number };
 }
 
+// Inside size and weight limit are optional (needed only for mixed or
+// multiple-item orders) but come as a complete set.
+function parseCapacity(input: Record<string, unknown>) {
+  const read = (key: string, label: string, min: number, max: number) => {
+    const raw = input[key];
+    if (raw === undefined || raw === null || raw === "") return null;
+    const value = typeof raw === "number" ? raw : Number(raw);
+    if (!Number.isFinite(value) || value < min || value > max) throw new CourierSettingsError(`${label} must be between ${min} and ${max}.`);
+    return new Prisma.Decimal(value);
+  };
+  const inner = [read("innerLengthCm", "Inside length (cm)", 1, 200), read("innerWidthCm", "Inside width (cm)", 1, 200), read("innerHeightCm", "Inside height (cm)", 0.1, 200)];
+  const filled = inner.filter(Boolean).length;
+  if (filled !== 0 && filled !== 3) throw new CourierSettingsError("Enter all three inside measurements, or none.");
+  return {
+    innerLengthCm: inner[0],
+    innerWidthCm: inner[1],
+    innerHeightCm: inner[2],
+    maxContentsWeightKg: read("maxContentsWeightKg", "Maximum contents weight (kg)", 0.01, 50),
+    isVerified: input.isVerified === true,
+  };
+}
+
 function parsePackagingCost(raw: unknown): Prisma.Decimal {
   if (raw === undefined || raw === null || raw === "") return new Prisma.Decimal(0);
   const value = typeof raw === "number" ? raw : Number(raw);
@@ -208,7 +245,7 @@ export async function createPackagingProfile(input: Record<string, unknown>): Pr
   const parcel = parsePackagingProfileMeasurements(input);
   try {
     const row = await prisma.packagingProfile.create({
-      data: { name, ...parcel, packagingCost: parsePackagingCost(input.packagingCost), isActive: input.isActive !== false },
+      data: { name, ...parcel, ...parseCapacity(input), packagingCost: parsePackagingCost(input.packagingCost), isActive: input.isActive !== false },
     });
     return toProfileOutput(row);
   } catch (error) {
@@ -227,7 +264,7 @@ export async function updatePackagingProfile(id: string, input: Record<string, u
   try {
     const row = await prisma.packagingProfile.update({
       where: { id },
-      data: { name, ...parcel, packagingCost: parsePackagingCost(input.packagingCost), isActive: input.isActive !== false },
+      data: { name, ...parcel, ...parseCapacity(input), packagingCost: parsePackagingCost(input.packagingCost), isActive: input.isActive !== false },
     });
     return toProfileOutput(row);
   } catch (error) {
@@ -245,6 +282,9 @@ export type CourierEventType =
   | "PARCEL_RECORDED"
   | "PACKED"
   | "QUOTE_REQUESTED"
+  | "QUOTE_SKIPPED"
+  | "PACKAGING_ASSIGNED"
+  | "PACKAGING_NEEDS_STAFF"
   | "BOOKING_APPROVED"
   | "BOOKED"
   | "BOOKING_FAILED"

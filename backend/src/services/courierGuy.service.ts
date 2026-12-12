@@ -23,7 +23,7 @@
 // with the real account before the related flag is switched on. Response
 // parsing is defensive throughout and fails safe, never guessing.
 
-import { DeliveryMethod, FulfilmentStatus, OrderStatus, PaymentStatus, Prisma, ProductType } from "@prisma/client";
+import { DeliveryMethod, FulfilmentStatus, OrderStatus, PaymentMethod, PaymentStatus, Prisma, ProductType } from "@prisma/client";
 import { courierGuyConfig } from "../config/courierGuy.js";
 import { isProduction } from "../config/env.js";
 import { prisma } from "../config/prisma.js";
@@ -107,6 +107,8 @@ const courierOrderSelect = {
   customerPhone: true,
   status: true,
   paymentStatus: true,
+  paymentMethod: true,
+  total: true,
   fulfilmentStatus: true,
   deliveryMethod: true,
   deliveryFee: true,
@@ -131,6 +133,7 @@ const courierOrderSelect = {
       parcelLengthCm: true,
       parcelWidthCm: true,
       parcelHeightCm: true,
+      parcelMeasurementsVerified: true,
       packedAt: true,
       bookingInFlightAt: true,
       bookingOutcomeUncertain: true,
@@ -389,6 +392,43 @@ function parseDeclaredValue(raw: unknown): number | undefined {
   return value;
 }
 
+// Keeps the latest quote on the order so staff see prices without asking
+// again. Display only: booking always re-quotes on the server.
+async function storeQuote(orderId: string, result: QuoteResult): Promise<void> {
+  const options = result.options.map(({ rawProvider: _raw, ...option }) => option);
+  await prisma.shipping.update({
+    where: { orderId },
+    data: { courierQuoteOptions: options as unknown as Prisma.InputJsonValue, courierQuotedAt: new Date() },
+  });
+}
+
+function courierConnectionReady(): boolean {
+  return courierGuyConfig.enabled && missingConnectionConfig().length === 0;
+}
+
+// Milestone 206.1: fetches and stores a quote once the parcel is known,
+// when the connection is configured. Read-only towards Courier Guy (no
+// booking, no charge). Never throws.
+export async function autoQuoteForOrder(orderNumber: string): Promise<void> {
+  if (!courierConnectionReady()) return;
+  try {
+    const order = await loadCourierOrder(orderNumber);
+    if (!order || order.deliveryMethod === DeliveryMethod.COLLECTION || isDigitalOnlyOrder(order.items)) return;
+    const parcel = storedParcel(order);
+    if (!parcel || !order.shipping?.parcelMeasurementsVerified) return;
+    if (order.shipping.courierShipmentId || order.shipping.courierBookedAt) return;
+    if (order.deliveryMethod === DeliveryMethod.COURIER_LOCKER && !order.lockerPickupPointId) {
+      await recordCourierEvent({ orderId: order.id, type: "QUOTE_SKIPPED", source: "SYSTEM", message: "Quote waits until the customer's locker is chosen." });
+      return;
+    }
+    const result = await requestRates(order, parcel);
+    await storeQuote(order.id, result);
+    await recordCourierEvent({ orderId: order.id, type: "QUOTE_REQUESTED", source: "SYSTEM", message: `Quote fetched automatically: ${result.options.length} option(s).` });
+  } catch (error) {
+    console.warn(`[courier-guy] automatic quote failed for order=${orderNumber}: ${error instanceof Error ? error.message : "unknown error"}`);
+  }
+}
+
 export async function getCourierQuote(orderNumber: string, input: GetCourierQuoteInput = {}): Promise<QuoteResult> {
   if (!courierGuyConfig.enabled) {
     throw new CourierQuoteError("Courier quote is not enabled yet.", 503);
@@ -413,6 +453,7 @@ export async function getCourierQuote(orderNumber: string, input: GetCourierQuot
   }
 
   const result = await requestRates(order, parcel, parseDeclaredValue(input.declaredValue));
+  await storeQuote(order.id, result);
   const settings = await getCourierSettings();
   void recordCourierEvent({
     orderId: order.id,
@@ -425,15 +466,30 @@ export async function getCourierQuote(orderNumber: string, input: GetCourierQuot
 
 // --- Booking rules (pure, unit-tested) --------------------------------------------
 
+// A positive-total order counts as paid only once its payment is PAID. A
+// zero-total order counts only when the server itself created it as a
+// fully discounted order (paymentMethod MANUAL and PAID), so an unpaid
+// order can never slip through by looking "free".
+export function isPaidForFulfilment(order: { paymentStatus: PaymentStatus; paymentMethod: PaymentMethod; total: number }): boolean {
+  if (order.paymentStatus !== PaymentStatus.PAID) return false;
+  if (order.total > 0) return true;
+  return order.paymentMethod === PaymentMethod.MANUAL;
+}
+
 export interface BookabilityState {
   orderStatus: OrderStatus;
   paymentStatus: PaymentStatus;
+  paymentMethod: PaymentMethod;
+  total: number;
   deliveryMethod: DeliveryMethod;
   digitalOnly: boolean;
   hasBooking: boolean;
   outcomeUncertain: boolean;
   inFlightAt: Date | null;
   parcelRecorded: boolean;
+  // Measurements come from verified product and packaging data, or were
+  // confirmed by staff. Unverified estimates can never be booked.
+  parcelVerified: boolean;
   packed: boolean;
   lockerChosen: boolean;
   preorderHoldUntil: Date | null;
@@ -455,7 +511,7 @@ export function bookingBlockReason(state: BookabilityState, now: Date = new Date
   if (state.digitalOnly) {
     return { message: "Digital-only orders have nothing to deliver.", statusCode: 400, code: "DIGITAL_ONLY" };
   }
-  if (state.paymentStatus !== PaymentStatus.PAID) {
+  if (!isPaidForFulfilment({ paymentStatus: state.paymentStatus, paymentMethod: state.paymentMethod, total: state.total })) {
     return { message: "Only paid orders can be booked with a courier.", statusCode: 400, code: "NOT_PAID" };
   }
   if (state.hasBooking) {
@@ -481,6 +537,9 @@ export function bookingBlockReason(state: BookabilityState, now: Date = new Date
   if (!state.parcelRecorded || !state.packed) {
     return { message: "Record the real parcel weight and size and confirm the order is packed before booking.", statusCode: 400, code: "NOT_PACKED" };
   }
+  if (!state.parcelVerified) {
+    return { message: "The parcel measurements are not verified. Confirm the packed weight and size before booking.", statusCode: 400, code: "PARCEL_UNVERIFIED" };
+  }
   if (state.deliveryMethod === DeliveryMethod.COURIER_LOCKER && !state.lockerChosen) {
     return { message: "Choose the customer's Courier Guy locker for this order before booking.", statusCode: 400, code: "NO_LOCKER" };
   }
@@ -499,12 +558,15 @@ function bookabilityStateFor(order: CourierOrder): BookabilityState {
   return {
     orderStatus: order.status,
     paymentStatus: order.paymentStatus,
+    paymentMethod: order.paymentMethod,
+    total: order.total.toNumber(),
     deliveryMethod: order.deliveryMethod,
     digitalOnly: isDigitalOnlyOrder(order.items),
     hasBooking: Boolean(s && (s.trackingNumber || s.courierShipmentId || s.courierBookedAt)),
     outcomeUncertain: Boolean(s?.bookingOutcomeUncertain),
     inFlightAt: s?.bookingInFlightAt ?? null,
     parcelRecorded: storedParcel(order) !== null,
+    parcelVerified: Boolean(s?.parcelMeasurementsVerified),
     packed: Boolean(s?.packedAt),
     lockerChosen: Boolean(order.lockerPickupPointId),
     preorderHoldUntil: order.latestPreorderReleaseAt,
@@ -1109,38 +1171,6 @@ export async function searchCourierLockers(rawQuery: unknown): Promise<LockerOpt
     throw new CourierLockerError("Locker search is temporarily unavailable.", 502);
   }
   return mapLockerResponse(json);
-}
-
-// --- After verified payment -------------------------------------------------------------
-
-// Called once per order when payment becomes PAID (PayFast ITN or an
-// admin's manual bank-transfer confirmation). It only prepares: it
-// records what happens next. It never books a courier.
-export async function prepareFulfilmentForPaidOrder(orderNumber: string): Promise<void> {
-  try {
-    const order = await prisma.order.findUnique({
-      where: { orderNumber },
-      select: { id: true, paymentStatus: true, status: true, deliveryMethod: true, items: { select: { productType: true } } },
-    });
-    if (!order || order.paymentStatus !== PaymentStatus.PAID) return;
-    if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) return;
-    if (isDigitalOnlyOrder(order.items)) return;
-
-    const already = await prisma.courierEvent.findFirst({ where: { orderId: order.id, type: "PAYMENT_VERIFIED" }, select: { id: true } });
-    if (already) return;
-
-    await recordCourierEvent({
-      orderId: order.id,
-      type: "PAYMENT_VERIFIED",
-      source: "SYSTEM",
-      message:
-        order.deliveryMethod === DeliveryMethod.COLLECTION
-          ? "Payment verified. Prepare the order, then mark it ready for collection."
-          : "Payment verified. Pack the parcel, record its real weight and size, then approve the courier booking.",
-    });
-  } catch (error) {
-    console.warn(`[courier-guy] could not prepare fulfilment for order=${orderNumber}: ${error instanceof Error ? error.message : "unknown error"}`);
-  }
 }
 
 // Picks the first approved code (in priority order) present in the quote,

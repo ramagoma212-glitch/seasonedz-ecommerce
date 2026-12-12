@@ -49,7 +49,7 @@ import { prisma } from "../config/prisma.js";
 import type { SafeAdminProfile } from "./adminAuth.service.js";
 import { scheduleProductReviewRequestForDigitalOrder } from "./productReviewRequest.service.js";
 import { consumePreorderDiscountRedemption } from "./preorderDiscountRedemption.service.js";
-import { prepareFulfilmentForPaidOrder } from "./courierGuy.service.js";
+import { prepareFulfilmentForPaidOrder } from "./packaging.service.js";
 
 export class ManualPaymentConfirmationError extends Error {
   statusCode: number;

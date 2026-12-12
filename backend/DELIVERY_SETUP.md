@@ -478,3 +478,41 @@ Only after several manual bookings went smoothly:
    the first approved service within the cost limit. Anything above the
    limit, any missing service and every historical order still waits for a
    person.
+
+### Milestone 206.1: automatic packaging (what staff do, and what to set up once)
+
+Once set up, a normal paid order arrives with its packaging, packed weight
+and outside size already filled in (and a courier quote, once Courier Guy
+is connected). Staff only pack it, click **Confirm packed**, and approve
+the booking. Typing measurements is only needed for exceptions.
+
+How the site chooses:
+
+1. **One unit of one product (or one bundle):** uses that product's
+   default packaging. Packed weight = verified product weight (bundles: the
+   sum of their parts) + the packaging's empty weight. Size = the
+   packaging's outside size.
+2. **Several items or quantities:** picks the smallest *verified*
+   packaging whose inside size fits all items stacked flat and whose
+   maximum contents weight is not exceeded. This needs each item's size to
+   be verified.
+3. **Anything missing** (an unweighed product, an unverified size, no
+   verified packaging that fits): the order shows the reason and staff
+   weigh and measure that parcel by hand. Nothing is guessed.
+
+The measurements are saved on the order as a snapshot, so later changes to
+products or packaging never alter an existing shipment record.
+
+One-time setup:
+
+1. Admin, then Courier, then **Packaging profiles**: for each real box or
+   envelope enter its empty weight, outside size, inside size and the
+   most it can safely hold, then tick **Verified**. Unverified profiles are
+   never used automatically.
+2. Admin, then Courier, then **Product measurements**: choose each
+   product's (and each bundle's) **Default packaging for one unit**.
+3. Weigh the 60-colour marker set and the 12 rotating crayons, and measure
+   book thickness, then tick their sizes as verified. Until book thickness
+   is verified, orders with more than one book are measured by hand.
+4. For orders paid before this was set up, open the order and click
+   **Choose packaging again**.

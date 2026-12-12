@@ -8,7 +8,8 @@ import { prisma } from "../config/prisma.js";
 import * as notificationEngine from "./notificationEngine.service.js";
 import { renderCollectionReadyEmail } from "./email/emailTemplates.js";
 import { estimateOrderContents, type ContentsEstimate } from "./productMeasurements.service.js";
-import { autoBookAfterPacking, BOOKING_IN_FLIGHT_STALE_MS, isDigitalOnlyOrder, isLockerPickerAvailable } from "./courierGuy.service.js";
+import { applyAutomaticPackaging } from "./packaging.service.js";
+import { autoBookAfterPacking, autoQuoteForOrder, isPaidForFulfilment, BOOKING_IN_FLIGHT_STALE_MS, isDigitalOnlyOrder, isLockerPickerAvailable } from "./courierGuy.service.js";
 import {
   canApproveDispatch,
   getCourierSettings,
@@ -36,6 +37,8 @@ async function loadOrder(orderNumber: string) {
       orderNumber: true,
       status: true,
       paymentStatus: true,
+      paymentMethod: true,
+      total: true,
       deliveryMethod: true,
       collectionCity: true,
       customerEmail: true,
@@ -52,6 +55,8 @@ async function loadOrder(orderNumber: string) {
           bookingOutcomeUncertain: true,
           readyForCollectionAt: true,
           packedAt: true,
+          parcelWeightKg: true,
+          parcelMeasurementsVerified: true,
         },
       },
     },
@@ -78,9 +83,15 @@ export interface RecordParcelInput {
   confirmPacked?: unknown;
 }
 
-// Staff confirm the real packed parcel (weight and outside size), which
-// may start from the contents estimate plus a packaging profile, and
-// confirm it is packed. All four values are always required.
+function hasMeasurements(input: RecordParcelInput): boolean {
+  return [input.weightKg, input.lengthCm, input.widthCm, input.heightCm].some((v) => v !== undefined && v !== null && v !== "");
+}
+
+// Two ways to use this:
+// - Standard orders: packaging and measurements were filled in
+//   automatically at payment, so staff send only confirmPacked (one click).
+// - Exceptions: staff send all four measurements (and optionally the
+//   packaging used). Those become the order's staff-confirmed parcel.
 export async function recordParcelAndPacking(orderNumber: string, input: RecordParcelInput, actor: CourierEventActor) {
   const order = await loadOrder(orderNumber);
   assertActive(order);
@@ -95,11 +106,32 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
     throw new FulfilmentError("A booking attempt for this order is in progress or unresolved. Reconcile it first.", 409);
   }
 
-  // The profile only identifies the packaging (and its cost). The final
-  // weight and size are always the values staff confirm for this parcel.
-  let profile: { id: string; packagingCost: Prisma.Decimal } | null = null;
+  const confirmPacked = input.confirmPacked === true;
+  const now = new Date();
+  const packedData = confirmPacked ? { packedAt: now, packedByAdminUserId: actor.adminUserId, status: FulfilmentStatus.PACKING } : {};
+  const orderPacked =
+    confirmPacked && order.fulfilmentStatus === FulfilmentStatus.NOT_STARTED
+      ? [prisma.order.update({ where: { id: order.id }, data: { fulfilmentStatus: FulfilmentStatus.PACKING } })]
+      : [];
+
+  if (!hasMeasurements(input)) {
+    if (!confirmPacked) throw new FulfilmentError("Enter the packed weight and outside size, or confirm the order is packed.", 400);
+    const s = order.shipping!;
+    if (!s.parcelWeightKg || !s.parcelMeasurementsVerified) {
+      throw new FulfilmentError("This order has no verified parcel measurements yet. Weigh and measure the parcel and enter them.", 400);
+    }
+    await prisma.$transaction([prisma.shipping.update({ where: { orderId: order.id }, data: packedData }), ...orderPacked]);
+    await recordCourierEvent({ orderId: order.id, type: "PACKED", source: "ADMIN", message: "Order confirmed packed using the automatically chosen packaging and measurements.", actor });
+    void autoBookAfterPacking(order.orderNumber).catch(() => {});
+    return { orderNumber: order.orderNumber, parcel: null, packed: true };
+  }
+
+  let profile: { id: string; name: string; packagingCost: Prisma.Decimal; packagingWeightKg: Prisma.Decimal } | null = null;
   if (typeof input.packagingProfileId === "string" && input.packagingProfileId) {
-    profile = await prisma.packagingProfile.findFirst({ where: { id: input.packagingProfileId, isActive: true }, select: { id: true, packagingCost: true } });
+    profile = await prisma.packagingProfile.findFirst({
+      where: { id: input.packagingProfileId, isActive: true },
+      select: { id: true, name: true, packagingCost: true, packagingWeightKg: true },
+    });
     if (!profile) throw new FulfilmentError("That packaging profile was not found or is inactive.", 400);
   }
 
@@ -107,8 +139,6 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
     { weightKg: input.weightKg, lengthCm: input.lengthCm, widthCm: input.widthCm, heightCm: input.heightCm },
     FulfilmentError
   );
-  const confirmPacked = input.confirmPacked === true;
-  const now = new Date();
 
   await prisma.$transaction([
     prisma.shipping.update({
@@ -120,21 +150,38 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
         parcelHeightCm: new Prisma.Decimal(parcel.heightCm),
         packagingProfileId: profile?.id ?? null,
         packagingCost: profile ? profile.packagingCost : null,
-        ...(confirmPacked ? { packedAt: now, packedByAdminUserId: actor.adminUserId, status: FulfilmentStatus.PACKING } : {}),
+        // Measured by a person: staff-confirmed, so bookable once packed.
+        parcelSource: "MANUAL",
+        parcelMeasurementsVerified: true,
+        packagingProfileName: profile?.name ?? null,
+        packagingWeightKgSnapshot: profile ? profile.packagingWeightKg : null,
+        ...packedData,
       },
     }),
-    ...(confirmPacked && order.fulfilmentStatus === FulfilmentStatus.NOT_STARTED
-      ? [prisma.order.update({ where: { id: order.id }, data: { fulfilmentStatus: FulfilmentStatus.PACKING } })]
-      : []),
+    ...orderPacked,
   ]);
 
   const summary = `${parcel.weightKg} kg, ${parcel.lengthCm} x ${parcel.widthCm} x ${parcel.heightCm} cm`;
-  await recordCourierEvent({ orderId: order.id, type: "PARCEL_RECORDED", source: "ADMIN", message: `Parcel recorded: ${summary}.`, actor });
+  await recordCourierEvent({ orderId: order.id, type: "PARCEL_RECORDED", source: "ADMIN", message: `Parcel measured by staff: ${summary}.`, actor });
   if (confirmPacked) {
     await recordCourierEvent({ orderId: order.id, type: "PACKED", source: "ADMIN", message: "Order confirmed packed and ready for dispatch approval.", actor });
     void autoBookAfterPacking(order.orderNumber).catch(() => {});
   }
+  void autoQuoteForOrder(order.orderNumber).catch(() => {});
   return { orderNumber: order.orderNumber, parcel, packed: confirmPacked };
+}
+
+// Staff can ask for packaging to be chosen again, for example after
+// saving new verified packaging profiles. Never overrides a packed,
+// booked or staff-measured parcel.
+export async function recalculatePackaging(orderNumber: string, actor: CourierEventActor) {
+  const order = await loadOrder(orderNumber);
+  assertActive(order);
+  const outcome = await applyAutomaticPackaging(orderNumber);
+  if (!outcome.applied) {
+    await recordCourierEvent({ orderId: order.id, type: "PACKAGING_NEEDS_STAFF", source: "ADMIN", message: `Recalculation by staff: ${outcome.reason}`, actor });
+  }
+  return outcome;
 }
 
 // --- Locker (admin side) ------------------------------------------------------
@@ -186,7 +233,9 @@ export async function markReadyForCollection(orderNumber: string, actor: Courier
   const order = await loadOrder(orderNumber);
   assertActive(order);
   if (order.deliveryMethod !== DeliveryMethod.COLLECTION) throw new FulfilmentError("Only customer collection orders can be marked ready for collection.", 400);
-  if (order.paymentStatus !== PaymentStatus.PAID) throw new FulfilmentError("Only paid orders can be marked ready for collection.", 400);
+  if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber() })) {
+    throw new FulfilmentError("Only paid orders can be marked ready for collection.", 400);
+  }
   if (order.shipping!.readyForCollectionAt) throw new FulfilmentError("This order is already marked ready for collection.", 409);
 
   const claim = await prisma.shipping.updateMany({
@@ -341,6 +390,15 @@ export async function countFulfilmentViews(): Promise<Record<FulfilmentView, num
 
 export interface FulfilmentDetail {
   parcel: { weightKg: number; lengthCm: number; widthCm: number; heightCm: number } | null;
+  // How the parcel was measured (snapshot, never recomputed later).
+  parcelSource: string | null;
+  parcelMeasurementsVerified: boolean;
+  packagingProfileName: string | null;
+  packagingWeightKg: number | null;
+  contentsWeightGrams: number | null;
+  autoPackagingNote: string | null;
+  quote: { options: unknown[]; quotedAt: Date } | null;
+  zeroTotal: boolean;
   packagingProfileId: string | null;
   packagingCost: number | null;
   packedAt: Date | null;
@@ -391,6 +449,9 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
     select: {
       id: true,
       deliveryFee: true,
+      total: true,
+      paymentMethod: true,
+      paymentStatus: true,
       lockerPickupPointId: true,
       lockerPickupPointProvider: true,
       lockerPickupPointName: true,
@@ -410,6 +471,14 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
           dispatchApprovedAt: true,
           bookingInFlightAt: true,
           bookingOutcomeUncertain: true,
+          parcelSource: true,
+          parcelMeasurementsVerified: true,
+          packagingProfileName: true,
+          packagingWeightKgSnapshot: true,
+          contentsWeightGrams: true,
+          autoPackagingNote: true,
+          courierQuoteOptions: true,
+          courierQuotedAt: true,
         },
       },
     },
@@ -422,6 +491,14 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
     parcel: parcelComplete
       ? { weightKg: s.parcelWeightKg!.toNumber(), lengthCm: s.parcelLengthCm!.toNumber(), widthCm: s.parcelWidthCm!.toNumber(), heightCm: s.parcelHeightCm!.toNumber() }
       : null,
+    parcelSource: s.parcelSource,
+    parcelMeasurementsVerified: s.parcelMeasurementsVerified,
+    packagingProfileName: s.packagingProfileName,
+    packagingWeightKg: num(s.packagingWeightKgSnapshot),
+    contentsWeightGrams: s.contentsWeightGrams,
+    autoPackagingNote: s.autoPackagingNote,
+    quote: s.courierQuotedAt && Array.isArray(s.courierQuoteOptions) ? { options: s.courierQuoteOptions as unknown[], quotedAt: s.courierQuotedAt } : null,
+    zeroTotal: order.total.toNumber() === 0 && order.paymentMethod === "MANUAL" && order.paymentStatus === PaymentStatus.PAID,
     packagingProfileId: s.packagingProfileId,
     packagingCost: num(s.packagingCost),
     packedAt: s.packedAt,

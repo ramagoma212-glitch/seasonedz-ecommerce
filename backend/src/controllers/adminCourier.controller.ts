@@ -19,6 +19,7 @@ import {
   getCourierCostReport,
   getCourierIntegrationStatus,
   markReadyForCollection,
+  recalculatePackaging,
   recordParcelAndPacking,
   reconcileUncertainBooking,
   setOrderLocker,
@@ -238,4 +239,11 @@ export const updateVariantMeasurementsHandler = handler(async (req, res, actor) 
   if (!id) return;
   const measurements = await updateVariantMeasurements(id, body(req));
   sendSuccess(res, { message: "Variant measurements saved.", data: { measurements } });
+});
+
+export const recalculatePackagingHandler = handler(async (req, res, actor) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const outcome = await recalculatePackaging(orderNumber, actor);
+  sendSuccess(res, { message: outcome.applied ? "Packaging chosen automatically." : outcome.reason, data: { applied: outcome.applied } });
 });

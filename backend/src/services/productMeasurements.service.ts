@@ -150,6 +150,7 @@ export async function estimateOrderContents(orderId: string): Promise<ContentsEs
 // --- Admin: list and edit measurements ------------------------------------------
 
 export interface MeasurementFields {
+  defaultPackagingProfileId: string | null;
   shippingWeightGrams: number | null;
   shippingWeightVerified: boolean;
   shippingLengthCm: number | null;
@@ -168,6 +169,7 @@ export interface ProductMeasurementRow extends MeasurementFields {
 }
 
 const fieldSelect = {
+  defaultPackagingProfileId: true,
   shippingWeightGrams: true,
   shippingWeightVerified: true,
   shippingLengthCm: true,
@@ -179,6 +181,7 @@ const fieldSelect = {
 const dec = (value: Prisma.Decimal | null) => (value ? value.toNumber() : null);
 
 function toFields(row: {
+  defaultPackagingProfileId: string | null;
   shippingWeightGrams: number | null;
   shippingWeightVerified: boolean;
   shippingLengthCm: Prisma.Decimal | null;
@@ -187,6 +190,7 @@ function toFields(row: {
   shippingDimensionsVerified: boolean;
 }): MeasurementFields {
   return {
+    defaultPackagingProfileId: row.defaultPackagingProfileId,
     shippingWeightGrams: row.shippingWeightGrams,
     shippingWeightVerified: row.shippingWeightVerified,
     shippingLengthCm: dec(row.shippingLengthCm),
@@ -275,15 +279,25 @@ export function parseMeasurementInput(input: Record<string, unknown>) {
   };
 }
 
+async function parseDefaultProfile(input: Record<string, unknown>): Promise<{ defaultPackagingProfileId?: string | null }> {
+  if (!("defaultPackagingProfileId" in input)) return {};
+  const raw = input.defaultPackagingProfileId;
+  if (raw === null || raw === "" || raw === undefined) return { defaultPackagingProfileId: null };
+  if (typeof raw !== "string") throw new ProductMeasurementError("Default packaging must be a packaging profile.");
+  const exists = await prisma.packagingProfile.findUnique({ where: { id: raw }, select: { id: true } });
+  if (!exists) throw new ProductMeasurementError("That packaging profile does not exist.");
+  return { defaultPackagingProfileId: raw };
+}
+
 export async function updateProductMeasurements(productId: string, input: Record<string, unknown>): Promise<MeasurementFields> {
-  const data = parseMeasurementInput(input);
+  const data = { ...parseMeasurementInput(input), ...(await parseDefaultProfile(input)) };
   const existing = await prisma.product.findUnique({ where: { id: productId }, select: { id: true } });
   if (!existing) throw new ProductMeasurementError("Product not found.", 404);
   return toFields(await prisma.product.update({ where: { id: productId }, data, select: fieldSelect }));
 }
 
 export async function updateVariantMeasurements(variantId: string, input: Record<string, unknown>): Promise<MeasurementFields> {
-  const data = parseMeasurementInput(input);
+  const data = { ...parseMeasurementInput(input), ...(await parseDefaultProfile(input)) };
   const existing = await prisma.productVariant.findUnique({ where: { id: variantId }, select: { id: true } });
   if (!existing) throw new ProductMeasurementError("Variant not found.", 404);
   return toFields(await prisma.productVariant.update({ where: { id: variantId }, data, select: fieldSelect }));

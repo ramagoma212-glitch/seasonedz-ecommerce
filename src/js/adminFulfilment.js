@@ -140,6 +140,7 @@ function setupCourierSettingsForms() {
         shippingHeightCm: data.get("shippingHeightCm") || null,
         shippingWeightVerified: data.get("shippingWeightVerified") === "on",
         shippingDimensionsVerified: data.get("shippingDimensionsVerified") === "on",
+        defaultPackagingProfileId: data.get("defaultPackagingProfileId") || null,
       };
       submitSettingsForm(form, "[data-admin-measurement-banner]", async () => {
         await api.updateProductMeasurements(form.dataset.kind, form.dataset.id, payload);
@@ -157,6 +158,11 @@ function setupCourierSettingsForms() {
         widthCm: data.get("widthCm"),
         heightCm: data.get("heightCm"),
         packagingCost: data.get("packagingCost") || 0,
+        innerLengthCm: data.get("innerLengthCm") || null,
+        innerWidthCm: data.get("innerWidthCm") || null,
+        innerHeightCm: data.get("innerHeightCm") || null,
+        maxContentsWeightKg: data.get("maxContentsWeightKg") || null,
+        isVerified: data.get("isVerified") === "on",
         isActive: data.get("isActive") === "on",
       };
       const id = form.dataset.profileId;
@@ -259,6 +265,22 @@ export function setupAdminFulfilment() {
     if (!panel) return;
     const orderNumber = panel.dataset.fulfilmentOrder;
     const action = button.dataset.action;
+
+    if (action === "fulfilment-confirm-packed") {
+      run(button, panel, async () => {
+        await api.recordParcel(orderNumber, { confirmPacked: true });
+        done("Order confirmed packed.");
+      });
+      return;
+    }
+
+    if (action === "fulfilment-recalculate") {
+      run(button, panel, async () => {
+        const response = await api.recalculatePackaging(orderNumber);
+        done(response.message || "Packaging checked again.");
+      });
+      return;
+    }
 
     if (action === "fulfilment-use-estimate") {
       const form = panel.querySelector("[data-fulfilment-parcel-form]");

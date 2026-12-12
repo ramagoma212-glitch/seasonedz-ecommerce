@@ -96,6 +96,14 @@ function renderProfileRow(profile) {
         <div class="form-field"><label class="form-field__label">Outside height (cm)</label><input type="number" name="heightCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.heightCm ?? ""}" required /></div>
         <div class="form-field"><label class="form-field__label">Packaging cost (R)</label><input type="number" name="packagingCost" class="form-field__input" min="0" max="1000" step="0.01" inputmode="decimal" value="${profile?.packagingCost ?? ""}" /></div>
       </div>
+      <p class="admin-product-form__hint">For orders with several items, also give the inside size and the most it can safely hold:</p>
+      <div class="admin-packaging-profile__fields">
+        <div class="form-field"><label class="form-field__label">Inside length (cm)</label><input type="number" name="innerLengthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerLengthCm ?? ""}" /></div>
+        <div class="form-field"><label class="form-field__label">Inside width (cm)</label><input type="number" name="innerWidthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerWidthCm ?? ""}" /></div>
+        <div class="form-field"><label class="form-field__label">Inside height (cm)</label><input type="number" name="innerHeightCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerHeightCm ?? ""}" /></div>
+        <div class="form-field"><label class="form-field__label">Max contents weight (kg)</label><input type="number" name="maxContentsWeightKg" class="form-field__input" min="0.01" max="50" step="0.01" inputmode="decimal" value="${profile?.maxContentsWeightKg ?? ""}" /></div>
+      </div>
+      <label class="admin-fulfilment__check"><input type="checkbox" name="isVerified" ${profile?.isVerified ? "checked" : ""} /> Verified: weighed and measured from the real packaging (only verified profiles are used automatically)</label>
       <label class="admin-fulfilment__check"><input type="checkbox" name="isActive" ${profile === null || profile.isActive ? "checked" : ""} /> Active</label>
       <div class="form-banner form-banner--error" data-admin-packaging-profile-banner hidden></div>
       <button type="submit" class="btn btn--secondary btn--sm">${profile ? "Save profile" : "Add profile"}</button>

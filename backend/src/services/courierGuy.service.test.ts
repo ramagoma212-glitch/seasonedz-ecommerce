@@ -17,11 +17,11 @@ import {
   bookingBlockReason,
   costLimitDecision,
   getCourierQuote,
+  isPaidForFulfilment,
   isSignificantCostDifference,
   mapBookingResponse,
   mapLockerResponse,
   parseWaybillResponse,
-  prepareFulfilmentForPaidOrder,
   searchCourierLockers,
   type BookabilityState,
 } from "./courierGuy.service.js";
@@ -67,12 +67,15 @@ function baseState(overrides: Partial<BookabilityState> = {}): BookabilityState 
   return {
     orderStatus: "CONFIRMED",
     paymentStatus: "PAID",
+    paymentMethod: "PAYFAST",
+    total: 190,
     deliveryMethod: "COURIER_DOOR",
     digitalOnly: false,
     hasBooking: false,
     outcomeUncertain: false,
     inFlightAt: null,
     parcelRecorded: true,
+    parcelVerified: true,
     packed: true,
     lockerChosen: false,
     preorderHoldUntil: null,
@@ -91,6 +94,8 @@ function orderRow(overrides: Record<string, unknown> = {}, shippingOverrides: Re
     customerPhone: "0821234567",
     status: "CONFIRMED",
     paymentStatus: "PAID",
+    paymentMethod: "PAYFAST",
+    total: new Prisma.Decimal(190),
     fulfilmentStatus: "PACKING",
     deliveryMethod: "COURIER_DOOR",
     deliveryFee: new Prisma.Decimal(90),
@@ -114,6 +119,7 @@ function orderRow(overrides: Record<string, unknown> = {}, shippingOverrides: Re
       parcelLengthCm: new Prisma.Decimal(32),
       parcelWidthCm: new Prisma.Decimal(24),
       parcelHeightCm: new Prisma.Decimal(4),
+      parcelMeasurementsVerified: true,
       packedAt: new Date("2027-01-05T12:00:00Z"),
       bookingInFlightAt: null,
       bookingOutcomeUncertain: false,
@@ -195,6 +201,20 @@ test("cancelled, digital-only, already booked and unpacked orders are blocked", 
   assert.equal(bookingBlockReason(baseState({ hasBooking: true }))?.code, "ALREADY_BOOKED");
   assert.equal(bookingBlockReason(baseState({ packed: false }))?.code, "NOT_PACKED");
   assert.equal(bookingBlockReason(baseState({ parcelRecorded: false }))?.code, "NOT_PACKED");
+});
+
+test("unverified parcel measurements can never be booked", () => {
+  assert.equal(bookingBlockReason(baseState({ parcelVerified: false }))?.code, "PARCEL_UNVERIFIED");
+});
+
+test("zero-total orders count as paid only when the server marked them fully discounted", () => {
+  assert.equal(isPaidForFulfilment({ paymentStatus: "PAID", paymentMethod: "MANUAL", total: 0 }), true);
+  assert.equal(isPaidForFulfilment({ paymentStatus: "PAID", paymentMethod: "PAYFAST", total: 0 }), false);
+  assert.equal(isPaidForFulfilment({ paymentStatus: "PENDING", paymentMethod: "MANUAL", total: 0 }), false);
+  assert.equal(isPaidForFulfilment({ paymentStatus: "PENDING", paymentMethod: "BANK_TRANSFER", total: 190 }), false);
+  assert.equal(isPaidForFulfilment({ paymentStatus: "PAID", paymentMethod: "BANK_TRANSFER", total: 190 }), true);
+  assert.equal(bookingBlockReason(baseState({ paymentStatus: "PAID", paymentMethod: "MANUAL", total: 0 })), null);
+  assert.equal(bookingBlockReason(baseState({ paymentStatus: "PENDING", paymentMethod: "BANK_TRANSFER", total: 190 }))?.code, "NOT_PAID");
 });
 
 test("a locker order needs a chosen locker", () => {
@@ -424,24 +444,6 @@ test("a locker order is booked to its chosen locker, without a home address", as
 });
 
 // --- After payment, automatic booking, lockers -----------------------------------------
-
-test("verified payment prepares fulfilment once and never books", async () => {
-  enableCourier({ autoBookingEnabled: true });
-  const db = fakeDb();
-  const calls = fakeFetch({});
-  await prepareFulfilmentForPaidOrder("SG-2026-TEST");
-  assert.deepEqual(db.events.map((e) => e.type), ["PAYMENT_VERIFIED"]);
-  assert.equal(calls.length, 0);
-});
-
-test("preparation skips unpaid and digital-only orders", async () => {
-  for (const order of [orderRow({ paymentStatus: "PENDING" }), orderRow({ items: [{ productType: "DIGITAL" }] })]) {
-    const db = fakeDb({ order });
-    await prepareFulfilmentForPaidOrder("SG-2026-TEST");
-    assert.equal(db.events.length, 0);
-    while (restores.length) restores.pop()!();
-  }
-});
 
 test("automatic booking never touches historical orders", async () => {
   enableCourier({ autoBookingEnabled: true });

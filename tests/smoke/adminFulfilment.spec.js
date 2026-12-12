@@ -14,6 +14,14 @@ function mockAdminAuth(page) {
 function fulfilment(overrides = {}) {
   return {
     parcel: null,
+    parcelSource: null,
+    parcelMeasurementsVerified: false,
+    packagingProfileName: null,
+    packagingWeightKg: null,
+    contentsWeightGrams: null,
+    autoPackagingNote: null,
+    quote: null,
+    zeroTotal: false,
     packagingProfileId: null,
     packagingCost: null,
     packedAt: null,
@@ -105,6 +113,60 @@ async function openOrder(page, orderData, { profiles = [] } = {}) {
 }
 
 test.describe("Admin fulfilment panel", () => {
+  test("standard order: packaging and measurements are already filled in; packing is one click", async ({ page }) => {
+    const calls = await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          parcel: { weightKg: 0.168, lengthCm: 32, widthCm: 24, heightCm: 4 },
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          packagingProfileName: "A4 mailer",
+          packagingWeightKg: 0.06,
+          contentsWeightGrams: 108,
+          autoPackagingNote: "Standard packaging for ABC Colouring Book.",
+        }),
+      })
+    );
+    await expect(page.locator(".admin-fulfilment__parcel")).toContainText("Chosen automatically (standard packaging for this product)");
+    await expect(page.locator(".admin-fulfilment__parcel")).toContainText("A4 mailer");
+    await expect(page.locator(".admin-fulfilment__parcel")).toContainText("0.168 kg");
+    await expect(page.locator(".admin-fulfilment__parcel")).toContainText("108 g + packaging 0.06 kg");
+    await expect(page.locator("#fulfilmentWeight")).toBeHidden();
+    await page.locator('[data-action="fulfilment-confirm-packed"]').click();
+    await expect.poll(() => calls.parcel.length).toBe(1);
+    expect(calls.parcel[0]).toEqual({ confirmPacked: true });
+  });
+
+  test("exceptional order: the reason is shown, measurements are entered by hand, packaging can be chosen again", async ({ page }) => {
+    const calls = await openOrder(page, order({ fulfilment: fulfilment({ autoPackagingNote: "12 Colour Rotating Wax Crayons has no verified weight, so the parcel must be weighed and entered by hand." }) }));
+    await expect(page.locator(".admin-fulfilment__warning").first()).toContainText("has no verified weight");
+    await expect(page.locator("#fulfilmentWeight")).toBeVisible();
+    await page.route(`**/api/admin/orders/${"SG-2026-FUL1"}/fulfilment/auto-packaging`, (route) => {
+      calls.recalc = (calls.recalc || 0) + 1;
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ applied: false }, "Still needs staff.") });
+    });
+    await page.locator('[data-action="fulfilment-recalculate"]').click();
+    await expect.poll(() => calls.recalc).toBe(1);
+  });
+
+  test("a quote fetched automatically is shown without clicking", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          parcel: { weightKg: 0.168, lengthCm: 32, widthCm: 24, heightCm: 4 },
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          packedAt: "2026-12-13T09:00:00.000Z",
+          quote: { options: [{ serviceName: "Economy", serviceLevelCode: "ECO", serviceLevelId: "7", price: 95 }], quotedAt: "2026-12-13T08:02:00.000Z" },
+        }),
+      })
+    );
+    await expect(page.locator('input[name="fulfilmentService"]')).toHaveCount(1);
+    await expect(page.locator('[data-action="fulfilment-quote"]')).toHaveText("Refresh quote");
+  });
+
   test("awaiting packing: parcel fields start empty (no 0.3 kg default) and save the real values", async ({ page }) => {
     const calls = await openOrder(page, order());
     await expect(page.locator(".admin-fulfilment__stage")).toContainText("Awaiting packing");
@@ -276,12 +338,15 @@ test.describe("Admin fulfilment panel", () => {
 test.describe("Admin order views, Courier Settings and Courier Costs", () => {
   test("Product measurements flags missing weights and shows bundles from their parts", async ({ page }) => {
     await mockAdminAuth(page);
+    await page.route("**/api/admin/courier/packaging-profiles", (route) =>
+      route.fulfill({ status: 200, contentType: "application/json", body: envelope({ profiles: [{ id: "mailer", name: "A4 mailer", packagingWeightKg: 0.06, lengthCm: 32, widthCm: 24, heightCm: 4, packagingCost: 6, isActive: true, isVerified: true }, { id: "draft", name: "Draft box", packagingWeightKg: 0.1, lengthCm: 40, widthCm: 30, heightCm: 10, packagingCost: 5, isActive: true, isVerified: false }] }) })
+    );
     const saved = [];
     await page.route("**/api/admin/courier/product-measurements/**", (route) => {
       saved.push({ url: route.request().url(), body: route.request().postDataJSON() });
       return route.fulfill({ status: 200, contentType: "application/json", body: envelope({}) });
     });
-    const m = (grams, verified) => ({ shippingWeightGrams: grams, shippingWeightVerified: verified, shippingLengthCm: null, shippingWidthCm: null, shippingHeightCm: null, shippingDimensionsVerified: false });
+    const m = (grams, verified) => ({ defaultPackagingProfileId: null, shippingWeightGrams: grams, shippingWeightVerified: verified, shippingLengthCm: null, shippingWidthCm: null, shippingHeightCm: null, shippingDimensionsVerified: false });
     await page.route("**/api/admin/courier/product-measurements", (route) =>
       route.fulfill({
         status: 200,
@@ -302,10 +367,12 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
     const crayons = page.locator("[data-admin-measurement-form]").filter({ hasText: "12 Colour Rotating Wax Crayons" });
     await crayons.locator('[name="shippingWeightGrams"]').fill("95");
     await crayons.locator('[name="shippingWeightVerified"]').check();
+    await crayons.locator('[name="defaultPackagingProfileId"]').selectOption("mailer");
     await crayons.locator("button[type=submit]").click();
     await expect.poll(() => saved.length).toBe(1);
     expect(saved[0].url).toContain("/products/p2");
-    expect(saved[0].body).toMatchObject({ shippingWeightGrams: "95", shippingWeightVerified: true });
+    expect(saved[0].body).toMatchObject({ shippingWeightGrams: "95", shippingWeightVerified: true, defaultPackagingProfileId: "mailer" });
+    await expect(page.locator(".admin-measurement").filter({ hasText: "ABC and Crayons Bundle" }).locator('[name="defaultPackagingProfileId"]')).toBeVisible();
   });
 
   test("orders list shows fulfilment view tabs with counts and filters by view", async ({ page }) => {

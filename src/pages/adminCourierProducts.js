@@ -2,7 +2,7 @@
 // or variant; bundles show the weight of their parts (their own weight is
 // never used). Missing and unverified measurements are flagged.
 
-import { listProductMeasurements } from "../js/api/adminCourierApi.js";
+import { listPackagingProfiles, listProductMeasurements } from "../js/api/adminCourierApi.js";
 import {
   consumePendingAdminMessage,
   isBackendUnavailable,
@@ -24,6 +24,25 @@ function flag(row) {
   return `<span class="admin-badge admin-badge--success">Weight verified</span>`;
 }
 
+function renderPackagingSelect(row, profiles) {
+  const options = profiles
+    .map((p) => `<option value="${escapeHtml(p.id)}" ${row.defaultPackagingProfileId === p.id ? "selected" : ""}>${escapeHtml(p.name)}${p.isVerified ? "" : " (not verified)"}</option>`)
+    .join("");
+  const current = profiles.find((p) => p.id === row.defaultPackagingProfileId);
+  return `
+    <div class="form-field form-field--full">
+      <label class="form-field__label">Default packaging for one unit</label>
+      <select name="defaultPackagingProfileId" class="form-field__input">
+        <option value="">None (staff measure by hand)</option>
+        ${options}
+      </select>
+      ${row.defaultPackagingProfileId && current && !current.isVerified ? `<p class="admin-fulfilment__warning">This packaging is not verified, so it won't be used automatically.</p>` : ""}
+    </div>
+  `;
+}
+
+let packagingProfilesForPage = [];
+
 function renderForm(kind, id, label, row) {
   return `
     <form class="admin-measurement" data-admin-measurement-form data-kind="${kind}" data-id="${escapeHtml(id)}" novalidate>
@@ -34,10 +53,22 @@ function renderForm(kind, id, label, row) {
         <div class="form-field"><label class="form-field__label">Width (cm)</label><input type="number" name="shippingWidthCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${value(row.shippingWidthCm)}" /></div>
         <div class="form-field"><label class="form-field__label">Height (cm)</label><input type="number" name="shippingHeightCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${value(row.shippingHeightCm)}" /></div>
       </div>
+      ${renderPackagingSelect(row, packagingProfilesForPage)}
       <label class="admin-fulfilment__check"><input type="checkbox" name="shippingWeightVerified" ${row.shippingWeightVerified ? "checked" : ""} /> Weight measured on a scale</label>
       <label class="admin-fulfilment__check"><input type="checkbox" name="shippingDimensionsVerified" ${row.shippingDimensionsVerified ? "checked" : ""} /> Length, width and height measured</label>
       <div class="form-banner form-banner--error" data-admin-measurement-banner hidden></div>
       <button type="submit" class="btn btn--secondary btn--sm">Save</button>
+    </form>
+  `;
+}
+
+function renderBundleForm(product) {
+  return `
+    <form class="admin-fulfilment__inline-form" data-admin-measurement-form data-kind="product" data-id="${escapeHtml(product.id)}" novalidate>
+      <input type="hidden" name="shippingWeightGrams" value="" />
+      ${renderPackagingSelect(product, packagingProfilesForPage)}
+      <div class="form-banner form-banner--error" data-admin-measurement-banner hidden></div>
+      <button type="submit" class="btn btn--secondary btn--sm">Save default packaging</button>
     </form>
   `;
 }
@@ -53,14 +84,16 @@ function renderBundle(product) {
         ${b.components.map((c) => `<li>${c.quantity} × ${escapeHtml(c.label)}: ${c.weightGrams === null ? "not measured" : `${c.weightGrams} g${c.status === "unverified" ? " (not verified)" : ""}`}</li>`).join("")}
       </ul>
       <p class="admin-fulfilment__muted">A bundle's weight always comes from its parts, so it is never counted twice.</p>
+      ${renderBundleForm(product)}
     </div>
   `;
 }
 
 export async function renderAdminCourierProducts() {
   try {
-    const response = await listProductMeasurements();
+    const [response, profilesResponse] = await Promise.all([listProductMeasurements(), listPackagingProfiles().catch(() => null)]);
     const products = response.data.products || [];
+    packagingProfilesForPage = profilesResponse?.data?.profiles || [];
     const successMessage = consumePendingAdminMessage();
     const singles = products.filter((p) => !p.bundle);
     const bundles = products.filter((p) => p.bundle);
