@@ -190,8 +190,14 @@ export function renderTestQuoteDiagnostics(diagnostics) {
 }
 
 export function renderTestQuoteResults(result, { fee = null, feeLabel = "", packagingCost = 0 } = {}) {
+  // Milestone 206.8: a locker test quote has a locker instead of an address.
   const to = result.deliveryAddress;
-  const toText = [to.street_address, to.local_area, to.city, to.zone, to.code].filter(Boolean).map(escapeHtml).join(", ");
+  const locker = result.deliveryPickupPoint;
+  const toText = locker
+    ? `Locker ${escapeHtml(locker.name || locker.id)} (${escapeHtml(locker.id)}${locker.provider ? `, ${escapeHtml(locker.provider)}` : ""})`
+    : to
+      ? [to.street_address, to.local_area, to.city, to.zone, to.code].filter(Boolean).map(escapeHtml).join(", ")
+      : "";
   const parcels = result.parcels || [];
   const parcelText = parcels.map((p, i) => `Parcel ${i + 1}: ${p.weightKg} kg, ${p.lengthCm} x ${p.widthCm} x ${p.heightCm} cm`).map(escapeHtml).join("<br />");
   const cheapest = result.options.find((o) => !o.unavailableReason) || null;
@@ -205,7 +211,7 @@ export function renderTestQuoteResults(result, { fee = null, feeLabel = "", pack
     <div class="order-confirmation__card" data-test-quote-result>
       <h3>Courier Guy prices</h3>
       <p class="admin-fulfilment__note" data-test-quote-safe>Nothing was booked or saved. Courier charges: R0.</p>
-      <div class="order-confirmation__row"><span>To</span><span>${toText}</span></div>
+      <div class="order-confirmation__row"><span>To</span><span data-test-quote-to>${toText}</span></div>
       <div class="order-confirmation__row"><span>Parcels</span><span data-test-quote-parcel-total>${parcels.length} (total ${escapeHtml(String(result.totalWeightKg))} kg)</span></div>
       <p class="admin-product-form__hint">${parcelText}</p>
       <div class="order-confirmation__row"><span>Asked at</span><span>${formatDateTime(result.quotedAt)}</span></div>

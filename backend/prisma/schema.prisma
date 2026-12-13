@@ -1334,6 +1334,10 @@ model CourierSettings {
   lockerParcelsPerShipment  Int               @default(1)
   // Optional stricter per-service parcel limits, e.g. [{"code":"LOX","maxWeightKg":2}].
   serviceParcelLimits       Json?
+  // Milestone 206.8: while true, authenticated tracking webhooks are only
+  // logged (CourierWebhookReceipt) and never change an order or send an
+  // email. Turned off by an admin once real tracking has been checked.
+  trackingSyncObserveOnly   Boolean           @default(true)
   // Milestone 206.2: packaging used for any product without its own default.
   defaultPackagingProfileId String?
   defaultPackagingProfile   PackagingProfile? @relation("StoreDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
@@ -1356,6 +1360,25 @@ model CourierEvent {
 
   @@index([orderId, createdAt])
   @@index([type, createdAt])
+}
+
+// Milestone 206.8: one row per authenticated Courier Guy tracking webhook,
+// so the owner can see that tracking messages arrive and what they would
+// match. Holds no secrets and no customer details: the outcome, the raw
+// status word, the waybill references sent, the matched order number
+// (if any) and the payload's top-level field names only.
+model CourierWebhookReceipt {
+  id           String   @id @default(cuid())
+  receivedAt   DateTime @default(now())
+  // OBSERVED | APPLIED | UNRESOLVED | UNMAPPED | INFORMATIONAL | NOT_APPLIED
+  outcome      String
+  observeOnly  Boolean
+  rawStatus    String?
+  references   String?
+  orderNumber  String?
+  payloadShape String?
+
+  @@index([receivedAt])
 }
 
 // Milestone 206.3: when one order needs several courier shipments (for

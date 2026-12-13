@@ -166,7 +166,7 @@ export async function renderAdminCourierSettings() {
       <section class="container admin-page">
         ${renderAdminNav("courier")}
         <h1 class="admin-page__title">Courier Settings</h1>
-        <p class="admin-page__subtitle">The Courier Guy connection, booking rules and packaging sizes. <a href="/admin/courier-test-quote">Test quote</a> · <a href="/admin/courier-products">Product measurements</a> · <a href="/admin/courier-costs">Courier costs</a></p>
+        <p class="admin-page__subtitle">The Courier Guy connection, booking rules and packaging sizes. <a href="/admin/courier-test-quote">Test quote</a> · <a href="/admin/courier-products">Product measurements</a> · <a href="/admin/courier-costs">Courier costs</a> · <a href="/admin/courier-checks">Courier checks</a></p>
         ${successMessage ? `<div class="form-banner form-banner--success">${escapeHtml(successMessage)}</div>` : ""}
         <div class="admin-order-detail__grid">${renderStatus(status)}</div>
         ${renderSettingsForm(settings, packagingProfiles)}

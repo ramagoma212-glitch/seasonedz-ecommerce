@@ -51,12 +51,40 @@ function fakeReq(overrides: { headers?: Record<string, string>; query?: Record<s
 
 const REAL_SECRET = "a".repeat(32);
 
-function withSyncEnabled() {
+// Milestone 206.8: tracking is applied only when observe-only mode is
+// off, so these tests switch it off (settings stubbed, never read from a
+// database) and stub the receipt log.
+const receiptRows: Record<string, unknown>[] = [];
+function stubSettings(observeOnly: boolean) {
+  return stub(prisma.courierSettings, "findUnique", async () => ({
+    id: "default",
+    bookingCostLimit: null,
+    trackingEmailsEnabled: true,
+    staffMayApproveDispatch: false,
+    lockerParcelsPerShipment: 1,
+    serviceParcelLimits: null,
+    trackingSyncObserveOnly: observeOnly,
+    defaultPackagingProfileId: null,
+    updatedByAdminUserId: null,
+    createdAt: new Date(),
+    updatedAt: new Date(),
+  }));
+}
+
+function withSyncEnabled(observeOnly = false) {
   const restoreEnabled = stub(courierGuyConfig, "statusSyncEnabled", true);
   const restoreSecret = stub(courierGuyConfig, "webhookSecret", REAL_SECRET);
+  const restoreSettings = stubSettings(observeOnly);
+  receiptRows.length = 0;
+  const restoreReceipt = stub(prisma.courierWebhookReceipt, "create", async ({ data }: { data: Record<string, unknown> }) => {
+    receiptRows.push(data);
+    return data;
+  });
   return () => {
     restoreEnabled();
     restoreSecret();
+    restoreSettings();
+    restoreReceipt();
   };
 }
 
@@ -338,5 +366,101 @@ test("Authorization header value is never echoed back in any response", async ()
     assert.ok(!JSON.stringify(res.body ?? {}).includes("wrong-token-value-should-never-appear-anywhere"));
   } finally {
     restore();
+  }
+});
+
+
+// --- Milestone 206.8: observe-only mode -------------------------------------------------
+
+test("206.8 observe only: an authenticated message matching an order is logged with that order, and nothing is changed or emailed", async () => {
+  const restore = withSyncEnabled(true);
+  const findMany = mock.fn(async () => [{ id: "ship-1", status: "SHIPPED", order: { id: "o1", orderNumber: "SG-2026-AAAA", status: "SHIPPED", deliveryMethod: "COURIER_DOOR", items: [] } }]);
+  const restoreFindMany = stub(prisma.shipping, "findMany", findMany);
+  const forbidden = mock.fn(async () => {
+    throw new Error("observe only must never write an order, shipping row or courier event");
+  });
+  const restoreTx = stub(prisma, "$transaction", forbidden);
+  const restoreShippingUpdate = stub(prisma.shipping, "update", forbidden);
+  const restoreOrderUpdate = stub(prisma.order, "update", forbidden);
+  const req = fakeReq({ headers: { authorization: `Bearer ${REAL_SECRET}` }, body: { tracking_reference: "TCG123456", status: "delivered" } });
+  const res = fakeRes();
+  const next = mock.fn();
+  try {
+    await courierGuyTrackingWebhookHandler(req, res as Response, next);
+    assert.equal(res.statusCode, 200);
+    assert.deepEqual(res.body, { received: true });
+    assert.equal(next.mock.callCount(), 0);
+    assert.equal(forbidden.mock.callCount(), 0);
+    assert.equal(receiptRows.length, 1);
+    assert.equal(receiptRows[0]!.outcome, "OBSERVED");
+    assert.equal(receiptRows[0]!.observeOnly, true);
+    assert.equal(receiptRows[0]!.orderNumber, "SG-2026-AAAA");
+    assert.equal(receiptRows[0]!.rawStatus, "delivered");
+    assert.match(String(receiptRows[0]!.references), /TCG123456/);
+    assert.doesNotMatch(JSON.stringify(receiptRows[0]), new RegExp(REAL_SECRET));
+  } finally {
+    restore();
+    restoreFindMany();
+    restoreTx();
+    restoreShippingUpdate();
+    restoreOrderUpdate();
+  }
+});
+
+test("206.8 observe only is the fail-safe: if the setting can't be read, the message is only logged", async () => {
+  const restore = withSyncEnabled(false);
+  const restoreBroken = stub(prisma.courierSettings, "findUnique", async () => {
+    throw new Error("database unavailable");
+  });
+  const restoreFindMany = stub(prisma.shipping, "findMany", async () => []);
+  const forbidden = mock.fn(async () => {
+    throw new Error("must not apply");
+  });
+  const restoreTx = stub(prisma, "$transaction", forbidden);
+  const req = fakeReq({ headers: { authorization: `Bearer ${REAL_SECRET}` }, body: { tracking_reference: "UNKNOWN1", status: "in-transit" } });
+  const res = fakeRes();
+  try {
+    await courierGuyTrackingWebhookHandler(req, res as Response, mock.fn());
+    assert.equal(res.statusCode, 200);
+    assert.equal(forbidden.mock.callCount(), 0);
+    assert.equal(receiptRows[0]!.outcome, "OBSERVED");
+    assert.equal(receiptRows[0]!.orderNumber, null);
+  } finally {
+    restoreBroken();
+    restore();
+    restoreFindMany();
+    restoreTx();
+  }
+});
+
+test("206.8 observe only: a wrong secret is still 401 and nothing is logged", async () => {
+  const restore = withSyncEnabled(true);
+  const req = fakeReq({ headers: { authorization: "Bearer wrong" }, body: { tracking_reference: "TCG1" } });
+  const res = fakeRes();
+  try {
+    await courierGuyTrackingWebhookHandler(req, res as Response, mock.fn());
+    assert.equal(res.statusCode, 401);
+    assert.equal(receiptRows.length, 0);
+  } finally {
+    restore();
+  }
+});
+
+test("206.8 apply mode: an unmatched message is logged as UNRESOLVED", async () => {
+  const restore = withSyncEnabled(false);
+  const restoreTx = stub(prisma, "$transaction", async (cb: (tx: typeof prisma) => unknown) => cb(prisma));
+  const restoreFindMany = stub(prisma.shipping, "findMany", async () => []);
+  const req = fakeReq({ headers: { authorization: `Bearer ${REAL_SECRET}` }, body: { tracking_reference: "NOPE1", status: "in-transit" } });
+  const res = fakeRes();
+  try {
+    await courierGuyTrackingWebhookHandler(req, res as Response, mock.fn());
+    assert.equal(res.statusCode, 200);
+    assert.equal(receiptRows.length, 1);
+    assert.equal(receiptRows[0]!.outcome, "UNRESOLVED");
+    assert.equal(receiptRows[0]!.observeOnly, false);
+  } finally {
+    restore();
+    restoreTx();
+    restoreFindMany();
   }
 });

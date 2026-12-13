@@ -35,6 +35,8 @@ export interface CourierSettingsOutput {
   // shipments, each with its own cost and tracking number.
   lockerParcelsPerShipment: number;
   serviceParcelLimits: ServiceParcelLimit[];
+  // Milestone 206.8: tracking webhooks are only logged while this is true.
+  trackingSyncObserveOnly: boolean;
   updatedAt: Date | null;
 }
 
@@ -45,6 +47,7 @@ const DEFAULT_SETTINGS: CourierSettingsOutput = {
   staffMayApproveDispatch: false,
   lockerParcelsPerShipment: 1,
   serviceParcelLimits: [],
+  trackingSyncObserveOnly: true,
   updatedAt: null,
 };
 
@@ -75,6 +78,7 @@ export async function getCourierSettings(): Promise<CourierSettingsOutput> {
     staffMayApproveDispatch: row.staffMayApproveDispatch,
     lockerParcelsPerShipment: row.lockerParcelsPerShipment >= 1 ? row.lockerParcelsPerShipment : 1,
     serviceParcelLimits: readServiceParcelLimits(row.serviceParcelLimits),
+    trackingSyncObserveOnly: row.trackingSyncObserveOnly,
     updatedAt: row.updatedAt,
   };
 }
@@ -156,6 +160,19 @@ export async function updateCourierSettings(input: CourierSettingsInput, adminUs
     where: { id: COURIER_SETTINGS_ID },
     create: { id: COURIER_SETTINGS_ID, ...data },
     update: data,
+  });
+  return getCourierSettings();
+}
+
+// Milestone 206.8: switch tracking webhooks between "only log them"
+// (observe only, the default) and "apply them to orders". Applying can
+// change order statuses and send customers tracking emails.
+export async function setTrackingSyncObserveOnly(raw: unknown, adminUserId: string): Promise<CourierSettingsOutput> {
+  if (typeof raw !== "boolean") throw new CourierSettingsError("Choose whether tracking messages are only logged or applied to orders.");
+  await prisma.courierSettings.upsert({
+    where: { id: COURIER_SETTINGS_ID },
+    create: { id: COURIER_SETTINGS_ID, trackingSyncObserveOnly: raw, updatedByAdminUserId: adminUserId },
+    update: { trackingSyncObserveOnly: raw, updatedByAdminUserId: adminUserId },
   });
   return getCourierSettings();
 }

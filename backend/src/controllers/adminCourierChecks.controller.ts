@@ -1,0 +1,83 @@
+// Milestone 206.8: owner courier checks (ADMIN role only). Read-only
+// Courier Guy lookups plus the tracking observe-only switch. Courier Guy
+// failures never use HTTP 401 (the admin pages treat 401 as signed out).
+
+import type { NextFunction, Request, Response } from "express";
+import { sendError, sendSuccess } from "../utils/apiResponse.js";
+import { CourierCheckError, checkPickupPoints, checkTracking, checkWaybill, listWebhookReceipts } from "../services/courierChecks.service.js";
+import { getCourierIntegrationStatus } from "../services/courierFulfilment.service.js";
+import { CourierSettingsError, getCourierSettings, setTrackingSyncObserveOnly } from "../services/courierSettings.service.js";
+
+function adminOnly(work: (req: Request, res: Response, adminUserId: string) => Promise<void>) {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+    try {
+      if (!req.adminUser) {
+        sendError(res, { message: "Authentication required.", statusCode: 401 });
+        return;
+      }
+      if (req.adminUser.role !== "ADMIN") {
+        sendError(res, { message: "Only an admin can run courier checks.", statusCode: 403 });
+        return;
+      }
+      await work(req, res, req.adminUser.id);
+    } catch (error) {
+      if (error instanceof CourierCheckError || error instanceof CourierSettingsError) {
+        sendError(res, { message: error.message, statusCode: error.statusCode });
+        return;
+      }
+      next(error);
+    }
+  };
+}
+
+const query = (req: Request) => req.query as Record<string, unknown>;
+
+export const courierChecksOverviewHandler = adminOnly(async (_req, res) => {
+  const [status, settings, receipts] = await Promise.all([getCourierIntegrationStatus(), getCourierSettings(), listWebhookReceipts(20)]);
+  sendSuccess(res, { message: "Courier checks", data: { status, trackingSyncObserveOnly: settings.trackingSyncObserveOnly, receipts } });
+});
+
+export const courierCheckPickupPointsHandler = adminOnly(async (req, res, adminUserId) => {
+  const result = await checkPickupPoints(query(req));
+  console.info(`[courier-guy] locker check by admin=${adminUserId}: HTTP ${result.status ?? "none"}, ${result.returnedCount} returned`);
+  sendSuccess(res, { message: "Locker search checked. Nothing was booked or saved.", data: result });
+});
+
+export const courierCheckWaybillHandler = adminOnly(async (req, res, adminUserId) => {
+  const result = await checkWaybill(query(req).shipmentId);
+  console.info(`[courier-guy] waybill check by admin=${adminUserId}: HTTP ${result.status ?? "none"}, ${result.ok ? result.waybill.kind : "failed"}`);
+  if (!result.ok) {
+    sendError(res, {
+      message: result.message,
+      statusCode: result.status === null || result.status >= 500 ? 502 : 422,
+      errors: [
+        { field: "providerStatus", message: String(result.status ?? "none") },
+        { field: "contentType", message: result.contentType || "none" },
+      ],
+    });
+    return;
+  }
+  if (result.waybill.kind === "url") {
+    sendSuccess(res, { message: "Waybill link retrieved", data: { url: result.waybill.url } });
+    return;
+  }
+  res.setHeader("Content-Type", "application/pdf");
+  res.setHeader("Content-Disposition", 'inline; filename="waybill-check.pdf"');
+  res.setHeader("Cache-Control", "no-store");
+  res.send(result.waybill.data);
+});
+
+export const courierCheckTrackingHandler = adminOnly(async (req, res, adminUserId) => {
+  const result = await checkTracking(query(req).reference);
+  console.info(`[courier-guy] tracking check by admin=${adminUserId}: ${result.attempts.map((a) => a.status ?? "none").join("/")}`);
+  sendSuccess(res, { message: "Tracking lookup checked. Nothing was changed.", data: result });
+});
+
+export const courierTrackingModeHandler = adminOnly(async (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const settings = await setTrackingSyncObserveOnly(body.observeOnly, String(req.adminUser!.id));
+  sendSuccess(res, {
+    message: settings.trackingSyncObserveOnly ? "Tracking messages are now only logged." : "Tracking messages will now update orders.",
+    data: { trackingSyncObserveOnly: settings.trackingSyncObserveOnly },
+  });
+});

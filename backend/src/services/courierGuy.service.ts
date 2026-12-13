@@ -64,7 +64,7 @@ export class CourierLockerError extends Error {
   }
 }
 
-const REQUEST_TIMEOUT_MS = 10_000;
+export const REQUEST_TIMEOUT_MS = 10_000;
 const BOOKING_REQUEST_TIMEOUT_MS = 15_000;
 const MAX_SERVICE_FIELD_LENGTH = 200;
 // A claim older than this means the process died mid-booking: treated as
@@ -216,7 +216,7 @@ function validateOrderDeliveryAddress(order: OrderDeliveryFields, ErrorClass: Co
   }
 }
 
-function missingConnectionConfig(): string[] {
+export function missingConnectionConfig(): string[] {
   const missing: string[] = [];
   if (!courierGuyConfig.apiKey) missing.push("API key");
   if (!courierGuyConfig.collection.company) missing.push("collection company");
@@ -373,7 +373,7 @@ export function isDigitalOnlyOrder(items: { productType: ProductType }[]): boole
 
 // --- Response normalisation ----------------------------------------------------
 
-function findArray(raw: unknown, keys: string[]): unknown[] | null {
+export function findArray(raw: unknown, keys: string[]): unknown[] | null {
   if (Array.isArray(raw)) return raw;
   if (raw && typeof raw === "object") {
     const obj = raw as Record<string, unknown>;
@@ -384,7 +384,7 @@ function findArray(raw: unknown, keys: string[]): unknown[] | null {
   return null;
 }
 
-function pickFirst(obj: Record<string, unknown>, paths: string[]): unknown {
+export function pickFirst(obj: Record<string, unknown>, paths: string[]): unknown {
   for (const path of paths) {
     let value: unknown = obj;
     for (const segment of path.split(".")) {
@@ -596,16 +596,43 @@ export interface TestQuoteResult {
   parcels: StoredParcel[];
   totalWeightKg: number;
   collectionAddress: Record<string, unknown>;
-  deliveryAddress: TestQuoteAddress;
+  // Door test: the address priced. Locker test (Milestone 206.8): null,
+  // and deliveryPickupPoint holds the locker instead.
+  deliveryAddress: TestQuoteAddress | null;
+  deliveryPickupPoint: TestQuotePickupPoint | null;
   quotedAt: string;
+}
+
+export interface TestQuotePickupPoint {
+  id: string;
+  provider: string | null;
+  name: string | null;
 }
 
 const provinceKey = (value: string) => value.toLowerCase().replace(/[^a-z]/g, "");
 
-export function parseTestQuoteInput(input: unknown): { deliveryAddress: TestQuoteAddress; parcels: StoredParcel[]; declaredValue?: number } {
+export function parseTestQuoteInput(input: unknown): {
+  deliveryAddress: TestQuoteAddress | null;
+  deliveryPickupPoint: TestQuotePickupPoint | null;
+  parcels: StoredParcel[];
+  declaredValue?: number;
+} {
   const raw = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
   const dest = (raw.destination && typeof raw.destination === "object" ? raw.destination : {}) as Record<string, unknown>;
   const errors: { field: string; message: string }[] = [];
+
+  // Milestone 206.8: a locker test sends the same fields a locker order
+  // does (delivery_pickup_point_id, plus the provider when known) instead
+  // of a street address.
+  const isLocker = raw.destinationType === "locker";
+  let deliveryPickupPoint: TestQuotePickupPoint | null = null;
+  if (isLocker) {
+    const pp = (raw.pickupPoint && typeof raw.pickupPoint === "object" ? raw.pickupPoint : {}) as Record<string, unknown>;
+    const id = typeof pp.id === "string" || typeof pp.id === "number" ? String(pp.id).trim() : "";
+    if (!/^[A-Za-z0-9_.:-]{1,100}$/.test(id)) errors.push({ field: "pickupPoint.id", message: "Choose a locker from the search results." });
+    const clean = (v: unknown, max: number) => (typeof v === "string" && v.replace(/[\u0000-\u001f<>]/g, " ").trim() ? v.replace(/[\u0000-\u001f<>]/g, " ").replace(/\s+/g, " ").trim().slice(0, max) : null);
+    deliveryPickupPoint = { id, provider: clean(pp.provider, 60), name: clean(pp.name, 120) };
+  }
 
   const text = (field: string, label: string, max: number): string => {
     const value = typeof dest[field] === "string" ? (dest[field] as string).replace(/\s+/g, " ").trim() : "";
@@ -614,15 +641,19 @@ export function parseTestQuoteInput(input: unknown): { deliveryAddress: TestQuot
     return value.slice(0, max);
   };
 
-  const streetAddress = text("streetAddress", "Street address", 120);
-  const suburb = text("suburb", "Suburb", 80);
-  const city = text("city", "City", 80);
-  const provinceRaw = typeof dest.province === "string" ? dest.province.trim() : "";
-  const province = SA_PROVINCES.find((p) => provinceKey(p) === provinceKey(provinceRaw));
-  if (!province) errors.push({ field: "destination.province", message: "Choose a South African province." });
-  const postalCode = typeof dest.postalCode === "string" ? dest.postalCode.trim() : "";
-  if (!/^\d{4}$/.test(postalCode)) errors.push({ field: "destination.postalCode", message: "Postal code must be 4 digits." });
-  const type = dest.type === "business" ? "business" : "residential";
+  let deliveryAddress: TestQuoteAddress | null = null;
+  if (!isLocker) {
+    const streetAddress = text("streetAddress", "Street address", 120);
+    const suburb = text("suburb", "Suburb", 80);
+    const city = text("city", "City", 80);
+    const provinceRaw = typeof dest.province === "string" ? dest.province.trim() : "";
+    const province = SA_PROVINCES.find((p) => provinceKey(p) === provinceKey(provinceRaw));
+    if (!province) errors.push({ field: "destination.province", message: "Choose a South African province." });
+    const postalCode = typeof dest.postalCode === "string" ? dest.postalCode.trim() : "";
+    if (!/^\d{4}$/.test(postalCode)) errors.push({ field: "destination.postalCode", message: "Postal code must be 4 digits." });
+    const type = dest.type === "business" ? "business" : "residential";
+    deliveryAddress = { company: "Test quote", street_address: streetAddress, local_area: suburb, city, zone: province ?? "", country: "ZA", code: postalCode, type };
+  }
 
   const parcelsRaw = Array.isArray(raw.parcels) ? raw.parcels : [];
   if (parcelsRaw.length === 0) errors.push({ field: "parcels", message: "Enter at least one parcel." });
@@ -659,7 +690,8 @@ export function parseTestQuoteInput(input: unknown): { deliveryAddress: TestQuot
   }
 
   return {
-    deliveryAddress: { company: "Test quote", street_address: streetAddress, local_area: suburb, city, zone: province!, country: "ZA", code: postalCode, type },
+    deliveryAddress,
+    deliveryPickupPoint,
     parcels,
     ...(declaredValue !== undefined ? { declaredValue } : {}),
   };
@@ -667,7 +699,7 @@ export function parseTestQuoteInput(input: unknown): { deliveryAddress: TestQuot
 
 const DIAGNOSTIC_MAX_VALUES = 80;
 
-function flattenProviderValues(value: unknown, prefix: string, out: Record<string, string | number | boolean>, depth: number): void {
+export function flattenProviderValues(value: unknown, prefix: string, out: Record<string, string | number | boolean>, depth: number): void {
   if (Object.keys(out).length >= DIAGNOSTIC_MAX_VALUES || depth > 5) return;
   if (value === null || value === undefined) return;
   if (typeof value === "number" || typeof value === "boolean") {
@@ -729,7 +761,7 @@ function testQuoteFailure(error: RatesHttpError): CourierTestQuoteError {
     );
   }
   if (status === 400 || status === 404 || status === 422) {
-    return new CourierTestQuoteError("ADDRESS", `Courier Guy could not price this address or parcel (HTTP ${status}). Check the street, suburb, city, province and postal code.${detail}`, 422);
+    return new CourierTestQuoteError("ADDRESS", `Courier Guy could not price this destination or parcel (HTTP ${status}). Check the address (street, suburb, city, province, postal code) or the locker.${detail}`, 422);
   }
   if (status === 429 || status >= 500) {
     return new CourierTestQuoteError("UNAVAILABLE", `Courier Guy is busy or having problems (HTTP ${status}). Nothing was charged. Try again in a few minutes.${detail}`, 502);
@@ -746,10 +778,17 @@ export async function getTestQuote(input: unknown): Promise<TestQuoteResult> {
     throw new CourierTestQuoteError("NOT_CONNECTED", `Courier Guy is not fully configured in Render. Missing: ${missing.join(", ")}.`, 503);
   }
 
-  const { deliveryAddress, parcels, declaredValue } = parseTestQuoteInput(input);
+  const { deliveryAddress, deliveryPickupPoint, parcels, declaredValue } = parseTestQuoteInput(input);
   const collectionAddress = buildCollectionAddress();
   const sentParcels = buildParcels(parcels);
-  const body: Record<string, unknown> = { collection_address: collectionAddress, delivery_address: deliveryAddress, parcels: sentParcels };
+  // Same destination fields as buildDestination() sends for a real order.
+  const destination: Record<string, unknown> = deliveryPickupPoint
+    ? {
+        delivery_pickup_point_id: deliveryPickupPoint.id,
+        ...(deliveryPickupPoint.provider ? { delivery_pickup_point_provider: deliveryPickupPoint.provider } : {}),
+      }
+    : { delivery_address: deliveryAddress };
+  const body: Record<string, unknown> = { collection_address: collectionAddress, ...destination, parcels: sentParcels };
   if (declaredValue !== undefined) body.declared_value = declaredValue;
 
   let json: unknown;
@@ -782,6 +821,7 @@ export async function getTestQuote(input: unknown): Promise<TestQuoteResult> {
     totalWeightKg: Number(parcels.reduce((sum, p) => sum + p.weightKg, 0).toFixed(3)),
     collectionAddress,
     deliveryAddress,
+    deliveryPickupPoint,
     quotedAt: new Date().toISOString(),
   };
 }

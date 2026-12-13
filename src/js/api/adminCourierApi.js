@@ -55,6 +55,37 @@ export async function openWaybill(orderNumber, part) {
   return { url: body?.data?.url, isBlob: false };
 }
 
+// Milestone 206.8: owner courier checks (read-only, ADMIN only).
+export const getCourierChecks = () => adminRequest("/admin/courier/checks", { method: "GET" });
+export const checkPickupPoints = (search, type) =>
+  adminRequest(`/admin/courier/checks/pickup-points?search=${encodeURIComponent(search)}&type=${encodeURIComponent(type || "locker")}`, { method: "GET" });
+export const checkTracking = (reference) => adminRequest(`/admin/courier/checks/tracking?reference=${encodeURIComponent(reference)}`, { method: "GET" });
+export const setTrackingMode = (observeOnly) => adminRequest("/admin/courier/checks/tracking-mode", { method: "PUT", body: JSON.stringify({ observeOnly }) });
+
+// Same PDF-or-link handling as openWaybill, for a shipment booked in the
+// Courier Guy portal (looked up by its shipment number).
+export async function openCheckWaybill(shipmentId) {
+  let response;
+  try {
+    response = await fetch(`${ADMIN_API_BASE_URL}/admin/courier/checks/waybill?shipmentId=${encodeURIComponent(shipmentId)}`, { credentials: "include" });
+  } catch {
+    throw new ApiUnavailableError();
+  }
+  const contentType = response.headers.get("content-type") || "";
+  if (response.ok && contentType.includes("application/pdf")) {
+    const blob = await response.blob();
+    return { url: URL.createObjectURL(blob), isBlob: true, status: response.status };
+  }
+  let body = null;
+  try {
+    body = await response.json();
+  } catch {
+    body = null;
+  }
+  if (!response.ok) throw new ApiError(body?.message || "Could not open the waybill.", { status: response.status, errors: body?.errors });
+  return { url: body?.data?.url, isBlob: false, status: response.status };
+}
+
 export const listProductMeasurements = () => adminRequest("/admin/courier/product-measurements", { method: "GET" });
 export const updateProductMeasurements = (kind, id, payload) =>
   adminRequest(`/admin/courier/product-measurements/${kind === "variant" ? "variants" : "products"}/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(payload) });

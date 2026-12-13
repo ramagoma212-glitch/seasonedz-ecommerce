@@ -1,0 +1,175 @@
+// Milestone 206.8: owner courier checks. fetch and Prisma are replaced
+// with fakes; nothing reaches Courier Guy or the database. Every Courier
+// Guy call made by these checks must be a GET (never a booking).
+import { test, mock, afterEach } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { courierGuyConfig } from "../config/courierGuy.js";
+import { prisma } from "../config/prisma.js";
+import { CourierCheckError, checkPickupPoints, checkTracking, checkWaybill, parsePickupPointQuery, readTrackingResponse, recordWebhookReceipt } from "./courierChecks.service.js";
+
+const restores: (() => void)[] = [];
+afterEach(() => {
+  while (restores.length) restores.pop()!();
+});
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function stub<T extends object, K extends keyof T>(obj: T, key: K, impl: any) {
+  const original = obj[key];
+  obj[key] = (typeof impl === "function" ? mock.fn(impl) : impl) as T[K];
+  restores.push(() => {
+    obj[key] = original;
+  });
+}
+
+const API_KEY = "test-key-not-real-1234567890";
+
+function enable(overrides: Record<string, unknown> = {}) {
+  for (const [k, v] of Object.entries({ enabled: true, apiKey: API_KEY, baseUrl: "https://courier.test", lockerPickerEnabled: false, ...overrides })) {
+    stub(courierGuyConfig, k as keyof typeof courierGuyConfig, v);
+  }
+}
+
+type Reply = { status: number; json?: unknown; body?: Buffer; contentType?: string } | "network-error";
+
+function mockFetch(respond: (url: string) => Reply) {
+  const calls: { url: string; method: string; auth: string }[] = [];
+  stub(globalThis, "fetch", async (url: string, init: RequestInit = {}) => {
+    calls.push({ url: String(url), method: String(init.method), auth: (init.headers as Record<string, string>).Authorization ?? "" });
+    const reply = respond(String(url));
+    if (reply === "network-error") throw new TypeError("fetch failed");
+    const buf = reply.body ?? Buffer.from(JSON.stringify(reply.json ?? {}));
+    return {
+      ok: reply.status >= 200 && reply.status < 300,
+      status: reply.status,
+      headers: { get: (name: string) => (name.toLowerCase() === "content-type" ? (reply.contentType ?? "application/json") : null) },
+      arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+    };
+  });
+  return calls;
+}
+
+const LOCKERS = {
+  pickup_points: [
+    { id: "CG341", provider: "tcg-locker", name: "Sandton City Locker", address: { street_address: "83 Rivonia Road", local_area: "Sandhurst", city: "Sandton", code: "2196" }, lat: -26.1, lng: 28.05, note: `contains ${API_KEY}` },
+    { id: "CG342", provider: "tcg-locker", name: "Rosebank Locker", address: "50 Bath Ave, Rosebank" },
+  ],
+};
+
+test("locker search: one GET /pickup-points with search and type=locker; lockers mapped; raw fields shown without the API key", async () => {
+  enable();
+  const calls = mockFetch(() => ({ status: 200, json: LOCKERS }));
+  const result = await checkPickupPoints({ search: "Sandton", type: "locker" });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.method, "GET");
+  assert.equal(calls[0]!.url, "https://courier.test/pickup-points?search=Sandton&type=locker");
+  assert.equal(calls[0]!.auth, `Bearer ${API_KEY}`);
+  assert.equal(result.ok, true);
+  assert.equal(result.returnedCount, 2);
+  assert.deepEqual(result.lockers[0], { id: "CG341", provider: "tcg-locker", name: "Sandton City Locker", address: "83 Rivonia Road, Sandhurst, Sandton, 2196" });
+  assert.equal(result.firstEntryValues["address.city"], "Sandton");
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(API_KEY));
+  assert.deepEqual(result.topLevelFields, ["pickup_points"]);
+});
+
+test("locker search: works while the checkout locker picker is still off; 'all' leaves out the type filter", async () => {
+  enable({ lockerPickerEnabled: false });
+  const calls = mockFetch(() => ({ status: 200, json: { pickup_points: [] } }));
+  const result = await checkPickupPoints({ search: "0183", type: "all" });
+  assert.equal(calls[0]!.url, "https://courier.test/pickup-points?search=0183");
+  assert.equal(result.ok, true);
+  assert.equal(result.returnedCount, 0);
+});
+
+test("locker search: Courier Guy errors are reported, not thrown; input is checked first", async () => {
+  enable();
+  mockFetch(() => ({ status: 404, json: { message: "Not found" } }));
+  const result = await checkPickupPoints({ search: "Sandton" });
+  assert.equal(result.ok, false);
+  assert.equal(result.status, 404);
+  assert.match(String(result.message), /HTTP 404.*Not found/);
+  assert.throws(() => parsePickupPointQuery({ search: "a" }), CourierCheckError);
+});
+
+test("checks refuse to run when Courier Guy is off or has no key, and call nothing", async () => {
+  enable({ enabled: false });
+  const calls = mockFetch(() => ({ status: 200, json: {} }));
+  await assert.rejects(() => checkPickupPoints({ search: "Sandton" }), /COURIER_GUY_ENABLED/);
+  enable({ apiKey: "" });
+  await assert.rejects(() => checkTracking("TCG123"), /API key/);
+  assert.equal(calls.length, 0);
+});
+
+test("waybill: GET /shipments/label?id= returns the PDF; a refusal is reported with the HTTP status", async () => {
+  enable();
+  const pdf = Buffer.from("%PDF-1.4 test");
+  let calls = mockFetch(() => ({ status: 200, body: pdf, contentType: "application/pdf" }));
+  const ok = await checkWaybill("123456");
+  assert.equal(calls[0]!.url, "https://courier.test/shipments/label?id=123456");
+  assert.equal(calls[0]!.method, "GET");
+  assert.equal(ok.ok && ok.waybill.kind, "pdf");
+
+  calls = mockFetch(() => ({ status: 200, json: { url: "https://labels.courier.test/abc.pdf" } }));
+  const link = await checkWaybill("123456");
+  assert.deepEqual(link.ok && link.waybill, { kind: "url", url: "https://labels.courier.test/abc.pdf" });
+
+  mockFetch(() => ({ status: 404, json: { message: "shipment not found" } }));
+  const missing = await checkWaybill("999");
+  assert.equal(missing.ok, false);
+  assert.equal(!missing.ok && missing.status, 404);
+  await assert.rejects(() => checkWaybill("12 34; drop"), CourierCheckError);
+});
+
+test("tracking: tries tracking_reference, then waybill; reads status and events", async () => {
+  enable();
+  const calls = mockFetch((url) =>
+    url.includes("tracking_reference=")
+      ? { status: 404, json: { message: "unknown parameter" } }
+      : { status: 200, json: { shipments: [{ status: "in-transit", tracking_events: [{ date: "2026-12-14T09:00:00Z", status: "collected", location: "Pretoria" }] }] } }
+  );
+  const result = await checkTracking("tcg123456");
+  assert.deepEqual(
+    calls.map((c) => c.url),
+    ["https://courier.test/tracking/shipments?tracking_reference=TCG123456", "https://courier.test/tracking/shipments?waybill=TCG123456"]
+  );
+  assert.ok(calls.every((c) => c.method === "GET"));
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "in-transit");
+  assert.deepEqual(result.events[0], { date: "2026-12-14T09:00:00Z", status: "collected", location: "Pretoria", message: null });
+});
+
+test("tracking: an authentication refusal stops at once (no second try)", async () => {
+  enable();
+  const calls = mockFetch(() => ({ status: 401, json: { message: "Unauthorized" } }));
+  const result = await checkTracking("TCG123");
+  assert.equal(calls.length, 1);
+  assert.equal(result.ok, false);
+  assert.match(String(result.message), /HTTP 401/);
+});
+
+test("tracking response reader copes with a flat shape", () => {
+  const read = readTrackingResponse({ status: "delivered", events: [{ timestamp: "x", event: "delivered", description: "Signed by J" }] });
+  assert.equal(read.status, "delivered");
+  assert.deepEqual(read.events[0], { date: "x", status: "delivered", location: null, message: "Signed by J" });
+});
+
+test("webhook receipt: references cleaned and capped; a database failure never throws", async () => {
+  const rows: Record<string, unknown>[] = [];
+  stub(prisma.courierWebhookReceipt, "create", async ({ data }: { data: Record<string, unknown> }) => {
+    rows.push(data);
+    return data;
+  });
+  await recordWebhookReceipt({ outcome: "OBSERVED", observeOnly: true, rawStatus: " delivered ", references: ["TCG1", "TCG1", "<b>x</b>", "A", "B", "C", "D"], orderNumber: null, payloadShape: "status,tracking_reference" });
+  assert.equal(rows[0]!.rawStatus, "delivered");
+  assert.equal(rows[0]!.references, "TCG1, bxb, A, B, C");
+  stub(prisma.courierWebhookReceipt, "create", async () => {
+    throw new Error("db down");
+  });
+  await recordWebhookReceipt({ outcome: "OBSERVED", observeOnly: true, rawStatus: null, references: [], orderNumber: null, payloadShape: "" });
+});
+
+test("the checks module never creates a shipment: no POST and no /shipments booking call in its source", () => {
+  const source = readFileSync(new URL("./courierChecks.service.ts", import.meta.url), "utf8");
+  assert.doesNotMatch(source, /method:\s*"POST"/);
+  assert.doesNotMatch(source, /\/shipments["`]/);
+});

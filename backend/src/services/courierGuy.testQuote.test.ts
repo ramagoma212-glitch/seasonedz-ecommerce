@@ -381,3 +381,35 @@ test("206.6: diagnostics are capped, shorten long text and never contain the key
   assert.equal(values["list.length"], 50);
   assert.ok(Object.keys(values).length <= 80);
 });
+
+// --- Milestone 206.8: locker test quote ------------------------------------------------
+
+test("206.8 locker test quote: sends delivery_pickup_point_id (and provider) instead of an address, like a locker order", async () => {
+  enableCourier();
+  forbidDatabaseChanges();
+  const calls = mockFetch(() => ({ status: 200, json: RATES }));
+  const result = await getTestQuote({ destinationType: "locker", pickupPoint: { id: "CG341", provider: "tcg-locker", name: "Sandton City Locker" }, parcels: [FLYER] });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.method, "POST");
+  assert.equal(calls[0]!.url, "https://courier.test/rates");
+  assert.equal(calls[0]!.body.delivery_pickup_point_id, "CG341");
+  assert.equal(calls[0]!.body.delivery_pickup_point_provider, "tcg-locker");
+  assert.equal("delivery_address" in calls[0]!.body, false);
+  assert.equal(result.deliveryAddress, null);
+  assert.deepEqual(result.deliveryPickupPoint, { id: "CG341", provider: "tcg-locker", name: "Sandton City Locker" });
+  assert.equal(result.options.length, 2);
+});
+
+test("206.8 locker test quote: needs a locker id from the search, never an address", async () => {
+  enableCourier();
+  forbidDatabaseChanges();
+  const calls = mockFetch(() => ({ status: 200, json: RATES }));
+  await assert.rejects(
+    () => getTestQuote({ destinationType: "locker", pickupPoint: { id: "bad id <script>" }, parcels: [FLYER] }),
+    (error: unknown) => error instanceof CourierTestQuoteError && error.kind === "VALIDATION" && error.fieldErrors.some((f) => f.field === "pickupPoint.id")
+  );
+  assert.equal(calls.length, 0);
+  const noProvider = mockFetch(() => ({ status: 200, json: RATES }));
+  await getTestQuote({ destinationType: "locker", pickupPoint: { id: "CG341" }, parcels: [FLYER] });
+  assert.equal("delivery_pickup_point_provider" in noProvider[0]!.body, false);
+});

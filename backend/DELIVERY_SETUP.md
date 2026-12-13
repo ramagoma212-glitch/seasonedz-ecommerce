@@ -780,3 +780,45 @@ a delivery fee or the threshold, and there is no dynamic delivery pricing.
 - Costs are never returned by any public endpoint or shown to customers.
 - Migration `20261216000000_product_costs_m206_7` (additive: two nullable
   columns) was applied to production before the code was deployed.
+
+### Milestone 206.8: courier checks (lockers, waybill, tracking)
+
+**Admin, then Courier, then Courier checks** (`/admin/courier-checks`,
+ADMIN accounts only). Read-only checks against the live Courier Guy
+account. Nothing here books a shipment, saves an order or costs anything,
+and checkout is not affected. Chargeable booking, automatic booking and the
+checkout locker picker all stay off.
+
+1. **Find lockers.** `GET /pickup-points?search=...&type=locker` (or every
+   pickup point). Shows what Courier Guy answered, the lockers this site
+   could read, and the raw field names of the first result. If some
+   results "could not be read", the field names differ from what the code
+   expects and must be corrected before the locker picker is switched on.
+2. **Price a parcel to a locker.** Uses the Test quote (`POST /rates`
+   only) with `delivery_pickup_point_id` (and
+   `delivery_pickup_point_provider` when known) instead of an address:
+   exactly what a locker order sends. Compared with the R60 locker fee.
+3. **Waybill and tracking for a shipment booked in the portal.** For a
+   shipment the owner booked themselves in the Courier Guy portal:
+   `GET /shipments/label?id=<shipment number>` (PDF or link) and
+   `GET /tracking/shipments?tracking_reference=...` (then `?waybill=...`
+   if the first name is refused). Both only read.
+4. **Tracking messages (webhook).** New in this milestone:
+   - **Observe only** (the default, `CourierSettings.trackingSyncObserveOnly`):
+     an authenticated tracking message is logged with the order it would
+     match, and nothing else happens: no order or shipping change, no
+     customer email. If the setting cannot be read, the message is only
+     logged (fail safe).
+   - Every authenticated message is listed on the Courier checks page
+     (`CourierWebhookReceipt`: time, result, status word, waybill
+     references, matching order, top-level field names; no secrets and no
+     customer details).
+   - To verify: register the webhook in the portal (steps above), set
+     `COURIER_GUY_STATUS_SYNC_ENABLED=true` in Render, and watch messages
+     arrive for a shipment booked in the portal. When the status words and
+     matches look right, press **Start applying tracking to orders**.
+   - On 13 December 2026 no order had a courier shipment id or tracking
+     number, so no past order can be matched by a tracking message.
+- Migration `20261217000000_courier_checks_m206_8` (additive: one column
+  with a safe default and one new table, RLS on, no public grants) was
+  applied to production before the code was deployed.

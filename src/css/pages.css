@@ -2499,3 +2499,29 @@
     content: none;
   }
 }
+
+/* Milestone 206.8: courier checks. */
+.admin-courier-check__lockers {
+  list-style: none;
+  margin: var(--space-md) 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.admin-courier-check__lockers li {
+  display: grid;
+  gap: var(--space-xs);
+  padding: var(--space-sm) var(--space-md);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  overflow-wrap: anywhere;
+}
+
+.admin-courier-check__lockers li .btn {
+  justify-self: start;
+}
+
+[data-admin-courier-checks] code {
+  overflow-wrap: anywhere;
+}

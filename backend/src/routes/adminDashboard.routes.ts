@@ -22,7 +22,14 @@
 
 import { Router } from "express";
 import { requireAdminAuth } from "../middleware/requireAdminAuth.middleware.js";
-import { courierTestQuoteRateLimiter } from "../middleware/rateLimit.middleware.js";
+import { courierChecksRateLimiter, courierTestQuoteRateLimiter } from "../middleware/rateLimit.middleware.js";
+import {
+  courierCheckPickupPointsHandler,
+  courierCheckTrackingHandler,
+  courierCheckWaybillHandler,
+  courierChecksOverviewHandler,
+  courierTrackingModeHandler,
+} from "../controllers/adminCourierChecks.controller.js";
 import { listProductCostsHandler, profitReportHandler, updateProductCostHandler, updateVariantCostHandler } from "../controllers/adminProfitability.controller.js";
 import {
   getDashboardHandler,
@@ -130,6 +137,13 @@ router.get("/orders/:orderNumber/courier/waybill", courierWaybillHandler);
 router.get("/courier/lockers", adminLockerSearchHandler);
 // Milestone 206.5: owner/admin test quote (POST /rates only, nothing stored).
 router.post("/courier/test-quote", courierTestQuoteRateLimiter, courierTestQuoteHandler);
+// Milestone 206.8: owner courier checks (ADMIN role only, checked in the
+// controller). Read-only GETs to Courier Guy; no shipment is ever created.
+router.get("/courier/checks", courierChecksOverviewHandler);
+router.get("/courier/checks/pickup-points", courierChecksRateLimiter, courierCheckPickupPointsHandler);
+router.get("/courier/checks/waybill", courierChecksRateLimiter, courierCheckWaybillHandler);
+router.get("/courier/checks/tracking", courierChecksRateLimiter, courierCheckTrackingHandler);
+router.put("/courier/checks/tracking-mode", courierTrackingModeHandler);
 router.get("/courier/settings", getCourierSettingsHandler);
 router.put("/courier/settings", updateCourierSettingsHandler);
 router.get("/courier/packaging-profiles", listPackagingProfilesHandler);

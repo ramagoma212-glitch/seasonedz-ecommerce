@@ -10,6 +10,7 @@ import { rerenderCurrentRoute } from "./router.js";
 import { escapeHtml } from "./search.js";
 import { renderQuoteOptionList } from "../components/adminFulfilmentPanel.js";
 import { TEST_QUOTE_PRESETS, renderTestQuoteError, renderTestQuoteResults } from "../pages/adminCourierTestQuote.js";
+import { renderLockerCheck, renderTrackingCheck } from "../pages/adminCourierChecks.js";
 
 function panelFor(element) {
   return element.closest("[data-fulfilment-order]");
@@ -356,9 +357,122 @@ function setupCourierTestQuote() {
   });
 }
 
+// --- Milestone 206.8: owner courier checks (read-only) ---------------------------
+
+function checkBanner(selector, error) {
+  const banner = document.querySelector(selector);
+  if (!banner) return;
+  if (!error) {
+    banner.hidden = true;
+    banner.textContent = "";
+    return;
+  }
+  banner.textContent = error instanceof ApiError && error.message ? error.message : "Could not reach the Seasonedz server. Check your connection and try again.";
+  banner.hidden = false;
+}
+
+async function runCheck(button, bannerSelector, work) {
+  checkBanner(bannerSelector, null);
+  const label = button ? button.textContent : "";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "Asking Courier Guy...";
+  }
+  try {
+    await work();
+  } catch (error) {
+    if (isUnauthenticated(error)) {
+      redirectToAdminLogin();
+      return;
+    }
+    checkBanner(bannerSelector, error);
+  } finally {
+    if (button && button.isConnected) {
+      button.disabled = false;
+      button.textContent = label;
+    }
+  }
+}
+
+function setupCourierChecks() {
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (form.matches("[data-courier-check-lockers-form]")) {
+      event.preventDefault();
+      const data = new FormData(form);
+      const output = document.querySelector("[data-courier-check-lockers-output]");
+      runCheck(form.querySelector('button[type="submit"]'), "[data-courier-check-lockers-banner]", async () => {
+        const response = await api.checkPickupPoints(String(data.get("search") || ""), String(data.get("type") || "locker"));
+        if (output) output.innerHTML = renderLockerCheck(response.data);
+      });
+      return;
+    }
+    if (form.matches("[data-courier-check-waybill-form]")) {
+      event.preventDefault();
+      const output = form.querySelector("[data-courier-check-waybill-output]");
+      const shipmentId = String(new FormData(form).get("shipmentId") || "").trim();
+      runCheck(form.querySelector('button[type="submit"]'), "[data-courier-check-waybill-banner]", async () => {
+        if (output) output.innerHTML = "";
+        const waybill = await api.openCheckWaybill(shipmentId);
+        if (output && waybill.url) {
+          output.innerHTML = `<p class="admin-fulfilment__note" data-courier-check-waybill-ok>Courier Guy returned the waybill ${waybill.isBlob ? "as a PDF" : "as a link"}. <a href="${escapeHtml(waybill.url)}" target="_blank" rel="noopener">Open the waybill</a></p>`;
+        }
+      });
+      return;
+    }
+    if (form.matches("[data-courier-check-tracking-form]")) {
+      event.preventDefault();
+      const output = document.querySelector("[data-courier-check-tracking-output]");
+      const reference = String(new FormData(form).get("reference") || "").trim();
+      runCheck(form.querySelector('button[type="submit"]'), "[data-courier-check-tracking-banner]", async () => {
+        const response = await api.checkTracking(reference);
+        if (output) output.innerHTML = renderTrackingCheck(response.data);
+      });
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    const quoteButton = event.target.closest("[data-action='courier-check-locker-quote']");
+    if (quoteButton) {
+      const output = document.querySelector("[data-courier-check-locker-quote-output]");
+      const num = (id) => document.getElementById(id)?.value ?? "";
+      const feeRaw = document.querySelector("[data-courier-check-locker-fee]")?.value ?? "";
+      runCheck(quoteButton, "[data-courier-check-locker-quote-banner]", async () => {
+        if (output) output.innerHTML = "";
+        try {
+          const response = await api.courierTestQuote({
+            destinationType: "locker",
+            pickupPoint: { id: quoteButton.dataset.id, provider: quoteButton.dataset.provider || null, name: quoteButton.dataset.name || null },
+            parcels: [{ weightKg: num("courierCheckWeight"), lengthCm: num("courierCheckLength"), widthCm: num("courierCheckWidth"), heightCm: num("courierCheckHeight") }],
+          });
+          if (output) output.innerHTML = renderTestQuoteResults(response.data, { fee: feeRaw === "" ? null : Number(feeRaw), feeLabel: "the locker fee" });
+          output?.scrollIntoView({ block: "nearest" });
+        } catch (error) {
+          if (error instanceof ApiError && !isUnauthenticated(error) && output) {
+            output.innerHTML = `<div class="form-banner form-banner--error" data-courier-check-locker-quote-error>${renderTestQuoteError(error)}</div>`;
+            return;
+          }
+          throw error;
+        }
+      });
+      return;
+    }
+    const modeButton = event.target.closest("[data-action='courier-check-tracking-mode']");
+    if (modeButton) {
+      const observeOnly = modeButton.dataset.observe === "true";
+      if (!observeOnly && !window.confirm("Tracking messages will then change order statuses and may email customers. Only do this once the logged messages look right. Continue?")) return;
+      runCheck(modeButton, "[data-courier-check-mode-banner]", async () => {
+        const response = await api.setTrackingMode(observeOnly);
+        done(response.message || "Saved.");
+      });
+    }
+  });
+}
+
 export function setupAdminFulfilment() {
   setupCourierSettingsForms();
   setupCourierTestQuote();
+  setupCourierChecks();
   document.addEventListener("change", (event) => {
     const typeSelect = event.target.closest("[data-packaging-type-select]");
     if (typeSelect) {

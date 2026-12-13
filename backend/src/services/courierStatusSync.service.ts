@@ -198,6 +198,13 @@ async function resolveShipmentByIdentifiers(candidateIdentifiers: string[]) {
   return rows[0];
 }
 
+// Milestone 206.8: read-only. Which order a tracking message would match,
+// without changing anything (used while tracking is in observe-only mode).
+export async function findOrderNumberForTrackingReferences(candidateIdentifiers: string[]): Promise<string | null> {
+  const shipment = await resolveShipmentByIdentifiers(candidateIdentifiers);
+  return shipment?.order.orderNumber ?? null;
+}
+
 // The one entry point courierWebhook.controller.ts calls per event.
 // Runs in one transaction: resolve shipment, apply exclusion guards,
 // map the status, apply effects (or safely no-op). Never throws for a

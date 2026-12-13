@@ -400,6 +400,16 @@ export const courierTestQuoteRateLimiter = rateLimit({
   handler: rateLimitHandler,
 });
 
+// Milestone 206.8: owner courier checks (locker search, waybill and
+// tracking lookups). Read-only Courier Guy calls, a testing session only.
+export const courierChecksRateLimiter = rateLimit({
+  windowMs: FIFTEEN_MINUTES_MS,
+  limit: 40,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+
 export const lockerSearchRateLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 20,

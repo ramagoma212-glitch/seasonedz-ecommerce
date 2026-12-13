@@ -201,7 +201,7 @@ export const courierTestQuoteHandler = handler(async (req, res, actor) => {
   }
   try {
     const result = await getTestQuote(body(req));
-    console.info(`[courier-guy] test quote by admin=${actor.adminUserId}: ${result.parcels.length} parcel(s) to ${result.deliveryAddress.zone}, ${result.options.length} option(s)`);
+    console.info(`[courier-guy] test quote by admin=${actor.adminUserId}: ${result.parcels.length} parcel(s) to ${result.deliveryAddress ? result.deliveryAddress.zone : "a locker"}, ${result.options.length} option(s)`);
     sendSuccess(res, { message: "Test quote retrieved. Nothing was booked or saved.", data: result });
   } catch (error) {
     if (error instanceof CourierTestQuoteError) {
