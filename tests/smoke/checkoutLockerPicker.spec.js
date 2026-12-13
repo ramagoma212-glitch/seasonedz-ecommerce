@@ -76,6 +76,7 @@ async function fillDetails(page, { payment = "bank-transfer" } = {}) {
 async function searchFor(page, text) {
   await page.locator("[data-locker-search]").fill(text);
   await page.locator('[data-action="search-lockers"]').click();
+  await expect(page.locator("[data-locker-status]")).toContainText("found");
 }
 
 const visibleOptions = (page) => page.locator("[data-locker-results] > li:not([hidden]) .locker-option");
@@ -309,6 +310,21 @@ test.describe("Checkout locker picker", () => {
     await page.keyboard.press("Enter");
     await expect(page.locator("[data-locker-selected-name]")).toHaveText("Locker 3");
     expect(calls.orders).toHaveLength(0);
+  });
+
+  test("206.11 the same search is not run twice, so a locker picked meanwhile stays picked", async ({ page }) => {
+    const calls = await setup(page, { lockers: MANY });
+    await page.locator('input[name="deliveryMethod"][value="COURIER_LOCKER"]').check();
+    await page.locator("[data-locker-search]").fill("Hatfield");
+    // Let the typing search run on its own, then press Search for the same words.
+    await expect(page.locator("[data-locker-status]")).toContainText("found", { timeout: 5000 });
+    await page.locator("[data-locker-search]").focus();
+    await page.locator("[data-locker-search]").press("Enter");
+    await page.locator('[data-action="search-lockers"]').click();
+    expect(calls.searches).toEqual(["Hatfield"]);
+    // A different search still runs.
+    await searchFor(page, "Pretoria");
+    expect(calls.searches).toEqual(["Hatfield", "Pretoria"]);
   });
 
   test("206.10 a locker order paid by PayFast still initiates PayFast with the same order", async ({ page }) => {

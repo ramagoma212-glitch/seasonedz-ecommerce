@@ -1256,6 +1256,13 @@ async function runLockerSearch(picker) {
     if (status) status.textContent = "Type at least 2 characters of a suburb, town, postal code or locker name.";
     return;
   }
+  // Milestone 206.11: the same search already shown (or still loading) is
+  // not run again: a second identical answer would redraw the list and
+  // undo a locker the customer had just picked. A failed search can be
+  // retried.
+  if (picker.dataset.lockerQuery === query && picker.dataset.lockerSearchState !== "failed") return;
+  picker.dataset.lockerQuery = query;
+  picker.dataset.lockerSearchState = "loading";
   // Only the latest search may draw its results (a slow earlier answer
   // must not replace a newer one).
   const searchId = String(Number(picker.dataset.lockerSearchId || "0") + 1);
@@ -1264,6 +1271,7 @@ async function runLockerSearch(picker) {
   try {
     const response = await searchLockers(query);
     if (picker.dataset.lockerSearchId !== searchId) return;
+    picker.dataset.lockerSearchState = "done";
     const lockers = response?.data?.lockers || [];
     if (results) results.innerHTML = renderLockerChoices(lockers, { visible: LOCKER_RESULTS_FIRST });
     if (more) more.hidden = lockers.length <= LOCKER_RESULTS_FIRST;
@@ -1276,6 +1284,7 @@ async function runLockerSearch(picker) {
     }
   } catch (error) {
     if (picker.dataset.lockerSearchId !== searchId) return;
+    picker.dataset.lockerSearchState = "failed";
     if (results) results.innerHTML = "";
     if (more) more.hidden = true;
     if (status) status.textContent = error instanceof ApiError && error.status === 429 ? "Too many searches. Please wait a minute and try again." : "Locker search isn't working right now. Please try again shortly, or choose another delivery option.";
