@@ -499,13 +499,46 @@ test("when Courier Guy allows two parcels per locker shipment, the order is one 
   assert.equal(db.shipping.trackingNumber, "L950");
 });
 
-test("automatic booking never books an order that needs separate shipments", async () => {
-  enableCourier({ autoBookingEnabled: true });
-  const db = fakeDb(orderRow(LOCKER), { bookingCostLimit: new Prisma.Decimal(500) });
+// Milestone 206.13: once released after the pilot, split locker orders book
+// every shipment automatically, under the same limits for the whole order.
+const RELEASED_SPLIT = {
+  bookingCostLimit: new Prisma.Decimal(500),
+  dailyCourierSpendLimit: new Prisma.Decimal(1000),
+  autoBookingReleasedAt: new Date("2026-12-20T08:00:00Z"),
+  serviceParcelLimits: [{ code: "ECO", maxWeightKg: 5, maxSizeCm: [60, 41, 19] }],
+};
+function stubSpendToday() {
+  stub(prisma.shipping, "aggregate", async () => ({ _sum: { courierCost: null } }));
+  stub(prisma.courierShipmentPart, "aggregate", async () => ({ _sum: { courierCost: null } }));
+  stub(prisma.shipping, "findMany", async () => []);
+}
+
+test("206.13 automatic booking books every shipment of a split locker order once released", async () => {
+  enableCourier({ autoBookingEnabled: true, lockerServiceCodes: ["ECO"] });
+  const db = fakeDb(orderRow(LOCKER), RELEASED_SPLIT);
+  stubSpendToday();
+  const calls = fakeFetch({
+    "/rates": { json: RATES },
+    "/shipments": [{ json: { id: 901, short_tracking_reference: "L901", rate: 95 } }, { json: { id: 902, short_tracking_reference: "L902", rate: 96 } }],
+  });
+  await autoBookAfterPacking("SG-2026-MULT");
+  await flush();
+  assert.equal(shipmentCalls(calls).length, 2);
+  assert.deepEqual(db.parts.map((p) => [p.partIndex, p.status]), [[1, "BOOKED"], [2, "BOOKED"]]);
+  assert.ok(db.shipping.courierBookedAt instanceof Date);
+  assert.equal(db.shipping.dispatchApprovedByAdminUserId, null);
+  assert.ok(db.events.some((e) => e.type === "BOOKING_APPROVED" && /Automatic booking started/.test(e.message)));
+});
+
+test("206.13 a split order above the per-order limit (whole order) is held, no shipment booked", async () => {
+  enableCourier({ autoBookingEnabled: true, lockerServiceCodes: ["ECO"] });
+  const db = fakeDb(orderRow(LOCKER), { ...RELEASED_SPLIT, bookingCostLimit: new Prisma.Decimal(150) });
+  stubSpendToday();
   const calls = fakeFetch({ "/rates": { json: RATES } });
   await autoBookAfterPacking("SG-2026-MULT");
   assert.equal(shipmentCalls(calls).length, 0);
-  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_SKIPPED" && /2 separate courier shipments/.test(e.message)));
+  assert.equal(db.parts.length, 0);
+  assert.match(String(db.shipping.autoBookingHeldReason), /2 shipments together cost R190.00/);
 });
 
 test("waybills: one per shipment of a split order; asking without a shipment number is refused", async () => {

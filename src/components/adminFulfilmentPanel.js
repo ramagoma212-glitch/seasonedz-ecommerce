@@ -403,8 +403,8 @@ function renderParcelStep(order, f, profiles) {
         ${
           f.packedAt
             ? `<p class="admin-fulfilment__done">Packed ${formatDateTime(f.packedAt)}.</p>`
-            : `<p>${parcelCount > 1 ? `Pack the items into ${parcelCount} flyers as listed, write the parcel number on each, then confirm.` : "Pack the items in this packaging, then confirm."} Nothing needs typing.</p>
-               <button type="button" class="btn btn--primary btn--sm" data-action="fulfilment-confirm-packed">Confirm packed</button>`
+            : `<p>${parcelCount > 1 ? `Pack the items into ${parcelCount} flyers as listed, write the parcel number on each, then press Pack and confirm.` : "Pack the items in this packaging, then press Pack and confirm."} Nothing needs typing.${f.courier.autoBookingActive && ready ? " The courier is then booked automatically within your limits, and the waybill is ready to print." : ""}</p>
+               <button type="button" class="btn btn--primary btn--sm" data-action="fulfilment-confirm-packed">Pack and confirm</button>`
         }
         ${!ready ? `<p class="admin-fulfilment__muted"><button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-recalculate">Choose packaging again</button></p>` : ""}
         ${f.parcelSource === "STAFF_ALLOCATION" ? `<p class="admin-fulfilment__muted">Staff chose these parcels. <button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-allocation-reset">Back to the automatic plan</button></p>` : ""}
@@ -478,6 +478,9 @@ function renderApproveStep(order, f) {
   const groupCount = shipmentGroups(f).length || 1;
   const covers =
     parcelCount > 1 ? `The quote covers all ${parcelCount} parcels${groupCount > 1 ? ` as ${groupCount} separate shipments` : " in one shipment"}.` : "The quote uses the parcel saved above.";
+  const autoNote = f.courier.autoBookingActive
+    ? `<p class="admin-fulfilment__muted" data-fulfilment-auto-note>Automatic booking is on: packed orders book themselves within your limits${limit !== null ? ` (${formatCurrency(limit)} per order` : ""}${f.courier.dailyCourierSpendLimit !== null && f.courier.dailyCourierSpendLimit !== undefined ? `, ${formatCurrency(f.courier.dailyCourierSpendLimit)} per day)` : limit !== null ? ")" : ""}. Approve here only an order it left for a person.</p>`
+    : "";
   const approveNote = !f.canApproveDispatch
     ? `<p class="admin-fulfilment__warning">Only an admin can approve a courier booking. Ask an admin to approve this one.</p>`
     : !f.courier.bookingEnabled
@@ -486,6 +489,7 @@ function renderApproveStep(order, f) {
   return `
     <div class="admin-fulfilment__step" data-fulfilment-approve>
       <h4>2. Review the quote and approve dispatch</h4>
+      ${autoNote}
       <p class="admin-fulfilment__muted">${covers}${limit !== null ? ` Your booking cost limit is ${formatCurrency(limit)} for the whole order; anything above it needs an extra confirmation.` : " No booking cost limit is set (Courier Settings)."}</p>
       <button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-quote" ${f.courier.connected ? "" : "disabled"}>${f.quote ? "Refresh quote" : "Get courier quote"}</button>
       <div data-fulfilment-quote-results data-delivery-fee="${numberValue(f.costs?.deliveryCharged)}" data-packaging-cost="${numberValue(f.costs?.packagingCost)}">${renderStoredQuote(f)}</div>
@@ -564,9 +568,37 @@ function renderShipmentsStep(order, f) {
         </table>
       </div>
       <div class="order-confirmation__row"><span>Booked so far</span><span>${bookedShipments(f).length} of ${shipments.length}, ${formatCurrency(total)}</span></div>
+      ${bookedShipments(f).length ? renderWaybillState(f) : ""}
+      ${f.courier.connected ? renderTrackingLookup(bookedShipments(f).map((p) => p.trackingNumber)) : ""}
       ${booked ? `<p class="admin-fulfilment__muted">Each shipment shows its own latest Courier Guy status. When automatic tracking is set to apply updates, the order moves on only once every shipment has reached that stage, so it is marked delivered only when all of them are delivered. While tracking is observe only, mark this order shipped and delivered yourself.</p>` : ""}
     </div>
   `;
+}
+
+// Milestone 206.13: after a booking the server checks that Courier Guy has
+// the waybill; the latest result per shipment is shown here.
+function renderWaybillState(f) {
+  // Events come newest first. A split order has one check per shipment, so
+  // every check since the last booking counts: any not ready is shown.
+  const events = f.events || [];
+  const lastBooked = events.findIndex((e) => e.type === "BOOKED");
+  const checks = (lastBooked === -1 ? events : events.slice(0, lastBooked)).filter((e) => e.type === "WAYBILL_READY" || e.type === "WAYBILL_NOT_READY");
+  if (!checks.length) return "";
+  const notReady = checks.filter((e) => e.type === "WAYBILL_NOT_READY");
+  return notReady.length
+    ? notReady.map((e) => `<p class="admin-fulfilment__warning" data-fulfilment-waybill-state="not-ready">${escapeHtml(e.message)}</p>`).join("")
+    : `<p data-fulfilment-waybill-state="ready"><span class="admin-badge admin-badge--success">Waybill ready to print</span></p>`;
+}
+
+// Milestone 206.13: a read-only Courier Guy tracking lookup (admins only).
+function renderTrackingLookup(references) {
+  const refs = references.filter(Boolean);
+  if (!refs.length) return "";
+  return `
+    <div class="admin-fulfilment__row" data-fulfilment-tracking-lookup>
+      ${refs.map((ref, i) => `<button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-tracking-lookup" data-reference="${escapeHtml(ref)}">Look up tracking${refs.length > 1 ? ` ${i + 1}` : ""}</button>`).join("")}
+    </div>
+    <div data-fulfilment-tracking-result></div>`;
 }
 
 function renderBookedStep(order, f) {
@@ -583,7 +615,8 @@ function renderBookedStep(order, f) {
       ${s.courierBookedAt ? `<div class="order-confirmation__row"><span>Booked</span><span>${formatDateTime(s.courierBookedAt)}</span></div>` : ""}
       ${renderLatestCourierStatus(s)}
       ${(f.courierParcelsDelivered || []).length && (f.courierParcelReferences || []).length > 1 && s.status !== "DELIVERED" ? `<div class="order-confirmation__row" data-fulfilment-parcels-delivered><span>Parcels delivered</span><span>${f.courierParcelsDelivered.length} of ${f.courierParcelReferences.length}. The order is marked delivered once every parcel is.</span></div>` : ""}
-      ${s.courierShipmentId ? `<button type="button" class="btn btn--primary btn--sm" data-action="fulfilment-waybill" ${f.courier.connected ? "" : "disabled"}>Open waybill to print</button>` : `<p class="admin-fulfilment__muted">This booking was recorded by hand, so print the waybill from the Courier Guy portal.</p>`}
+      ${s.courierShipmentId ? `${renderWaybillState(f)}<button type="button" class="btn btn--primary btn--sm" data-action="fulfilment-waybill" ${f.courier.connected ? "" : "disabled"}>Open waybill to print</button>` : `<p class="admin-fulfilment__muted">This booking was recorded by hand, so print the waybill from the Courier Guy portal.</p>`}
+      ${f.courier.connected ? renderTrackingLookup([s.trackingNumber]) : ""}
     </div>
   `;
 }
@@ -641,6 +674,17 @@ function renderCollectionPanel(order, f) {
   `;
 }
 
+// Milestone 206.13: automatic booking left this packed order for a person.
+function renderAutoHeld(order, f) {
+  if (!f.autoBookingHeldReason || isBooked(order)) return "";
+  return `
+    <div class="admin-fulfilment__step admin-fulfilment__step--alert" data-fulfilment-auto-held>
+      <h4>Needs a person</h4>
+      <p>${escapeHtml(f.autoBookingHeldReason)}</p>
+      <p class="admin-fulfilment__muted">Approve the booking below, or fix the cause and press Pack and confirm again${f.autoBookingHeldAt ? ` (held ${formatDateTime(f.autoBookingHeldAt)})` : ""}.</p>
+    </div>`;
+}
+
 export function renderFulfilmentPanel(order, profiles = []) {
   const f = order.fulfilment;
   if (!f) return "";
@@ -651,6 +695,7 @@ export function renderFulfilmentPanel(order, profiles = []) {
       <h3>Fulfilment</h3>
       <p class="admin-fulfilment__stage"><span class="admin-badge admin-badge--neutral">${escapeHtml(stage.label)}</span> ${escapeHtml(stage.hint)}</p>
       ${renderCourierStatusNotice(f.courier)}
+      ${renderAutoHeld(order, f)}
       <div class="form-banner form-banner--error" data-fulfilment-banner hidden></div>
       ${order.paymentStatus === "PAID" ? `${renderLocker(order, f)}${renderParcelStep(order, f, profiles)}${renderApproveStep(order, f)}` : ""}
       ${renderReconcileStep(f)}

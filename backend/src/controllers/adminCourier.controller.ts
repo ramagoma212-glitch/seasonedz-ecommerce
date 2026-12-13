@@ -28,6 +28,8 @@ import {
   setOrderLocker,
 } from "../services/courierFulfilment.service.js";
 import { loadStoreDefaultProfileId, refreshOpenOrderPackaging } from "../services/packaging.service.js";
+import { getAutomationReadiness } from "../services/courierAutomation.service.js";
+import { KNOWN_STATUS_STAGE } from "../services/courierStatusSync.service.js";
 import { ProductMeasurementError, listProductMeasurements, updateProductMeasurements, updateVariantMeasurements } from "../services/productMeasurements.service.js";
 import {
   CourierSettingsError,
@@ -145,7 +147,15 @@ export const recordParcelHandler = handler(async (req, res, actor) => {
   const orderNumber = orderNumberFrom(req, res);
   if (!orderNumber) return;
   const result = await recordParcelAndPacking(orderNumber, body(req), actor);
-  sendSuccess(res, { message: result.packed ? "Parcel recorded and order confirmed packed." : "Parcel details saved.", data: result });
+  const message =
+    result.automaticBooking === "BOOKED"
+      ? "Packed and booked with The Courier Guy automatically. Print the waybill below."
+      : result.automaticBooking === "HELD"
+        ? "Packed. Automatic booking needs a person for this order: see the note on the order."
+        : result.packed
+          ? "Order confirmed packed."
+          : "Parcel details saved.";
+  sendSuccess(res, { message, data: result });
 });
 
 export const markReadyForCollectionHandler = handler(async (req, res, actor) => {
@@ -214,8 +224,13 @@ export const courierTestQuoteHandler = handler(async (req, res, actor) => {
 });
 
 export const getCourierSettingsHandler = handler(async (_req, res) => {
-  const [settings, packagingProfiles, status] = await Promise.all([getCourierSettings(), listPackagingProfiles(), getCourierIntegrationStatus()]);
-  sendSuccess(res, { message: "Courier settings retrieved", data: { settings, packagingProfiles, status } });
+  const [settings, packagingProfiles, status, automation] = await Promise.all([
+    getCourierSettings(),
+    listPackagingProfiles(),
+    getCourierIntegrationStatus(),
+    getAutomationReadiness(Object.keys(KNOWN_STATUS_STAGE)),
+  ]);
+  sendSuccess(res, { message: "Courier settings retrieved", data: { settings, packagingProfiles, status, automation } });
 });
 
 export const updateCourierSettingsHandler = handler(async (req, res, actor) => {

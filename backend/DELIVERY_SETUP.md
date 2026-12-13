@@ -987,3 +987,84 @@ None of these block a manual booking (staff always measure the packed parcel). T
 - **Marker set 60 colours (SG-0012):** no weight or size.
 - **Crayons 12 colours (SG-0006):** weight below the scale's resolution; no size.
 - **Bundles:** nothing needed; they add up their parts.
+
+## Milestone 206.13: automatic courier fulfilment
+
+Goal: staff pack, press **Pack and confirm**, print the waybill and hand the parcel over. Everything else happens by itself once the first real shipment has proven the connection.
+
+### What is automatic
+
+- **After verified payment:** packaging is chosen, the parcel's weight and size are worked out, a several-item order is split over as many A4 flyers as it needs, and a Courier Guy quote is fetched (all from 206.1 to 206.3, unchanged).
+- **Pack and confirm** (one button on the order): once automatic booking is released, this also books the courier and waits for the answer, so the message says straight away whether the order is booked.
+  - Door delivery: the cheapest approved service Courier Guy offers that can carry the parcels (`LPF` or `ECO`).
+  - Locker delivery: the smallest compartment the parcel fits (`D2LS`, then `D2LM`, then `D2LL`), checked against the limits in Courier Settings.
+  - Split orders: every shipment is booked, each with its own tracking number and waybill.
+- **Waybill:** right after booking the site checks Courier Guy has it. The order shows "Waybill ready to print"; staff press **Open waybill to print**.
+- **References:** shipment id, tracking number and parcel references are saved on the order (or on each shipment of a split order).
+- **Customer emails:** the dispatch email with every tracking number goes out after booking. Collected, out for delivery and delivered emails follow from tracking messages once observe only is switched off.
+- **Tracking:** Courier Guy's signed tracking messages update the order (once observe only is off). **Look up tracking** on a booked order asks Courier Guy directly, read only.
+- **Delivered:** only when every parcel and every shipment of the order is delivered (206.11).
+- **Costs and profit:** the actual courier cost is saved at booking and feeds Courier costs and Profit.
+
+### Safety controls
+
+- Never books unpaid, cancelled, collection or digital-only orders, an order already booked, or parcels whose measurements are not verified.
+- **Per-order courier limit** (Courier Settings): automatic booking never goes over it; for a split order it covers the whole order. A person booking above it confirms first.
+- **Daily courier limit** (new): the most spent on bookings in one South African day, counting bookings in progress and bookings with an unknown outcome. Automatic booking stops for the day at the limit; a person booking over it confirms first. Two bookings at the same moment can't both slip under it.
+- **No duplicates:** one atomic claim per order (and per shipment), so a retry, a double click, a refresh or a server restart can't book twice. An unknown outcome locks the order until someone checks the Courier Guy portal and reconciles it on the order; it is never retried automatically.
+- **Pilot gate:** automatic booking stays off until an admin presses **Release automatic booking** in Courier Settings, and that button stays locked until the site has seen: a real booking made through Admin, its waybill, a working tracking lookup, and a tracking message that matched an order with a status word the site recognises, plus both limits set. **Pause automatic booking** is always available.
+- **Exceptions list:** every order automatic booking leaves for a person (over a limit, no suitable service, unverified parcel, locker limits missing, a failed or unknown booking) shows in Orders, Exceptions with a "Needs a person" note saying why. Pressing Pack and confirm again after fixing the cause tries again.
+- Prices are untouched: collection free, locker R60, door R90, free delivery from R350.
+
+### What still needs a person
+
+- Packing, pressing **Pack and confirm**, printing the waybill and handing the parcel over.
+- Orders in the Exceptions list.
+- Reconciling a booking with an unknown outcome (check the Courier Guy portal first).
+- Until the measurements below are verified, every automatic parcel is an estimate, so automatic booking holds those orders: staff weigh and measure the packed parcel and approve by hand.
+
+### Not verified yet (needs the pilot shipment)
+
+- The real booking response, the waybill response, the tracking lookup response and the tracking message format. Courier Guy's documentation can't be read by automated tools, and no shipment has been booked.
+
+### Exact Render settings
+
+| Setting | Now (pilot) | After the pilot is proven |
+|---|---|---|
+| `COURIER_GUY_ENABLED` | `true` | `true` |
+| `COURIER_GUY_BOOKING_ENABLED` | `false`; `true` only while booking the pilot | `true` |
+| `COURIER_GUY_AUTO_BOOKING_ENABLED` | `false` | `true` |
+| `COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` | `LPF,ECO` | `LPF,ECO` |
+| `COURIER_GUY_LOCKER_SERVICE_CODES` | not set (default `D2LS - ECO,D2LM - ECO,D2LL - ECO`) | same |
+| `COURIER_GUY_STATUS_SYNC_ENABLED` | `true` | `true` |
+| `COURIER_GUY_WEBHOOK_SECRET` | set (matches the portal) | same |
+| `COURIER_GUY_LOCKER_PICKER_ENABLED` | `true` | `true` |
+
+Turning the two booking switches on after the pilot does not start automatic booking by itself: it still waits for **Release automatic booking** in Admin.
+
+### Admin settings the owner must enter (Courier Settings, Booking rules)
+
+- **Per-order courier limit:** not set yet. Real prices seen so far, including VAT and fuel: door R109 to R141 (`ECO`) or R129 (`LPF`); locker R97 (small), R130 (medium), R192 (large). A two-flyer locker order is two shipments, about R194. A limit of about R200 covers normal orders; anything above it waits for you.
+- **Daily courier limit:** not set yet. Choose what you are comfortable spending in one day without looking, for example your busiest day's orders times R150.
+- **Locker compartment limits:** already entered (D2LS 5 kg 60 x 41 x 8 cm, D2LM 10 kg 60 x 41 x 19 cm, D2LL 15 kg 60 x 41 x 41 cm).
+
+### Physical measurements still outstanding
+
+Until these are entered and ticked as verified, automatic packaging stays an estimate and automatic booking holds those orders for a person:
+
+1. **Courier Guy A4 Flyer:** weigh one empty flyer, measure the usable flat size (without the seal flap), set the height allowance and cost, tick Verified.
+2. **Books SG-0001 to SG-0004:** measure each book's thickness and tick the size as verified.
+3. **Marker set 24 colours (SG-0011):** check 20 x 18 x 3 cm and tick verified.
+4. **Marker set 60 colours (SG-0012):** weigh and measure.
+5. **Crayons 12 colours (SG-0006):** measure the size (the weight stays "too light for the scale"; staff weigh the packed parcel).
+
+### Controlled activation
+
+1. **Pilot (now):** for the first real paid order, pack it, press **Pack and confirm**, set `COURIER_GUY_BOOKING_ENABLED=true` in Render, then **Approve & book courier** on the order. Print the waybill, hand it over, set the booking switch back to `false`.
+2. Once Courier Guy has collected the parcel, press **Look up tracking** on the order, and check Courier checks, section 4: the messages should show the order and "recognised".
+3. Courier Settings, **Automatic booking** shows a tick for each step. When booking, waybill, tracking lookup and tracking messages are all ticked:
+   - enter both limits in Booking rules;
+   - switch observe only off in Courier checks (tracking then updates orders and emails customers);
+   - in Render set `COURIER_GUY_BOOKING_ENABLED=true` and `COURIER_GUY_AUTO_BOOKING_ENABLED=true`;
+   - press **Release automatic booking**.
+4. From then on: staff pack, press **Pack and confirm**, print the waybill. Check Orders, Exceptions now and then. Press **Pause automatic booking** at any time to go back to approving every booking.

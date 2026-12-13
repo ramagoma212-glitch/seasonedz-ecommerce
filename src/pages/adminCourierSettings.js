@@ -31,7 +31,7 @@ function renderStatus(status) {
       <div class="order-confirmation__row"><span>Mode</span><span>${escapeHtml(humanizeEnum(status.mode))}${status.baseUrlHost ? ` (${escapeHtml(status.baseUrlHost)})` : ""}</span></div>
       <div class="order-confirmation__row"><span>Quotes</span>${onOff(status.flags.quotes)}</div>
       <div class="order-confirmation__row"><span>Booking (chargeable)</span>${onOff(status.flags.booking)}</div>
-      <div class="order-confirmation__row"><span>Automatic booking after packing</span>${onOff(status.flags.autoBooking)}</div>
+      <div class="order-confirmation__row"><span>Automatic booking after packing (Render switch)</span>${onOff(status.flags.autoBooking)}</div>
       <div class="order-confirmation__row"><span>Checkout locker picker</span>${onOff(status.flags.lockerPicker)}</div>
       <div class="order-confirmation__row"><span>Tracking updates (webhook)</span>${onOff(status.flags.statusSync)}</div>
       <p class="admin-product-form__hint">These switches are set in Render, not here, so a mistake on this page can never start spending money.</p>
@@ -67,6 +67,36 @@ function renderStatus(status) {
   `;
 }
 
+// Milestone 206.13: the pilot checklist and the release switch for
+// automatic booking.
+function renderAutomation(automation) {
+  if (!automation) return "";
+  const state = automation.active
+    ? `<span class="admin-badge admin-badge--success">On</span> Packed orders book themselves within your limits.`
+    : automation.released
+      ? `<span class="admin-badge admin-badge--warning">Released, not running</span> Something below is still off.`
+      : `<span class="admin-badge admin-badge--neutral">Pilot</span> Every booking is approved by a person until you release it.`;
+  const rows = automation.checks
+    .map(
+      (c) =>
+        `<li class="admin-automation-check" data-courier-automation-check="${escapeHtml(c.key)}" data-ok="${c.ok ? "true" : "false"}"><span class="admin-badge ${c.ok ? "admin-badge--success" : c.requiredForRelease ? "admin-badge--warning" : "admin-badge--neutral"}">${c.ok ? "Done" : "Not yet"}</span> <strong>${escapeHtml(c.label)}</strong><br><span class="admin-fulfilment__muted">${escapeHtml(c.detail)}</span></li>`
+    )
+    .join("");
+  const button = automation.released
+    ? `<button type="button" class="btn btn--secondary" data-action="courier-automation" data-released="false">Pause automatic booking</button>`
+    : `<button type="button" class="btn btn--primary" data-action="courier-automation" data-released="true" ${automation.canRelease ? "" : "disabled"}>Release automatic booking</button>`;
+  return `
+    <div class="order-confirmation__card" data-courier-automation data-active="${automation.active ? "true" : "false"}">
+      <h3>Automatic booking</h3>
+      <p data-courier-automation-state>${state}</p>
+      <p class="admin-product-form__hint">The first real shipment is a pilot booked by hand. Once its booking, waybill, tracking lookup and tracking messages have worked, release automatic booking here. Pausing takes effect for the next packed order.</p>
+      <ul class="admin-automation-checks">${rows}</ul>
+      <p class="admin-product-form__hint">Courier spending today: ${formatCurrency(automation.spentToday)}${automation.dailyCourierSpendLimit !== null ? ` of ${formatCurrency(automation.dailyCourierSpendLimit)}` : ""}. Tracking messages are ${automation.trackingSyncObserveOnly ? "only logged (observe only)" : "applied to orders"}.</p>
+      <div class="form-banner form-banner--error" data-courier-automation-banner hidden></div>
+      ${button}
+    </div>`;
+}
+
 function renderDefaultPackagingSelect(settings, profiles) {
   const options = profiles
     .filter((p) => p.isActive || p.id === settings.defaultPackagingProfileId)
@@ -92,9 +122,14 @@ function renderSettingsForm(settings, profiles) {
       ${renderDefaultPackagingSelect(settings, profiles)}
       <div class="admin-product-form__row">
         <div class="form-field">
-          <label class="form-field__label" for="courierCostLimit">Booking cost limit (R) <span class="form-field__optional">(optional)</span></label>
+          <label class="form-field__label" for="courierCostLimit">Per-order courier limit (R) <span class="form-field__optional">(optional)</span></label>
           <input type="number" id="courierCostLimit" name="bookingCostLimit" class="form-field__input" min="1" max="10000" step="0.01" inputmode="decimal" value="${settings.bookingCostLimit ?? ""}" />
           <p class="admin-product-form__hint">A booking quoted above this needs an extra confirmation. Automatic booking never runs without a limit and never goes over it. For orders with several parcels the limit applies to the whole order.</p>
+        </div>
+        <div class="form-field">
+          <label class="form-field__label" for="courierDailyLimit">Daily courier limit (R) <span class="form-field__optional">(optional)</span></label>
+          <input type="number" id="courierDailyLimit" name="dailyCourierSpendLimit" class="form-field__input" min="1" max="10000" step="0.01" inputmode="decimal" value="${settings.dailyCourierSpendLimit ?? ""}" data-courier-daily-limit />
+          <p class="admin-product-form__hint">The most spent on courier bookings in one day (South African time), counting bookings in progress. Automatic booking stops for the day at this limit and leaves orders for a person; a person booking over it confirms first.</p>
         </div>
         <div class="form-field">
           <label class="form-field__label" for="courierLockerParcels">Parcels per locker shipment</label>
@@ -168,7 +203,7 @@ function formatServiceLimit(limit) {
 export async function renderAdminCourierSettings() {
   try {
     const response = await getCourierSettings();
-    const { settings, packagingProfiles, status } = response.data;
+    const { settings, packagingProfiles, status, automation } = response.data;
     const successMessage = consumePendingAdminMessage();
 
     return `
@@ -177,7 +212,7 @@ export async function renderAdminCourierSettings() {
         <h1 class="admin-page__title">Courier Settings</h1>
         <p class="admin-page__subtitle">The Courier Guy connection, booking rules and packaging sizes. <a href="/admin/courier-test-quote">Test quote</a> · <a href="/admin/courier-products">Product measurements</a> · <a href="/admin/courier-costs">Courier costs</a> · <a href="/admin/courier-checks">Courier checks</a></p>
         ${successMessage ? `<div class="form-banner form-banner--success">${escapeHtml(successMessage)}</div>` : ""}
-        <div class="admin-order-detail__grid">${renderStatus(status)}</div>
+        <div class="admin-order-detail__grid">${renderStatus(status)}${renderAutomation(automation)}</div>
         ${renderSettingsForm(settings, packagingProfiles)}
         <h2 class="admin-section-title">Packaging profiles</h2>
         <p class="admin-product-form__hint">Save each real bag or box you use. Paid orders get packaging and a packed weight and size automatically: the products' recorded weights plus the empty packaging. Staff only pack, confirm and approve. ${packagingProfiles.length ? "" : "None saved yet."}</p>

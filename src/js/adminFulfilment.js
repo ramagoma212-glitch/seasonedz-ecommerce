@@ -173,6 +173,34 @@ async function submitSettingsForm(form, selector, work) {
 }
 
 function setupCourierSettingsForms() {
+  // Milestone 206.13: release automatic booking after the pilot, or pause it.
+  document.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-action='courier-automation']");
+    if (!button) return;
+    const released = button.dataset.released === "true";
+    if (released && !window.confirm("Packed orders will then be booked and charged by The Courier Guy without a second approval, within your per-order and daily limits. Continue?")) return;
+    const card = button.closest("[data-courier-automation]");
+    const banner = card?.querySelector("[data-courier-automation-banner]");
+    if (banner) banner.hidden = true;
+    button.disabled = true;
+    api
+      .setAutomaticBooking(released)
+      .then((response) => done(response.message || "Saved."))
+      .catch((error) => {
+        if (isUnauthenticated(error)) {
+          redirectToAdminLogin();
+          return;
+        }
+        if (banner) {
+          banner.textContent = error instanceof ApiError && error.message ? error.message : "Something went wrong. Please try again shortly.";
+          banner.hidden = false;
+        }
+      })
+      .finally(() => {
+        if (button.isConnected) button.disabled = false;
+      });
+  });
+
   document.addEventListener("submit", (event) => {
     const form = event.target;
     if (form.matches("[data-admin-courier-settings-form]")) {
@@ -182,6 +210,7 @@ function setupCourierSettingsForms() {
         await api.updateCourierSettings({
           defaultPackagingProfileId: data.get("defaultPackagingProfileId") || null,
           bookingCostLimit: data.get("bookingCostLimit") || null,
+          ...(form.querySelector('[name="dailyCourierSpendLimit"]') ? { dailyCourierSpendLimit: data.get("dailyCourierSpendLimit") || null } : {}),
           trackingEmailsEnabled: data.get("trackingEmailsEnabled") === "on",
           staffMayApproveDispatch: data.get("staffMayApproveDispatch") === "on",
           ...(form.querySelector('[name="lockerParcelsPerShipment"]') ? { lockerParcelsPerShipment: data.get("lockerParcelsPerShipment") || 1 } : {}),
@@ -666,8 +695,19 @@ export function setupAdminFulfilment() {
 
     if (action === "fulfilment-confirm-packed") {
       run(button, panel, async () => {
-        await api.recordParcel(orderNumber, { confirmPacked: true });
-        done("Order confirmed packed.");
+        // Milestone 206.13: when automatic booking is live this also books
+        // the courier; the message says whether it did.
+        const response = await api.recordParcel(orderNumber, { confirmPacked: true });
+        done(response.message || "Order confirmed packed.");
+      });
+      return;
+    }
+
+    if (action === "fulfilment-tracking-lookup") {
+      const output = panel.querySelector("[data-fulfilment-tracking-result]");
+      run(button, panel, async () => {
+        const response = await api.checkTracking(button.dataset.reference || "");
+        if (output) output.innerHTML = renderTrackingCheck(response.data);
       });
       return;
     }

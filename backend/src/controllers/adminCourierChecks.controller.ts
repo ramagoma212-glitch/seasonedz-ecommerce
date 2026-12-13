@@ -15,7 +15,10 @@ import {
 } from "../services/courierChecks.service.js";
 import { getCourierIntegrationStatus } from "../services/courierFulfilment.service.js";
 import { CourierSettingsError, getCourierSettings, setTrackingSyncObserveOnly } from "../services/courierSettings.service.js";
-import { KNOWN_STATUS_STAGE } from "../services/courierStatusSync.service.js";
+import { KNOWN_STATUS_STAGE, findOrderNumberForTrackingReferences } from "../services/courierStatusSync.service.js";
+import { setAutomaticBookingReleased } from "../services/courierAutomation.service.js";
+import { prisma } from "../config/prisma.js";
+import { recordCourierEvent, type CourierEventActor } from "../services/courierSettings.service.js";
 
 function adminOnly(work: (req: Request, res: Response, adminUserId: string) => Promise<void>) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -79,8 +82,15 @@ export const courierCheckWaybillHandler = adminOnly(async (req, res, adminUserId
 });
 
 export const courierCheckTrackingHandler = adminOnly(async (req, res, adminUserId) => {
-  const result = await checkTracking(query(req).reference);
+  const reference = query(req).reference;
+  const result = await checkTracking(reference);
   console.info(`[courier-guy] tracking check by admin=${adminUserId}: ${result.attempts.map((a) => a.status ?? "none").join("/")}`);
+  // Milestone 206.13: a lookup that works for a booked order is pilot
+  // evidence (Courier Settings, Automatic booking).
+  if (result.ok) {
+    const actor = { adminUserId, email: req.adminUser!.email, role: req.adminUser!.role as CourierEventActor["role"] };
+    await recordTrackingLookup(String(reference ?? "").trim().toUpperCase(), result.status, actor).catch(() => {});
+  }
   sendSuccess(res, { message: "Tracking lookup checked. Nothing was changed.", data: result });
 });
 
@@ -103,5 +113,30 @@ export const courierTrackingModeHandler = adminOnly(async (req, res) => {
   sendSuccess(res, {
     message: settings.trackingSyncObserveOnly ? "Tracking messages are now only logged." : "Tracking messages will now update orders.",
     data: { trackingSyncObserveOnly: settings.trackingSyncObserveOnly },
+  });
+});
+
+async function recordTrackingLookup(reference: string, status: string | null, actor: CourierEventActor): Promise<void> {
+  const orderNumber = await findOrderNumberForTrackingReferences([reference]);
+  if (!orderNumber) return;
+  const order = await prisma.order.findUnique({ where: { orderNumber }, select: { id: true } });
+  if (!order) return;
+  await recordCourierEvent({
+    orderId: order.id,
+    type: "TRACKING_LOOKUP_OK",
+    source: "ADMIN",
+    message: `Tracking lookup answered by Courier Guy${status ? `: status "${status.slice(0, 60)}"` : ""}. Nothing was changed.`,
+    actor,
+  });
+}
+
+// Milestone 206.13: release automatic booking after the pilot shipment, or
+// pause it. Releasing is refused until the pilot evidence and both limits exist.
+export const courierAutomationReleaseHandler = adminOnly(async (req, res, adminUserId) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const automation = await setAutomaticBookingReleased(body.released, adminUserId, Object.keys(KNOWN_STATUS_STAGE));
+  sendSuccess(res, {
+    message: automation.released ? "Automatic booking released. Packed orders now book themselves within your limits." : "Automatic booking paused. Every booking needs an approval again.",
+    data: { automation },
   });
 });

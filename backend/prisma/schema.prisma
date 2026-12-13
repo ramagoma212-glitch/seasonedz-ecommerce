@@ -1259,6 +1259,11 @@ model Shipping {
   packagingWeightKgSnapshot  Decimal?          @db.Decimal(10, 3)
   contentsWeightGrams        Int?
   autoPackagingNote          String?
+  // Milestone 206.13: why automatic booking left this packed order for a
+  // person (cost above a limit, no fitting service, unverified parcel...).
+  // Cleared when the order is booked or packed again.
+  autoBookingHeldReason      String?
+  autoBookingHeldAt          DateTime?
   courierQuoteOptions        Json?
   courierQuotedAt            DateTime?
   // Milestone 206.3: every parcel of the order (one or more bags), each
@@ -1328,26 +1333,35 @@ model PackagingProfile {
 // Milestone 206: single row (id "default") of admin-editable courier
 // settings. Connection details stay in Render environment variables.
 model CourierSettings {
-  id                        String            @id
-  bookingCostLimit          Decimal?          @db.Decimal(10, 2)
-  trackingEmailsEnabled     Boolean           @default(true)
-  staffMayApproveDispatch   Boolean           @default(false)
+  id                               String            @id
+  bookingCostLimit                 Decimal?          @db.Decimal(10, 2)
+  trackingEmailsEnabled            Boolean           @default(true)
+  staffMayApproveDispatch          Boolean           @default(false)
   // Milestone 206.3: how many parcels one locker shipment may carry. 1
   // (one shipment, one cost and one tracking number per parcel) until
   // Courier Guy confirms more are allowed.
-  lockerParcelsPerShipment  Int               @default(1)
+  lockerParcelsPerShipment         Int               @default(1)
   // Optional stricter per-service parcel limits, e.g. [{"code":"LOX","maxWeightKg":2}].
-  serviceParcelLimits       Json?
+  serviceParcelLimits              Json?
   // Milestone 206.8: while true, authenticated tracking webhooks are only
   // logged (CourierWebhookReceipt) and never change an order or send an
   // email. Turned off by an admin once real tracking has been checked.
-  trackingSyncObserveOnly   Boolean           @default(true)
+  trackingSyncObserveOnly          Boolean           @default(true)
+  // Milestone 206.13: most the store spends on courier bookings in one
+  // South African calendar day (booked and in progress). Automatic booking
+  // never runs without it; a manual booking above it needs a confirmation.
+  dailyCourierSpendLimit           Decimal?          @db.Decimal(10, 2)
+  // Milestone 206.13: automatic booking stays a manual pilot until an admin
+  // releases it here, which is refused until a real booking, its waybill,
+  // a tracking lookup and a matched tracking message have all been seen.
+  autoBookingReleasedAt            DateTime?
+  autoBookingReleasedByAdminUserId String?
   // Milestone 206.2: packaging used for any product without its own default.
-  defaultPackagingProfileId String?
-  defaultPackagingProfile   PackagingProfile? @relation("StoreDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
-  updatedByAdminUserId      String?
-  createdAt                 DateTime          @default(now())
-  updatedAt                 DateTime          @updatedAt
+  defaultPackagingProfileId        String?
+  defaultPackagingProfile          PackagingProfile? @relation("StoreDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
+  updatedByAdminUserId             String?
+  createdAt                        DateTime          @default(now())
+  updatedAt                        DateTime          @updatedAt
 }
 
 // Milestone 206: append-only courier and fulfilment audit trail.

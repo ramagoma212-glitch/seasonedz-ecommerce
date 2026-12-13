@@ -34,6 +34,7 @@ import {
   isDigitalOnlyOrder,
   isLockerPickerAvailable,
 } from "./courierGuy.service.js";
+import { isAutomaticBookingActive } from "./courierAutomation.service.js";
 import {
   canApproveDispatch,
   getCourierSettings,
@@ -171,7 +172,11 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
 
   const confirmPacked = input.confirmPacked === true;
   const now = new Date();
-  const packedData = confirmPacked ? { packedAt: now, packedByAdminUserId: actor.adminUserId, status: FulfilmentStatus.PACKING } : {};
+  // Packing again clears an earlier automatic-booking hold: the order gets
+  // a fresh automatic attempt with the new parcel.
+  const packedData = confirmPacked
+    ? { packedAt: now, packedByAdminUserId: actor.adminUserId, status: FulfilmentStatus.PACKING, autoBookingHeldReason: null, autoBookingHeldAt: null }
+    : {};
   const orderPacked =
     confirmPacked && order.fulfilmentStatus === FulfilmentStatus.NOT_STARTED
       ? [prisma.order.update({ where: { id: order.id }, data: { fulfilmentStatus: FulfilmentStatus.PACKING } })]
@@ -199,8 +204,11 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
         : `Order confirmed packed${count > 1 ? ` in ${count} parcels` : ""}. The parcel measurements are still an unverified estimate, so courier booking stays blocked until they are verified.`,
       actor,
     });
-    void autoBookAfterPacking(order.orderNumber).catch(() => {});
-    return { orderNumber: order.orderNumber, parcel: null, packed: true };
+    // Milestone 206.13: when automatic booking is live, Pack and confirm waits
+    // for it so staff see at once whether the order is booked (print the
+    // waybill) or why it needs a person. autoBookAfterPacking never throws.
+    const automaticBooking = await autoBookAfterPacking(order.orderNumber);
+    return { orderNumber: order.orderNumber, parcel: null, packed: true, automaticBooking };
   }
 
   let profile: { id: string; name: string; packagingCost: Prisma.Decimal | null; packagingWeightKg: Prisma.Decimal | null } | null = null;
@@ -268,11 +276,14 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
   await recordCourierEvent({ orderId: order.id, type: "PARCEL_RECORDED", source: "ADMIN", message: `${single ? "Parcel" : `${measured.length} parcels`} measured by staff: ${summary}.`, actor });
   if (confirmPacked) {
     await recordCourierEvent({ orderId: order.id, type: "PACKED", source: "ADMIN", message: "Order confirmed packed and ready for dispatch approval.", actor });
-    void autoBookAfterPacking(order.orderNumber).catch(() => {});
+    const automaticBooking = await autoBookAfterPacking(order.orderNumber);
+    if (automaticBooking === "NONE") void autoQuoteForOrder(order.orderNumber).catch(() => {});
+    return { orderNumber: order.orderNumber, parcel, parcels: measured, packed: true, automaticBooking };
   }
   void autoQuoteForOrder(order.orderNumber).catch(() => {});
-  return { orderNumber: order.orderNumber, parcel, parcels: measured, packed: confirmPacked };
+  return { orderNumber: order.orderNumber, parcel, parcels: measured, packed: confirmPacked, automaticBooking: "NONE" as const };
 }
+
 
 // Shipment rows that never booked describe old parcels.
 async function clearUnbookedParts(orderId: string): Promise<void> {
@@ -554,6 +565,8 @@ export function whereForFulfilmentView(view: FulfilmentView): Prisma.OrderWhereI
           // Automatic packaging could not handle it (for example it does not
           // fit one A4 flyer bag): staff pack and measure it by hand.
           { paymentStatus: PaymentStatus.PAID, deliveryMethod: courierMethods, shipping: { is: { ...notBooked, parcelSource: null, autoPackagingNote: { not: null } } } },
+          // Milestone 206.13: automatic booking left this packed order for a person.
+          { shipping: { is: { ...notBooked, autoBookingHeldReason: { not: null } } } },
           { shipping: { is: { status: FulfilmentStatus.RETURNED } } },
           { shipping: { is: { lastCourierStatus: { in: ["cancelled", "undeliverable", "returned-to-sender", "failed-delivery", "exception"] } } } },
         ],
@@ -614,6 +627,9 @@ export interface FulfilmentDetail {
   packagingWeightKg: number | null;
   contentsWeightGrams: number | null;
   autoPackagingNote: string | null;
+  // Milestone 206.13: why automatic booking left this order for staff.
+  autoBookingHeldReason: string | null;
+  autoBookingHeldAt: Date | null;
   quote: { options: unknown[]; quotedAt: Date } | null;
   zeroTotal: boolean;
   packagingProfileId: string | null;
@@ -631,7 +647,16 @@ export interface FulfilmentDetail {
   contents: ContentsEstimate;
   costs: DeliveryCostBreakdown;
   canApproveDispatch: boolean;
-  courier: { connected: boolean; bookingEnabled: boolean; autoBookingEnabled: boolean; lockerPickerEnabled: boolean; bookingCostLimit: number | null };
+  courier: {
+    connected: boolean;
+    bookingEnabled: boolean;
+    autoBookingEnabled: boolean;
+    // Milestone 206.13: switches, release and both limits all allow it.
+    autoBookingActive: boolean;
+    lockerPickerEnabled: boolean;
+    bookingCostLimit: number | null;
+    dailyCourierSpendLimit: number | null;
+  };
 }
 
 export interface DeliveryCostBreakdown {
@@ -720,6 +745,8 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
           packagingWeightKgSnapshot: true,
           contentsWeightGrams: true,
           autoPackagingNote: true,
+          autoBookingHeldReason: true,
+          autoBookingHeldAt: true,
           courierQuoteOptions: true,
           courierQuotedAt: true,
         },
@@ -781,6 +808,8 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
     packagingWeightKg: num(s.packagingWeightKgSnapshot),
     contentsWeightGrams: s.contentsWeightGrams,
     autoPackagingNote: s.autoPackagingNote,
+    autoBookingHeldReason: s.autoBookingHeldReason ?? null,
+    autoBookingHeldAt: s.autoBookingHeldAt ?? null,
     quote: s.courierQuotedAt && Array.isArray(s.courierQuoteOptions) ? { options: s.courierQuoteOptions as unknown[], quotedAt: s.courierQuotedAt } : null,
     zeroTotal: order.total.toNumber() === 0 && order.paymentMethod === "MANUAL" && order.paymentStatus === PaymentStatus.PAID,
     packagingProfileId: s.packagingProfileId,
@@ -802,8 +831,10 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
       connected: courierGuyConfig.enabled && Boolean(courierGuyConfig.apiKey),
       bookingEnabled: courierGuyConfig.enabled && courierGuyConfig.bookingEnabled,
       autoBookingEnabled: courierGuyConfig.enabled && courierGuyConfig.bookingEnabled && courierGuyConfig.autoBookingEnabled,
+      autoBookingActive: isAutomaticBookingActive(settings),
       lockerPickerEnabled: isLockerPickerAvailable(),
       bookingCostLimit: settings.bookingCostLimit,
+      dailyCourierSpendLimit: settings.dailyCourierSpendLimit,
     },
   };
 }

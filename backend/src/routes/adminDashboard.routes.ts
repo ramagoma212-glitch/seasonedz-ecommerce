@@ -29,6 +29,7 @@ import {
   courierCheckWaybillHandler,
   courierChecksOverviewHandler,
   courierTrackingModeHandler,
+  courierAutomationReleaseHandler,
   courierCheckoutLockersPreviewHandler,
   courierLockerSelectionPreviewHandler,
 } from "../controllers/adminCourierChecks.controller.js";
@@ -146,6 +147,8 @@ router.get("/courier/checks/pickup-points", courierChecksRateLimiter, courierChe
 router.get("/courier/checks/waybill", courierChecksRateLimiter, courierCheckWaybillHandler);
 router.get("/courier/checks/tracking", courierChecksRateLimiter, courierCheckTrackingHandler);
 router.put("/courier/checks/tracking-mode", courierTrackingModeHandler);
+// Milestone 206.13: release or pause automatic booking (ADMIN only).
+router.put("/courier/automation", courierAutomationReleaseHandler);
 router.get("/courier/checks/checkout-lockers", courierChecksRateLimiter, courierCheckoutLockersPreviewHandler);
 router.post("/courier/checks/locker-selection", courierChecksRateLimiter, courierLockerSelectionPreviewHandler);
 router.get("/courier/settings", getCourierSettingsHandler);

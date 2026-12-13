@@ -16,6 +16,8 @@ import {
   autoBookAfterPacking,
   autoQuoteForOrder,
   chooseServiceOption,
+  chooseAutomaticService,
+  prepareWaybillsAfterBooking,
   fetchCheckoutLockers,
   lockerRelevance,
   parcelFitsSize,
@@ -140,6 +142,8 @@ interface FakeDbOptions {
   order?: ReturnType<typeof orderRow> | null;
   settings?: Record<string, unknown> | null;
   claimCount?: number;
+  // Milestone 206.13: today's courier spending (sums returned by the stubs).
+  spend?: { singles?: number; parts?: number; open?: number[]; openAfterClaim?: number[] };
 }
 
 function fakeDb(options: FakeDbOptions = {}) {
@@ -161,6 +165,16 @@ function fakeDb(options: FakeDbOptions = {}) {
     return { ...data };
   });
   stub(prisma, "$transaction", async (ops: Promise<unknown>[]) => Promise.all(ops));
+  const spend = options.spend ?? {};
+  stub(prisma.shipping, "aggregate", async () => ({ _sum: { courierCost: spend.singles ? new Prisma.Decimal(spend.singles) : null } }));
+  stub(prisma.courierShipmentPart, "aggregate", async () => ({ _sum: { courierCost: spend.parts ? new Prisma.Decimal(spend.parts) : null } }));
+  // The first call (before the claim) leaves this order out; later calls include it.
+  let openCalls = 0;
+  stub(prisma.shipping, "findMany", async () => {
+    openCalls += 1;
+    const list = openCalls === 1 ? (spend.open ?? []) : (spend.openAfterClaim ?? spend.open ?? []);
+    return list.map((v) => ({ courierEstimatedCost: new Prisma.Decimal(v), order: { courierShipmentParts: [] } }));
+  });
   stub(prisma.order, "update", async ({ data }: { data: Record<string, unknown> }) => ({ orderNumber: "SG-2026-TEST", fulfilmentStatus: data.fulfilmentStatus ?? "PACKING" }));
   const notifications = stub(prisma.notification, "create", async () => {
     throw new Prisma.PrismaClientKnownRequestError("duplicate", { code: "P2002", clientVersion: "test" });
@@ -474,13 +488,36 @@ test("a locker order is booked to its chosen locker, without a home address", as
 
 // --- After payment, automatic booking, lockers -----------------------------------------
 
+// Milestone 206.13: automatic booking is live only once released after the
+// pilot shipment, with both the per-order and the daily limit set.
+const RELEASED = { autoBookingReleasedAt: new Date("2026-12-20T08:00:00Z"), dailyCourierSpendLimit: new Prisma.Decimal(1000) };
+
 test("automatic booking never touches historical orders", async () => {
   enableCourier({ autoBookingEnabled: true });
-  const db = fakeDb({ order: orderRow({ createdAt: new Date(AUTO_BOOKING_EARLIEST_ORDER_DATE.getTime() - 1000) }), settings: { bookingCostLimit: new Prisma.Decimal(500) } });
+  const db = fakeDb({ order: orderRow({ createdAt: new Date(AUTO_BOOKING_EARLIEST_ORDER_DATE.getTime() - 1000) }), settings: { bookingCostLimit: new Prisma.Decimal(500), ...RELEASED } });
   const calls = fakeFetch({});
   await autoBookAfterPacking("SG-2026-TEST");
   assert.equal(calls.length, 0);
-  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_SKIPPED"));
+  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_HELD"));
+  assert.match(String(db.shippingUpdates.at(-1)?.autoBookingHeldReason), /before Milestone 206/);
+});
+
+test("206.13 until the owner releases it after the pilot, automatic booking does nothing at all", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(500), dailyCourierSpendLimit: new Prisma.Decimal(1000) } });
+  const calls = fakeFetch({});
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.length, 0);
+  assert.equal(db.events.length, 0);
+  assert.equal(db.shippingUpdates.length, 0);
+});
+
+test("206.13 a booking without a person is refused unless automatic booking is released", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(500), dailyCourierSpendLimit: new Prisma.Decimal(1000) } });
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, null), (error: unknown) => error instanceof CourierBookingError && error.code === "AUTO_NOT_ACTIVE");
+  assert.equal(calls.length, 0);
 });
 
 test("automatic booking does nothing while its flag is off", async () => {
@@ -494,19 +531,138 @@ test("automatic booking does nothing while its flag is off", async () => {
 
 test("automatic booking refuses to spend without a cost limit", async () => {
   enableCourier({ autoBookingEnabled: true });
-  const db = fakeDb();
+  const db = fakeDb({ settings: { ...RELEASED } });
   const calls = fakeFetch({ "/rates": { json: RATES } });
   await autoBookAfterPacking("SG-2026-TEST");
   assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
-  assert.ok(db.events.some((e) => e.type === "COST_LIMIT_BLOCKED"));
+  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_HELD" && /per-order and the daily courier limit/.test(e.message)));
 });
 
-test("automatic booking within the limit books the first approved service", async () => {
+test("206.13 automatic booking refuses to spend without a daily limit", async () => {
   enableCourier({ autoBookingEnabled: true });
-  fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(120) } });
-  const calls = fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 3, short_tracking_reference: "A3", rate: 95 } } });
+  const db = fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(500), autoBookingReleasedAt: RELEASED.autoBookingReleasedAt, dailyCourierSpendLimit: null } });
+  const calls = fakeFetch({});
   await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.length, 0);
+  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_HELD"));
+});
+
+test("automatic booking within the limits books the cheapest approved service and clears any hold", async () => {
+  enableCourier({ autoBookingEnabled: true, autoBookingServiceCodes: ["OVN", "ECO"] });
+  const db = fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(120), ...RELEASED } });
+  const calls = fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 3, short_tracking_reference: "A3", rate: 95 } } });
+  // Pack and confirm shows this outcome to staff straight away.
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "BOOKED");
+  // OVN is listed first but ECO is cheaper.
   assert.equal(calls.find((c) => c.url.endsWith("/shipments"))!.body!.service_level_code, "ECO");
+  const booked = db.shippingUpdates.find((u) => u.courierShipmentId === "3")!;
+  assert.equal(booked.autoBookingHeldReason, null);
+  assert.ok(db.events.some((e) => e.type === "BOOKED"));
+});
+
+test("206.13 automatic booking above the per-order limit is held for a person, nothing booked", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(90), ...RELEASED } });
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "HELD");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+  assert.equal(db.claim.mock.callCount(), 0);
+  assert.match(String(db.shippingUpdates.at(-1)?.autoBookingHeldReason), /above the per-order limit of R90.00/);
+});
+
+test("206.13 automatic booking that would pass the daily limit is held; nothing is claimed or booked", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(200), ...RELEASED, dailyCourierSpendLimit: new Prisma.Decimal(300) }, spend: { singles: 150, parts: 60 } });
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+  assert.equal(db.claim.mock.callCount(), 0);
+  assert.ok(db.events.some((e) => e.type === "DAILY_LIMIT_BLOCKED" && /R210.00 already spent today/.test(e.message)));
+  assert.match(String(db.shippingUpdates.at(-1)?.autoBookingHeldReason), /daily limit/);
+});
+
+test("206.13 two automatic bookings at the same moment: the claim is given back when together they pass the daily limit", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  // Before the claim: 200 spent, this R95 fits under 300. After the claim,
+  // another order's R90 booking in progress shows up next to this one's R95.
+  const db = fakeDb({ settings: { bookingCostLimit: new Prisma.Decimal(200), ...RELEASED, dailyCourierSpendLimit: new Prisma.Decimal(300) }, spend: { singles: 200, open: [], openAfterClaim: [95, 90] } });
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(db.claim.mock.callCount(), 1);
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+  const released = db.shippingUpdates.find((u) => "bookingInFlightAt" in u && u.bookingInFlightAt === null && u.dispatchApprovedAt === null);
+  assert.ok(released, "the in-flight claim was released");
+  assert.ok(db.events.some((e) => e.type === "DAILY_LIMIT_BLOCKED"));
+});
+
+test("206.13 a person booking past the daily limit confirms first; confirmed proceeds", async () => {
+  enableCourier();
+  fakeDb({ settings: { dailyCourierSpendLimit: new Prisma.Decimal(100) }, spend: { singles: 50 } });
+  let calls = fakeFetch({ "/rates": { json: RATES } });
+  await assert.rejects(bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO" }, ADMIN), (error: unknown) => error instanceof CourierBookingError && error.code === "COST_LIMIT" && /daily limit of R100.00/.test(error.message));
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+
+  while (restores.length) restores.pop()!();
+  enableCourier();
+  fakeDb({ settings: { dailyCourierSpendLimit: new Prisma.Decimal(100) }, spend: { singles: 50 } });
+  calls = fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 4, short_tracking_reference: "A4", rate: 95 } } });
+  await bookCourierShipment("SG-2026-TEST", { serviceLevelCode: "ECO", confirmOverCostLimit: true }, ADMIN);
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 1);
+});
+
+test("206.13 an unverified parcel or a missing locker is held for staff with the reason", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb({ order: orderRow({}, { parcelMeasurementsVerified: false }), settings: { bookingCostLimit: new Prisma.Decimal(200), ...RELEASED } });
+  const calls = fakeFetch({});
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.length, 0);
+  assert.match(String(db.shippingUpdates.at(-1)?.autoBookingHeldReason), /not verified/);
+});
+
+test("206.13 collection and unpaid orders are never booked and never flagged", async () => {
+  for (const overrides of [{ deliveryMethod: "COLLECTION" }, { paymentStatus: "PENDING" }]) {
+    enableCourier({ autoBookingEnabled: true });
+    const db = fakeDb({ order: orderRow(overrides), settings: { bookingCostLimit: new Prisma.Decimal(200), ...RELEASED } });
+    const calls = fakeFetch({});
+    await autoBookAfterPacking("SG-2026-TEST");
+    assert.equal(calls.length, 0);
+    assert.equal(db.shippingUpdates.length, 0);
+    while (restores.length) restores.pop()!();
+  }
+});
+
+test("206.13 door orders choose the cheapest approved service; lockers keep the smallest compartment", () => {
+  const options = [
+    { serviceName: "Local Parcel Flyer", serviceLevelCode: "LPF", serviceLevelId: "1", price: 128.86, etaFrom: null, etaTo: null, providerReference: null },
+    { serviceName: "Economy", serviceLevelCode: "ECO", serviceLevelId: "2", price: 109.2, etaFrom: null, etaTo: null, providerReference: null },
+    { serviceName: "Same day", serviceLevelCode: "SDX", serviceLevelId: "3", price: 60, etaFrom: null, etaTo: null, providerReference: null },
+  ];
+  const door = chooseAutomaticService(options, "COURIER_DOOR", ["LPF", "ECO"], []);
+  assert.equal(door?.option.serviceLevelCode, "ECO");
+  assert.match(String(door?.note), /Also offered: LPF R128.86/);
+  // A service marked unusable (too heavy, too big) is never chosen.
+  const limited = chooseAutomaticService([{ ...options[1]!, unavailableReason: "too heavy" }, options[0]!], "COURIER_DOOR", ["LPF", "ECO"], []);
+  assert.equal(limited?.option.serviceLevelCode, "LPF");
+  assert.equal(chooseAutomaticService(options, "COURIER_DOOR", ["OVN"], []), null);
+  const locker = chooseAutomaticService(lockerOptions().reverse(), "COURIER_LOCKER", LOCKER_CODES, []);
+  assert.equal(locker?.option.serviceLevelCode, "D2LS - ECO");
+});
+
+test("206.13 after booking, the waybill is fetched to confirm it is ready; a failure is recorded, never thrown", async () => {
+  enableCourier();
+  const db = fakeDb({ order: { ...orderRow(), shipping: { courierShipmentId: "777" }, courierShipmentParts: [] } as never });
+  fakeFetch({ "/shipments/label": { contentType: "application/pdf", body: "%PDF-1.4" } });
+  await prepareWaybillsAfterBooking("order-1", [0]);
+  assert.deepEqual(db.events.map((e) => e.type), ["WAYBILL_READY"]);
+
+  while (restores.length) restores.pop()!();
+  enableCourier();
+  const db2 = fakeDb({ order: { ...orderRow(), shipping: { courierShipmentId: null }, courierShipmentParts: [{ partIndex: 1, courierShipmentId: "81" }, { partIndex: 2, courierShipmentId: "82" }] } as never });
+  const calls = fakeFetch({ "/shipments/label": { status: 400, body: "could not find shipment", contentType: "text/plain" } });
+  await prepareWaybillsAfterBooking("order-1", [0, 0]);
+  assert.equal(calls.length, 4);
+  assert.deepEqual(db2.events.map((e) => e.type), ["WAYBILL_NOT_READY", "WAYBILL_NOT_READY"]);
+  assert.match(db2.events[0]!.message, /shipment 1 of 2/);
 });
 
 test("locker search is unavailable until its flag is switched on", async () => {
@@ -591,11 +747,11 @@ test("206.9 locker orders use the locker services; door orders keep the door ser
 
 test("206.9 automatic booking never books a locker whose compartment limits aren't entered", async () => {
   enableCourier({ autoBookingEnabled: true, lockerServiceCodes: LOCKER_CODES });
-  const db = fakeDb({ order: orderRow({ deliveryMethod: "COURIER_LOCKER", lockerPickupPointId: "CG10", lockerPickupPointProvider: "tcg-locker", deliveryStreetAddress: null }), settings: { bookingCostLimit: new Prisma.Decimal(200) } });
+  const db = fakeDb({ order: orderRow({ deliveryMethod: "COURIER_LOCKER", lockerPickupPointId: "CG10", lockerPickupPointProvider: "tcg-locker", deliveryStreetAddress: null }), settings: { bookingCostLimit: new Prisma.Decimal(200), ...RELEASED } });
   const calls = fakeFetch({ "/rates": { json: LOCKER_RATES } });
   await autoBookAfterPacking("SG-2026-TEST");
   assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
-  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_SKIPPED" && /not entered/.test(e.message)));
+  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_HELD" && /not entered/.test(e.message)));
 });
 
 test("206.9 with limits entered (and automatic booking on, in a test only), a locker books the smallest compartment that fits", async () => {
@@ -605,7 +761,7 @@ test("206.9 with limits entered (and automatic booking on, in a test only), a lo
     { code: "D2LM - ECO", maxWeightKg: 10, maxSizeCm: [60, 41, 19] },
   ];
   // The order's parcel is 32 x 24 x 4 cm: too tall for the 3 cm test Small.
-  fakeDb({ order: orderRow({ deliveryMethod: "COURIER_LOCKER", lockerPickupPointId: "CG10", lockerPickupPointProvider: "tcg-locker", deliveryStreetAddress: null }), settings: { bookingCostLimit: new Prisma.Decimal(200), serviceParcelLimits } });
+  fakeDb({ order: orderRow({ deliveryMethod: "COURIER_LOCKER", lockerPickupPointId: "CG10", lockerPickupPointProvider: "tcg-locker", deliveryStreetAddress: null }), settings: { bookingCostLimit: new Prisma.Decimal(200), serviceParcelLimits, ...RELEASED } });
   const calls = fakeFetch({ "/rates": { json: LOCKER_RATES }, "/shipments": { json: { id: 21, short_tracking_reference: "L21", rate: 129.71 } } });
   await autoBookAfterPacking("SG-2026-TEST");
   const body = calls.find((c) => c.url.endsWith("/shipments"))!.body!;

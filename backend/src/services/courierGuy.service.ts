@@ -32,6 +32,8 @@ import { renderShipmentDispatchedEmail } from "./email/emailTemplates.js";
 import { PARCEL_LIMITS, canApproveDispatch, getCourierSettings, normalizeServiceCode, recordCourierEvent, type CourierEventActor, type CourierSettingsOutput, type ServiceParcelLimit } from "./courierSettings.service.js";
 import { isParcelComplete, planShipments, readParcelPlan } from "./parcelPacking.js";
 import { signLockerChoice } from "../utils/lockerChoiceToken.js";
+import { isRunningTestFiles } from "../config/testDbGuard.js";
+import { courierSpendToday, dailyLimitDecision, holdForStaff, isAutomaticBookingActive } from "./courierAutomation.service.js";
 
 export class CourierQuoteError extends Error {
   statusCode: number;
@@ -422,6 +424,33 @@ export function chooseServiceOption(options: QuoteOption[], codes: readonly stri
     .filter(Boolean)
     .join(" ");
   return { option, fitChecked, note };
+}
+
+// Milestone 206.13: what automatic booking picks. Door delivery takes the
+// cheapest approved service Courier Guy offered that can carry the parcels.
+// Locker delivery keeps the smallest compartment that fits (in the order of
+// the locker codes), since a compartment that is too small can't be closed.
+export function chooseAutomaticService(
+  options: QuoteOption[],
+  deliveryMethod: DeliveryMethod | string,
+  codes: readonly string[],
+  limits: ServiceParcelLimit[]
+): ServiceChoice | null {
+  if (deliveryMethod === DeliveryMethod.COURIER_LOCKER) return chooseServiceOption(options, codes, limits);
+  const approved = new Set(codes.map(normalizeServiceCode));
+  const eligible = options
+    .filter((o) => !o.unavailableReason && o.serviceLevelCode && approved.has(normalizeServiceCode(o.serviceLevelCode)) && Number.isFinite(o.price))
+    .sort((a, b) => a.price - b.price);
+  const option = eligible[0];
+  if (!option?.serviceLevelCode) return null;
+  const code = normalizeServiceCode(option.serviceLevelCode);
+  const limit = limits.find((l) => l.code === code);
+  const others = eligible.slice(1).map((o) => `${normalizeServiceCode(o.serviceLevelCode!)} R${o.price.toFixed(2)}`);
+  return {
+    option,
+    fitChecked: Boolean(limit && limit.maxWeightKg !== null && limit.maxSizeCm),
+    note: `Cheapest approved service: ${code} R${option.price.toFixed(2)}.${others.length ? ` Also offered: ${others.join(", ")}.` : ""}`,
+  };
 }
 
 export function isDigitalOnlyOrder(items: { productType: ProductType }[]): boolean {
@@ -1387,6 +1416,11 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
   validateBookingCollectionContact();
 
   const settings = await getCourierSettings();
+  // Milestone 206.13: automatic booking also needs the owner's release after
+  // the pilot shipment and both spending limits.
+  if (actor === null && !isAutomaticBookingActive(settings)) {
+    throw new CourierBookingError("Automatic courier booking is not released, or a spending limit is missing.", 503, "AUTO_NOT_ACTIVE");
+  }
   if (actor && !canApproveDispatch(actor.role, settings)) {
     throw new CourierBookingError("Only an admin can approve a courier booking. Ask an admin, or have an admin allow staff approvals in Courier Settings.", 403);
   }
@@ -1441,11 +1475,12 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
     throw new CourierBookingError(
       decision === "NEEDS_CONFIRMATION"
         ? `The quoted cost ${formatRand(option.price)} is above your booking cost limit of ${formatRand(settings.bookingCostLimit ?? 0)}. Confirm the higher cost to continue.`
-        : "Automatic booking is held because the cost is above the limit or no limit is set.",
+        : `Automatic booking is held: the quote of ${formatRand(option.price)} is above the per-order limit${settings.bookingCostLimit !== null ? ` of ${formatRand(settings.bookingCostLimit)}` : " (none is set)"}. Approve it manually if the cost is acceptable.`,
       409,
       "COST_LIMIT"
     );
   }
+  await checkDailyLimit(order.id, option.price, settings, input, actor);
 
   const specialInstructionsCollection =
     typeof input.specialInstructionsCollection === "string" && input.specialInstructionsCollection.trim() ? input.specialInstructionsCollection.trim().slice(0, 500) : undefined;
@@ -1474,6 +1509,7 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
   if (claim.count !== 1) {
     throw new CourierBookingError("A booking for this order is already in progress or complete.", 409, "IN_PROGRESS");
   }
+  await recheckDailyLimitAfterClaim(order.id, settings, actor);
 
   await recordCourierEvent({
     orderId: order.id,
@@ -1541,6 +1577,8 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
     bookingOutcomeUncertain: false,
     courierBookingAttemptedAt: null,
     courierBookingError: null,
+    autoBookingHeldReason: null,
+    autoBookingHeldAt: null,
   };
   if (mapped.trackingNumber) shippingData.trackingNumber = mapped.trackingNumber;
   if (mapped.trackingUrl) shippingData.trackingUrl = mapped.trackingUrl;
@@ -1593,8 +1631,47 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
     });
   }
   void queueDispatchEmail(order.orderNumber, order.id).catch(() => {});
+  void afterBookingHooks.prepareWaybills(order.id).catch(() => {});
 
   return { orderNumber: updatedOrder.orderNumber, fulfilmentStatus: updatedOrder.fulfilmentStatus, shipping: updatedShipping };
+}
+
+// Milestone 206.13: the daily spending limit, checked before the order is
+// claimed (with a clear message), and for automatic booking again right
+// after the claim, counting every booking in progress (its own included),
+// so two bookings at the same moment can't both slip under the limit.
+async function checkDailyLimit(orderId: string, cost: number, settings: CourierSettingsOutput, input: BookCourierShipmentInput, actor: CourierEventActor | null): Promise<void> {
+  // No daily limit: nothing to check for a person (automatic booking never
+  // gets here without one, see isAutomaticBookingActive).
+  if (settings.dailyCourierSpendLimit === null && actor !== null) return;
+  const spent = await courierSpendToday(new Date(), orderId);
+  const decision = dailyLimitDecision(spent, cost, settings.dailyCourierSpendLimit, input.confirmOverCostLimit === true, actor === null);
+  if (decision === "OK") return;
+  const limitText = settings.dailyCourierSpendLimit !== null ? formatRand(settings.dailyCourierSpendLimit) : "none";
+  await recordCourierEvent({
+    orderId,
+    type: "DAILY_LIMIT_BLOCKED",
+    source: actor ? "ADMIN" : "SYSTEM",
+    message: `Booking held: ${formatRand(cost)} on top of ${formatRand(spent)} already spent today is above the daily courier limit (${limitText}).`,
+    actor,
+  });
+  throw new CourierBookingError(
+    decision === "NEEDS_CONFIRMATION"
+      ? `This booking (${formatRand(cost)}) would take today's courier spending to ${formatRand(spent + cost)}, above your daily limit of ${limitText}. Confirm the higher cost to continue.`
+      : `Automatic booking is held: ${formatRand(cost)} would take today's courier spending to ${formatRand(spent + cost)}, above the daily limit (${limitText}). Approve it manually, or it can wait until tomorrow.`,
+    409,
+    "COST_LIMIT"
+  );
+}
+
+async function recheckDailyLimitAfterClaim(orderId: string, settings: CourierSettingsOutput, actor: CourierEventActor | null): Promise<void> {
+  if (actor !== null) return;
+  const limit = settings.dailyCourierSpendLimit;
+  const spentWithOpen = await courierSpendToday(new Date());
+  if (limit !== null && spentWithOpen <= limit) return;
+  await prisma.shipping.update({ where: { orderId }, data: { bookingInFlightAt: null, dispatchApprovedAt: null } });
+  await recordCourierEvent({ orderId, type: "DAILY_LIMIT_BLOCKED", source: "SYSTEM", message: "Booking held: another booking at the same moment took today's courier spending to the daily limit. Nothing was booked." });
+  throw new CourierBookingError("Automatic booking is held: bookings in progress at the same moment reached today's courier limit. Approve it manually, or it can wait until tomorrow.", 409, "COST_LIMIT");
 }
 
 // --- Separate shipments (Milestone 206.3) ----------------------------------------------
@@ -1627,9 +1704,9 @@ const dec2 = (n: number) => new Prisma.Decimal(n.toFixed(2));
 
 async function bookSeparateShipments(ctx: SeparateShipmentsContext): Promise<BookingResult> {
   const { order, parcels, groups, selection, input, actor, settings, destination } = ctx;
-  if (actor === null) {
-    throw new CourierBookingError("Orders split into several shipments are never booked automatically. Approve the booking manually.", 409, "SEPARATE_SHIPMENTS");
-  }
+  // Milestone 206.13: split orders may also book automatically (actor null),
+  // under the same per-order and daily limits, counted for the whole order.
+  const source = actor ? "ADMIN" : "SYSTEM";
   const total = groups.length;
   const parts = order.courierShipmentParts ?? [];
   const bookedParts = parts.filter((p) => p.status === "BOOKED");
@@ -1669,21 +1746,25 @@ async function bookSeparateShipments(ctx: SeparateShipmentsContext): Promise<Boo
   const orderTotal = round2(alreadySpent + remaining);
   const serviceName = quoted[0]!.option.serviceName;
 
-  const decision = costLimitDecision(orderTotal, settings.bookingCostLimit, input.confirmOverCostLimit === true, false);
+  const decision = costLimitDecision(orderTotal, settings.bookingCostLimit, input.confirmOverCostLimit === true, actor === null);
   if (decision !== "OK") {
     await recordCourierEvent({
       orderId: order.id,
       type: "COST_LIMIT_BLOCKED",
-      source: "ADMIN",
+      source,
       message: `Booking held: ${total} shipments quoted ${formatRand(orderTotal)} in total, above the booking cost limit${settings.bookingCostLimit !== null ? ` of ${formatRand(settings.bookingCostLimit)}` : ""}.`,
       actor,
     });
     throw new CourierBookingError(
-      `The ${total} shipments together cost ${formatRand(orderTotal)}, above your booking cost limit of ${formatRand(settings.bookingCostLimit ?? 0)}. Confirm the higher cost to continue.`,
+      decision === "NEEDS_CONFIRMATION"
+        ? `The ${total} shipments together cost ${formatRand(orderTotal)}, above your booking cost limit of ${formatRand(settings.bookingCostLimit ?? 0)}. Confirm the higher cost to continue.`
+        : `Automatic booking is held: the ${total} shipments together cost ${formatRand(orderTotal)}, above the per-order limit${settings.bookingCostLimit !== null ? ` of ${formatRand(settings.bookingCostLimit)}` : " (none is set)"}. Approve it manually if the cost is acceptable.`,
       409,
       "COST_LIMIT"
     );
   }
+  // Only what is still to be booked is new spending today.
+  await checkDailyLimit(order.id, remaining, settings, input, actor);
 
   const specialInstructionsCollection =
     typeof input.specialInstructionsCollection === "string" && input.specialInstructionsCollection.trim() ? input.specialInstructionsCollection.trim().slice(0, 500) : undefined;
@@ -1694,11 +1775,12 @@ async function bookSeparateShipments(ctx: SeparateShipmentsContext): Promise<Boo
   const now = new Date();
   const claim = await prisma.shipping.updateMany({
     where: { orderId: order.id, courierShipmentId: null, courierBookedAt: null, trackingNumber: null, bookingOutcomeUncertain: false, bookingInFlightAt: null },
-    data: { bookingInFlightAt: now, dispatchApprovedAt: now, dispatchApprovedByAdminUserId: actor.adminUserId, courierEstimatedCost: dec2(orderTotal) },
+    data: { bookingInFlightAt: now, dispatchApprovedAt: now, dispatchApprovedByAdminUserId: actor?.adminUserId ?? null, courierEstimatedCost: dec2(orderTotal) },
   });
   if (claim.count !== 1) {
     throw new CourierBookingError("A booking for this order is already in progress or complete.", 409, "IN_PROGRESS");
   }
+  await recheckDailyLimitAfterClaim(order.id, settings, actor);
 
   // One row per shipment, created before any request so nothing can be
   // booked without a record. Rows that never booked take the new parcels.
@@ -1723,8 +1805,8 @@ async function bookSeparateShipments(ctx: SeparateShipmentsContext): Promise<Boo
   await recordCourierEvent({
     orderId: order.id,
     type: "BOOKING_APPROVED",
-    source: "ADMIN",
-    message: `Dispatch approved: ${serviceName}, ${parcels.length} parcels as ${total} separate locker shipments${bookedParts.length ? ` (${bookedParts.length} already booked)` : ""}, quoted ${formatRand(orderTotal)} in total.`,
+    source,
+    message: `${actor ? "Dispatch approved" : "Automatic booking started"}: ${serviceName}, ${parcels.length} parcels as ${total} separate locker shipments${bookedParts.length ? ` (${bookedParts.length} already booked)` : ""}, quoted ${formatRand(orderTotal)} in total.`,
     actor,
   });
 
@@ -1746,7 +1828,7 @@ async function bookSeparateShipments(ctx: SeparateShipmentsContext): Promise<Boo
       // Can't happen while the order claim is held; never guess.
       const message = `${label} was not in a bookable state. Check the Courier Guy portal before doing anything else.`;
       await prisma.shipping.update({ where: { orderId: order.id }, data: { bookingInFlightAt: null, bookingOutcomeUncertain: true, courierBookingAttemptedAt: new Date(), courierBookingError: message.slice(0, 500) } });
-      await recordCourierEvent({ orderId: order.id, type: "BOOKING_UNCERTAIN", source: "ADMIN", message, actor });
+      await recordCourierEvent({ orderId: order.id, type: "BOOKING_UNCERTAIN", source, message, actor });
       throw new CourierBookingError(message, 409, "OUTCOME_UNCERTAIN");
     }
 
@@ -1789,7 +1871,7 @@ async function bookSeparateShipments(ctx: SeparateShipmentsContext): Promise<Boo
       await recordCourierEvent({
         orderId: order.id,
         type: "BOOKED",
-        source: "ADMIN",
+        source,
         message: `${label} booked. Tracking ${mapped.trackingNumber ?? "not returned"}. Cost ${formatRand(cost)}.`,
         actor,
       });
@@ -1819,7 +1901,7 @@ async function bookSeparateShipments(ctx: SeparateShipmentsContext): Promise<Boo
       where: { orderId: order.id },
       data: { bookingInFlightAt: null, bookingOutcomeUncertain: uncertain, courierBookingAttemptedAt: new Date(), courierBookingError: message.slice(0, 500) },
     });
-    await recordCourierEvent({ orderId: order.id, type: uncertain ? "BOOKING_UNCERTAIN" : partial ? "BOOKING_PARTIAL" : "BOOKING_FAILED", source: "ADMIN", message, actor });
+    await recordCourierEvent({ orderId: order.id, type: uncertain ? "BOOKING_UNCERTAIN" : partial ? "BOOKING_PARTIAL" : "BOOKING_FAILED", source, message, actor });
     throw new CourierBookingError(
       uncertain ? `${message} Check the Courier Guy portal before doing anything else, then reconcile on this page.` : message,
       502,
@@ -1879,6 +1961,8 @@ export async function finalizeSeparateShipments(orderId: string, actor: CourierE
       bookingOutcomeUncertain: false,
       courierBookingAttemptedAt: null,
       courierBookingError: null,
+      autoBookingHeldReason: null,
+      autoBookingHeldAt: null,
       ...(newFulfilmentStatus ? { status: newFulfilmentStatus } : {}),
     },
   });
@@ -1895,6 +1979,7 @@ export async function finalizeSeparateShipments(orderId: string, actor: CourierE
       actor,
     });
     void queueDispatchEmail(order.orderNumber, orderId).catch(() => {});
+    void afterBookingHooks.prepareWaybills(orderId).catch(() => {});
   }
   return { orderNumber: updatedOrder.orderNumber, fulfilmentStatus: updatedOrder.fulfilmentStatus, shipping: updatedShipping };
 }
@@ -1957,6 +2042,14 @@ export async function getCourierWaybill(orderNumber: string, actor: CourierEvent
   }
   if (!shipmentId) throw new CourierBookingError("This order has no Courier Guy shipment yet, so there is no waybill.", 400);
 
+  const fetched = await fetchWaybill(shipmentId);
+  if (!fetched.ok) throw new CourierBookingError(fetched.message, 502);
+  await recordCourierEvent({ orderId: order.id, type: "WAYBILL_DOWNLOADED", source: "ADMIN", message: `Waybill opened${label}.`, actor });
+  return fetched.result;
+}
+
+// One GET /shipments/label request. Never books or changes anything.
+async function fetchWaybill(shipmentId: string): Promise<{ ok: true; result: WaybillResult } | { ok: false; message: string }> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let response: Response;
@@ -1967,20 +2060,72 @@ export async function getCourierWaybill(orderNumber: string, actor: CourierEvent
       signal: controller.signal,
     });
   } catch {
-    throw new CourierBookingError("Could not reach Courier Guy for the waybill. Please try again shortly.", 502);
+    return { ok: false, message: "Could not reach Courier Guy for the waybill. Please try again shortly." };
   } finally {
     clearTimeout(timeoutId);
   }
   if (!response.ok) {
-    throw new CourierBookingError(`Courier Guy waybill request failed (${response.status}). You can also print it from the Courier Guy portal.`, 502);
+    return { ok: false, message: `Courier Guy waybill request failed (${response.status}). You can also print it from the Courier Guy portal.` };
   }
   const buffer = Buffer.from(await response.arrayBuffer());
   const result = parseWaybillResponse(response.headers.get("content-type") ?? "", buffer);
-  if (!result) {
-    throw new CourierBookingError("Courier Guy returned a waybill response this site doesn't recognise. Print it from the Courier Guy portal instead.", 502);
+  if (!result) return { ok: false, message: "Courier Guy returned a waybill response this site doesn't recognise. Print it from the Courier Guy portal instead." };
+  return { ok: true, result };
+}
+
+export const WAYBILL_PREPARE_DELAYS_MS = [5_000, 30_000];
+
+// Booking tests stub one Courier Guy call at a time; the delayed waybill
+// check would outlive them, so it is switched off while test files run.
+// Its own tests call prepareWaybillsAfterBooking directly.
+export const afterBookingHooks: { prepareWaybills: (orderId: string) => Promise<void> } = {
+  prepareWaybills: (orderId) => (isRunningTestFiles() ? Promise.resolve() : prepareWaybillsAfterBooking(orderId)),
+};
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Milestone 206.13: right after a booking, checks that Courier Guy has the
+// waybill of every shipment, so staff see "Waybill ready" and just print.
+// Tries twice (Courier Guy may need a moment). Nothing is stored but the
+// result. Never throws.
+export async function prepareWaybillsAfterBooking(orderId: string, delaysMs: readonly number[] = WAYBILL_PREPARE_DELAYS_MS): Promise<void> {
+  if (!courierGuyConfig.enabled || !courierGuyConfig.apiKey) return;
+  try {
+    const order = await prisma.order.findUnique({
+      where: { id: orderId },
+      select: {
+        shipping: { select: { courierShipmentId: true } },
+        courierShipmentParts: { where: { status: "BOOKED" }, orderBy: { partIndex: "asc" }, select: { partIndex: true, courierShipmentId: true } },
+      },
+    });
+    if (!order) return;
+    const parts = order.courierShipmentParts ?? [];
+    const targets = parts.length
+      ? parts.filter((p) => p.courierShipmentId).map((p) => ({ id: p.courierShipmentId!, label: ` for shipment ${p.partIndex} of ${parts.length}` }))
+      : order.shipping?.courierShipmentId
+        ? [{ id: order.shipping.courierShipmentId, label: "" }]
+        : [];
+    for (const target of targets) {
+      let last = "";
+      let ready = false;
+      for (const delay of delaysMs) {
+        await wait(delay);
+        const fetched = await fetchWaybill(target.id);
+        if (fetched.ok) {
+          ready = true;
+          break;
+        }
+        last = fetched.message;
+      }
+      await recordCourierEvent({
+        orderId,
+        type: ready ? "WAYBILL_READY" : "WAYBILL_NOT_READY",
+        source: "SYSTEM",
+        message: ready ? `Waybill ready to print${target.label}.` : `Waybill not available yet${target.label}: ${last} Try Print waybill again shortly.`,
+      });
+    }
+  } catch (error) {
+    console.warn(`[courier-guy] waybill check after booking failed: ${error instanceof Error ? error.message : "unknown error"}`);
   }
-  await recordCourierEvent({ orderId: order.id, type: "WAYBILL_DOWNLOADED", source: "ADMIN", message: `Waybill opened${label}.`, actor });
-  return result;
 }
 
 // --- Locker search -------------------------------------------------------------------
@@ -2167,62 +2312,74 @@ export function selectApprovedServiceOption(options: QuoteOption[], approvedCode
   return null;
 }
 
-async function recordAutoBookingSkip(orderId: string, orderNumber: string, message: string): Promise<void> {
-  console.warn(`[courier-guy] automatic booking not done for order=${orderNumber}: ${message}`);
-  await recordCourierEvent({ orderId, type: "AUTO_BOOKING_SKIPPED", source: "SYSTEM", message });
-}
+// Codes that mean "nothing for a person to do here": never booked
+// (collection, digital, unpaid, cancelled) or already being handled.
+const SILENT_BLOCKS = new Set(["ORDER_TERMINAL", "COLLECTION", "DIGITAL_ONLY", "NOT_PAID", "ALREADY_BOOKED", "IN_PROGRESS"]);
 
-// Optional later stage: when COURIER_GUY_AUTO_BOOKING_ENABLED is on, a
-// packed order books itself (approved service, within the cost limit)
-// instead of waiting for a second approval click. Never throws.
-export async function autoBookAfterPacking(orderNumber: string): Promise<void> {
-  if (!courierGuyConfig.enabled || !courierGuyConfig.bookingEnabled || !courierGuyConfig.autoBookingEnabled) return;
+// Milestone 206.13: once released after the pilot shipment, a packed order
+// books itself: cheapest approved door service, or the smallest locker
+// compartment that fits, within the per-order and daily limits. Split
+// orders book every shipment. Anything it can't do is left for a person
+// with the reason on the order (Exceptions list). Never throws.
+export type AutomaticBookingOutcome = "BOOKED" | "HELD" | "NONE";
 
-  const order = await loadCourierOrder(orderNumber);
-  if (!order) return;
-  if (order.createdAt < AUTO_BOOKING_EARLIEST_ORDER_DATE) {
-    await recordAutoBookingSkip(order.id, orderNumber, "Automatic booking never runs for orders placed before Milestone 206. Approve this booking manually.");
-    return;
-  }
-  if (bookingBlockReason(bookabilityStateFor(order))) return;
-  const codes = serviceCodesFor(order.deliveryMethod);
-  if (codes.length === 0) {
-    await recordAutoBookingSkip(order.id, orderNumber, "No approved Courier Guy service codes are configured for automatic booking.");
-    return;
-  }
-
-  const settings = await getCourierSettings();
-  const parcels = storedParcels(order)!;
-  const groups = shipmentGroupsFor(order, parcels.length, settings.lockerParcelsPerShipment);
-  if (groups.length > 1 || (order.courierShipmentParts ?? []).length > 0) {
-    await recordAutoBookingSkip(order.id, orderNumber, `This order needs ${groups.length} separate courier shipments. Approve the booking manually.`);
-    return;
-  }
-
-  let quote: QuoteResult;
+export async function autoBookAfterPacking(orderNumber: string): Promise<AutomaticBookingOutcome> {
+  if (!courierGuyConfig.enabled || !courierGuyConfig.bookingEnabled || !courierGuyConfig.autoBookingEnabled) return "NONE";
   try {
-    quote = await quoteForParcels(order, parcels, settings);
-  } catch {
-    await recordAutoBookingSkip(order.id, orderNumber, "Automatic booking could not get a courier quote. Approve the booking manually.");
-    return;
-  }
-  const choice = chooseServiceOption(quote.options, codes, settings.serviceParcelLimits);
-  if (!choice?.option.serviceLevelCode) {
-    await recordAutoBookingSkip(order.id, orderNumber, "No approved Courier Guy service was offered for this parcel. Approve the booking manually.");
-    return;
-  }
-  // A locker compartment that is too small can't be closed, so a locker is
-  // only booked automatically once its size limits are entered and checked.
-  if (order.deliveryMethod === DeliveryMethod.COURIER_LOCKER && !choice.fitChecked) {
-    await recordAutoBookingSkip(order.id, orderNumber, `${choice.note} Approve the locker booking manually.`);
-    return;
-  }
+    const settings = await getCourierSettings();
+    // Until released, every booking is approved by a person (the pilot).
+    if (!(settings.autoBookingReleasedAt instanceof Date)) return "NONE";
 
-  try {
-    await bookCourierShipment(orderNumber, { serviceLevelCode: choice.option.serviceLevelCode }, null);
+    const order = await loadCourierOrder(orderNumber);
+    if (!order) return "NONE";
+    const hold = async (message: string): Promise<AutomaticBookingOutcome> => {
+      await holdForStaff(order.id, orderNumber, message);
+      return "HELD";
+    };
+    if (order.createdAt < AUTO_BOOKING_EARLIEST_ORDER_DATE) {
+      return hold("Automatic booking never runs for orders placed before Milestone 206. Approve this booking manually.");
+    }
+    if (!isAutomaticBookingActive(settings)) {
+      return hold("Automatic booking needs both the per-order and the daily courier limit set in Courier Settings. Approve this booking manually.");
+    }
+    const block = bookingBlockReason(bookabilityStateFor(order));
+    // Collection, digital, unpaid, cancelled or already booked: never booked
+    // and nothing for a person to do. Anything else is held with its reason.
+    if (block) return SILENT_BLOCKS.has(block.code) ? "NONE" : hold(block.message);
+    const codes = serviceCodesFor(order.deliveryMethod);
+    if (codes.length === 0) {
+      return hold("No approved Courier Guy service codes are configured for automatic booking. Approve the booking manually.");
+    }
+
+    const parcels = storedParcels(order)!;
+    let quote: QuoteResult;
+    try {
+      quote = await quoteForParcels(order, parcels, settings);
+    } catch {
+      return hold("Automatic booking could not get a courier quote. Approve the booking manually.");
+    }
+    await storeQuote(order.id, quote).catch(() => {});
+    const choice = chooseAutomaticService(quote.options, order.deliveryMethod, codes, settings.serviceParcelLimits);
+    if (!choice?.option.serviceLevelCode) {
+      return hold("No approved Courier Guy service was offered that can carry these parcels. Approve the booking manually.");
+    }
+    // A locker compartment that is too small can't be closed, so a locker is
+    // only booked automatically once its size limits are entered and checked.
+    if (order.deliveryMethod === DeliveryMethod.COURIER_LOCKER && !choice.fitChecked) {
+      return hold(`${choice.note} Approve the locker booking manually.`);
+    }
+
+    try {
+      await bookCourierShipment(orderNumber, { serviceLevelCode: choice.option.serviceLevelCode }, null);
+      return "BOOKED";
+    } catch (error) {
+      if (error instanceof CourierBookingError && error.code && SILENT_BLOCKS.has(error.code)) return "NONE";
+      // Rejections and unknown outcomes were also recorded on the order by
+      // bookCourierShipment; an unknown outcome stays locked until reconciled.
+      return hold(error instanceof Error ? error.message : "Automatic booking failed. Approve the booking manually.");
+    }
   } catch (error) {
-    if (error instanceof CourierBookingError && error.statusCode === 409 && error.code === "ALREADY_BOOKED") return;
-    // Failures were already recorded on the order by bookCourierShipment.
     console.warn(`[courier-guy] automatic booking failed for order=${orderNumber}: ${error instanceof Error ? error.message : "unknown error"}`);
+    return "NONE";
   }
 }

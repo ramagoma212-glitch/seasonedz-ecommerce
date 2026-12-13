@@ -52,6 +52,10 @@ export interface CourierSettingsOutput {
   serviceParcelLimits: ServiceParcelLimit[];
   // Milestone 206.8: tracking webhooks are only logged while this is true.
   trackingSyncObserveOnly: boolean;
+  // Milestone 206.13: daily courier spending cap, and whether automatic
+  // booking has been released after the pilot shipment.
+  dailyCourierSpendLimit: number | null;
+  autoBookingReleasedAt: Date | null;
   updatedAt: Date | null;
 }
 
@@ -63,6 +67,8 @@ const DEFAULT_SETTINGS: CourierSettingsOutput = {
   lockerParcelsPerShipment: 1,
   serviceParcelLimits: [],
   trackingSyncObserveOnly: true,
+  dailyCourierSpendLimit: null,
+  autoBookingReleasedAt: null,
   updatedAt: null,
 };
 
@@ -97,6 +103,8 @@ export async function getCourierSettings(): Promise<CourierSettingsOutput> {
     lockerParcelsPerShipment: row.lockerParcelsPerShipment >= 1 ? row.lockerParcelsPerShipment : 1,
     serviceParcelLimits: readServiceParcelLimits(row.serviceParcelLimits),
     trackingSyncObserveOnly: row.trackingSyncObserveOnly,
+    dailyCourierSpendLimit: row.dailyCourierSpendLimit ? row.dailyCourierSpendLimit.toNumber() : null,
+    autoBookingReleasedAt: row.autoBookingReleasedAt ?? null,
     updatedAt: row.updatedAt,
   };
 }
@@ -108,6 +116,7 @@ export interface CourierSettingsInput {
   staffMayApproveDispatch?: unknown;
   lockerParcelsPerShipment?: unknown;
   serviceParcelLimits?: unknown;
+  dailyCourierSpendLimit?: unknown;
 }
 
 function parseLockerParcelsPerShipment(raw: unknown): { lockerParcelsPerShipment?: number } {
@@ -183,6 +192,7 @@ async function parseStoreDefault(raw: unknown): Promise<{ defaultPackagingProfil
 export async function updateCourierSettings(input: CourierSettingsInput, adminUserId: string): Promise<CourierSettingsOutput> {
   const data = {
     bookingCostLimit: parseOptionalMoney(input.bookingCostLimit, "Booking cost limit"),
+    ...(input.dailyCourierSpendLimit === undefined ? {} : { dailyCourierSpendLimit: parseOptionalMoney(input.dailyCourierSpendLimit, "Daily courier spending limit") }),
     trackingEmailsEnabled: parseBoolean(input.trackingEmailsEnabled, "Tracking emails"),
     staffMayApproveDispatch: parseBoolean(input.staffMayApproveDispatch, "Staff dispatch approval"),
     ...(await parseStoreDefault(input.defaultPackagingProfileId)),
@@ -451,6 +461,12 @@ export type CourierEventType =
   | "COST_DIFFERENCE"
   | "COST_LIMIT_BLOCKED"
   | "AUTO_BOOKING_SKIPPED"
+  // Milestone 206.13
+  | "AUTO_BOOKING_HELD"
+  | "DAILY_LIMIT_BLOCKED"
+  | "WAYBILL_READY"
+  | "WAYBILL_NOT_READY"
+  | "TRACKING_LOOKUP_OK"
   | "WAYBILL_DOWNLOADED"
   | "COURIER_STATUS"
   | "LOCKER_SET"

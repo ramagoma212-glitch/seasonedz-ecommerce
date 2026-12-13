@@ -1354,6 +1354,19 @@
   margin-top: var(--space-sm);
 }
 
+/* Milestone 206.13: automatic booking pilot checklist. */
+.admin-automation-checks {
+  list-style: none;
+  margin: var(--space-md) 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.admin-automation-check {
+  overflow-wrap: anywhere;
+}
+
 /* ---- Status history timeline (Version 7, Milestone 64) — read only ------------ */
 .admin-status-timeline {
   list-style: none;

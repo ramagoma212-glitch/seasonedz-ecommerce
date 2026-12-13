@@ -753,6 +753,70 @@ test.describe("Admin fulfilment panel", () => {
     await page.locator(".admin-fulfilment").screenshot({ path: "test-results/m206-3-multi-parcel-mobile.png" });
   });
 
+  test("Milestone 206.13: Pack and confirm books automatically when it is on, and shows the waybill is ready", async ({ page }) => {
+    const verified = {
+      parcel: { weightKg: 0.168, lengthCm: 32, widthCm: 24, heightCm: 4 },
+      parcelSource: "AUTO_STANDARD",
+      parcelMeasurementsVerified: true,
+      packagingProfileName: "Courier Guy A4 Flyer",
+    };
+    const calls = await openOrder(
+      page,
+      order({ fulfilment: fulfilment({ ...verified, courier: { connected: true, bookingEnabled: true, autoBookingEnabled: true, autoBookingActive: true, lockerPickerEnabled: true, bookingCostLimit: 150, dailyCourierSpendLimit: 600 } }) })
+    );
+    await page.unroute(`**/api/admin/orders/SG-2026-FUL1/fulfilment/parcel`);
+    await page.route(`**/api/admin/orders/SG-2026-FUL1/fulfilment/parcel`, (route) => {
+      calls.parcel.push(route.request().postDataJSON());
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ packed: true, automaticBooking: "BOOKED" }, "Packed and booked with The Courier Guy automatically. Print the waybill below.") });
+    });
+    const button = page.locator('[data-action="fulfilment-confirm-packed"]');
+    await expect(button).toHaveText("Pack and confirm");
+    await expect(page.locator(".admin-fulfilment")).toContainText("booked automatically within your limits");
+    await button.click();
+    await expect.poll(() => calls.parcel.length).toBe(1);
+    await expect(page.locator(".form-banner--success")).toContainText("Packed and booked with The Courier Guy automatically");
+  });
+
+  test("Milestone 206.13: an order automatic booking left for a person says why; a booked order shows waybill ready and looks up tracking", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          parcel: { weightKg: 0.168, lengthCm: 32, widthCm: 24, heightCm: 4 },
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          packedAt: "2026-12-20T08:00:00.000Z",
+          autoBookingHeldReason: "Automatic booking is held: the quote of R160.00 is above the per-order limit of R150.00. Approve it manually if the cost is acceptable.",
+          autoBookingHeldAt: "2026-12-20T08:00:05.000Z",
+        }),
+      })
+    );
+    const held = page.locator("[data-fulfilment-auto-held]");
+    await expect(held).toContainText("Needs a person");
+    await expect(held).toContainText("above the per-order limit of R150.00");
+
+    const booked = order({
+      orderNumber: "SG-2026-FUL2",
+      fulfilmentStatus: "READY",
+      shipping: { status: "READY", courierName: "The Courier Guy", courierServiceName: "Economy", courierServiceCode: "ECO", trackingNumber: "TCG123456", trackingUrl: null, estimatedDelivery: null, shippedAt: null, deliveredAt: null, courierShipmentId: "777", courierBookedAt: "2026-12-20T08:00:10.000Z" },
+      fulfilment: fulfilment({
+        packedAt: "2026-12-20T08:00:00.000Z",
+        events: [{ type: "WAYBILL_READY", source: "SYSTEM", message: "Waybill ready to print.", createdAt: "2026-12-20T08:00:20.000Z", actorEmail: null }],
+      }),
+    });
+    await openOrder(page, booked);
+    await expect(page.locator('[data-fulfilment-waybill-state="ready"]')).toContainText("Waybill ready to print");
+    await expect(page.locator("[data-fulfilment-auto-held]")).toHaveCount(0);
+    const lookups = [];
+    await page.route("**/api/admin/courier/checks/tracking*", (route) => {
+      lookups.push(new URL(route.request().url()).searchParams.get("reference"));
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ attempts: [{ query: "/tracking/shipments?tracking_reference=TCG123456", status: 200 }], ok: true, message: null, status: "collected", events: [], values: {} }) });
+    });
+    await page.locator('[data-action="fulfilment-tracking-lookup"]').click();
+    await expect(page.locator("[data-courier-check-tracking-status]")).toHaveText("collected");
+    expect(lookups).toEqual(["TCG123456"]);
+  });
+
   test("admin order page at 375px has no horizontal scroll", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 800 });
     await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcelSource: "MANUAL", parcelMeasurementsVerified: true, parcel: { weightKg: 0.75, lengthCm: 32, widthCm: 24, heightCm: 4 } }) }));
@@ -855,7 +919,7 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
     await page.locator("#courierCostLimit").fill("120");
     await page.locator("[data-admin-courier-settings-form] button[type=submit]").click();
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0]).toEqual({ defaultPackagingProfileId: null, bookingCostLimit: "120", trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: "1", serviceParcelLimits: [] });
+    expect(saved[0]).toEqual({ defaultPackagingProfileId: null, bookingCostLimit: "120", dailyCourierSpendLimit: null, trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: "1", serviceParcelLimits: [] });
   });
 
   test("Milestone 206.2: Courier Settings shows the A4 flyer as a bag, the store standard, and saves unknown values as empty", async ({ page }) => {
@@ -1041,6 +1105,75 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
     expect(saved[0]).toMatchObject({ shippingWeightGrams: null, shippingWeightBelowScaleResolution: true });
     const markers = page.locator("[data-admin-measurement-form]").filter({ hasText: "Dual Tip Markers" });
     await expect(markers).toContainText("Weight not measured");
+  });
+
+  test("Milestone 206.13: Courier Settings shows the pilot checklist, keeps release locked until it is done, and saves the daily limit", async ({ page }) => {
+    await mockAdminAuth(page);
+    const saved = [];
+    const automationCalls = [];
+    const status = {
+      connected: true,
+      apiKeyConfigured: true,
+      mode: "production",
+      baseUrlHost: "api.portal.thecourierguy.co.za",
+      flags: { quotes: true, booking: false, autoBooking: false, statusSync: true, lockerPicker: true },
+      dispatchAddress: { company: "Seasonedz", streetAddress: "99 Nikkel Street", localArea: "Proclamation Hill", city: "Pretoria", zone: "Gauteng", code: "0183" },
+      dispatchContactConfigured: true,
+      approvedServiceCodes: ["LPF", "ECO"],
+      lockerServiceCodes: ["D2LS - ECO"],
+      webhook: { secretConfigured: true, url: "https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event", lastEventAt: null },
+      recentErrors: [],
+    };
+    const check = (key, ok, required = true) => ({ key, label: key, ok, detail: `${key} detail`, requiredForRelease: required });
+    let canRelease = false;
+    await page.route("**/api/admin/courier/settings", (route) => {
+      if (route.request().method() === "PUT") {
+        saved.push(route.request().postDataJSON());
+        return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ settings: {} }) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: envelope({
+          settings: { bookingCostLimit: 150, dailyCourierSpendLimit: null, trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: 1, serviceParcelLimits: [], updatedAt: null },
+          packagingProfiles: [],
+          status,
+          automation: {
+            active: false,
+            released: false,
+            releasedAt: null,
+            canRelease,
+            spentToday: 0,
+            bookingCostLimit: 150,
+            dailyCourierSpendLimit: null,
+            trackingSyncObserveOnly: true,
+            checks: [check("booking", canRelease), check("waybill", canRelease), check("tracking_lookup", canRelease), check("webhook", canRelease), check("order_limit", true), check("daily_limit", canRelease), check("auto_switch", false, false)],
+          },
+        }),
+      });
+    });
+    await page.route("**/api/admin/courier/automation", (route) => {
+      automationCalls.push(route.request().postDataJSON());
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ automation: {} }, "Automatic booking released. Packed orders now book themselves within your limits.") });
+    });
+    await page.goto("/admin/courier-settings");
+    const card = page.locator("[data-courier-automation]");
+    await expect(card).toContainText("Pilot");
+    await expect(card.locator('[data-courier-automation-check="booking"]')).toHaveAttribute("data-ok", "false");
+    await expect(card.locator('[data-action="courier-automation"]')).toBeDisabled();
+
+    await page.locator("[data-courier-daily-limit]").fill("600");
+    await page.locator("[data-admin-courier-settings-form] button[type=submit]").click();
+    await expect.poll(() => saved.length).toBe(1);
+    expect(saved[0].dailyCourierSpendLimit).toBe("600");
+    expect(saved[0].bookingCostLimit).toBe("150");
+
+    canRelease = true;
+    await page.reload();
+    page.once("dialog", (dialog) => dialog.accept());
+    await card.locator('[data-action="courier-automation"]').click();
+    await expect.poll(() => automationCalls.length).toBe(1);
+    expect(automationCalls[0]).toEqual({ released: true });
   });
 
   test("Courier Costs shows totals and flags loss-making orders", async ({ page }) => {
