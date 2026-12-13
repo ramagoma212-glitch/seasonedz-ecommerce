@@ -472,7 +472,7 @@ Only with the owner's explicit go-ahead, because it costs a courier fee:
 Only after several manual bookings went smoothly:
 
 1. Make sure `COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` lists the approved
-   services (for example `LOF,ECO`) and a booking cost limit is set.
+   services (for example `LPF,ECO`, see Milestone 206.6) and a booking cost limit is set.
 2. Set `COURIER_GUY_AUTO_BOOKING_ENABLED=true`.
 3. From then on, an order books itself when staff confirm it packed, using
    the first approved service within the cost limit. Anything above the
@@ -668,3 +668,77 @@ packaging measurement is created or changed, and nothing is charged.
 - **Errors** are named: Courier Guy rejected the API key, could not use the
   address or parcel, is not answering, or the details need fixing.
 - **Limit:** 30 test quotes per 15 minutes.
+
+### Milestone 206.6: live services, preferred services and what is still to verify
+
+**Live quotes (13 December 2026, production account).** Courier Guy now
+returns different service codes from the July checks:
+
+| Zone | Codes returned | Cheapest |
+|---|---|---|
+| Gauteng (Pretoria to Sandton) | LPF Local Priority Flyer, LPP Local Priority Parcel, LSP Local Same Day Parcel, LSF Local Same Day Flyer, SDX Same Day Express | LPF |
+| Other provinces (Pretoria to Cape Town) | ECO Economy, PRI Priority, SDX Same Day Express | ECO |
+
+`LOF` and `OVN` no longer appear. The default for
+`COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` is now `LPF,ECO`. If Render sets
+this variable itself, change it there to `LPF,ECO`; Admin, then Courier
+shows the list in use under "Services allowed for automatic booking".
+Automatic booking stays off. Before it is ever switched on, ask Courier
+Guy to confirm for this account: LPF's maximum weight and size per flyer
+and per shipment, whether LPF may carry more than one flyer, and ECO's
+limits. Enter any stricter limit in Courier Settings under
+"Service weight limits per parcel" (for example `LPF: 2`); a service
+over its limit is never chosen.
+
+The Test quote page marks the proposed preferred service ("Proposed
+preferred") using the same rule automatic booking would use.
+
+**Two flyers costing the same as one (Sandton, R128.86).** The request
+code sends every parcel (covered by tests). To see what Courier Guy did
+with them, open "What was sent and Courier Guy's breakdown" under a test
+quote: it lists every parcel sent and Courier Guy's own values for each
+service (for example the weight it charged). Cape Town's price did rise
+with the second flyer, so Courier Guy is counting both parcels there.
+Ask Courier Guy whether LPF is a flat rate per shipment up to a weight
+band, and compare the first real two-flyer booking with the invoice.
+
+**Locker API (still off).** Checkout's locker picker and locker quotes use
+`GET /pickup-points?search=` and the booking fields
+`delivery_pickup_point_id` and `delivery_pickup_point_provider`. These are
+unconfirmed. To verify:
+
+1. Ask Courier Guy for their locker (pickup point) API document, and
+   confirm: the search endpoint and its fields (id, provider, name,
+   address); the fields for quoting and booking to a locker; whether one
+   locker booking can carry several parcels; locker size and weight limits;
+   which services and prices apply from our door to a locker.
+2. If the names differ, they are changed in code first.
+3. Then an admin-only locker search and locker price can be added to the
+   Test quote page, so lockers can be checked without touching checkout.
+4. Only after real locker prices are seen, set
+   `COURIER_GUY_LOCKER_PICKER_ENABLED=true` and, if allowed, raise
+   "Parcels per locker shipment".
+
+**Waybill (needs a real booking).** The waybill button calls
+`GET /shipments/label?id=<shipment id>` (unconfirmed). It can only be
+tested on the one owner-approved test booking: after booking, click
+**Open waybill to print**. A PDF or a link should open. If it fails, note
+the message and print the waybill from the Courier Guy portal instead.
+Ask Courier Guy to confirm the label endpoint and whether a shipment with
+several parcels returns every parcel's label.
+
+**Tracking webhook (still off).** The secret is stored in Render. The
+address currently answers 404 because tracking updates are off, which is
+correct. Just before the test booking:
+
+1. In the Courier Guy portal: Settings, Webhook subscriptions, Add. Topic
+   **Parcel tracking event**; URL
+   `https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event`;
+   authentication **Static bearer token** with the same secret as
+   `COURIER_GUY_WEBHOOK_SECRET`; leave "Exclude tracking event list" off.
+2. In Render set `COURIER_GUY_STATUS_SYNC_ENABLED=true`.
+3. A request without the secret now gets 401 (correct). Events for
+   unknown waybills are logged and ignored, so a portal "test" event will
+   not show in Admin. The real check is the test booking: its order page
+   should show a "Latest Courier Guy status" by itself, and Admin, then
+   Courier shows "Last courier update received".

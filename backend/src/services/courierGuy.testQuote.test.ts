@@ -8,7 +8,7 @@ import { readFileSync } from "node:fs";
 import type { Request, Response } from "express";
 import { prisma } from "../config/prisma.js";
 import { courierGuyConfig } from "../config/courierGuy.js";
-import { CourierTestQuoteError, TEST_QUOTE_MAX_PARCELS, getTestQuote, providerErrorMessage } from "./courierGuy.service.js";
+import { CourierTestQuoteError, TEST_QUOTE_MAX_PARCELS, buildTestQuoteDiagnostics, getTestQuote, providerErrorMessage } from "./courierGuy.service.js";
 import { courierTestQuoteHandler } from "../controllers/adminCourier.controller.js";
 
 const restores: (() => void)[] = [];
@@ -312,4 +312,72 @@ test("handler: an unauthenticated request is refused", async () => {
   const res = fakeRes();
   await courierTestQuoteHandler(req, res as unknown as Response, () => {});
   assert.equal(res.statusCode, 401);
+});
+
+// --- Milestone 206.6 -------------------------------------------------------------
+
+const LIVE_STYLE_RATES = {
+  message: "ok",
+  charged_weight: 2.7,
+  rates: [
+    { rate: 128.86, rate_excluding_vat: 112.05, base_rate: { charge: 112.05, total_calculated_weight: 2.7, group_name: "Flyer" }, surcharges: [], service_level: { code: "LPF", name: "Local Priority Flyer" } },
+    { rate: 154.34, rate_excluding_vat: 134.21, service_level: { code: "LSF", name: "Local Same Day Flyer" } },
+    { rate: 1203.01, rate_excluding_vat: 1046.1, service_level: { code: "SDX", name: "Same Day Express" } },
+  ],
+};
+
+test("206.6: the answer shows exactly which parcels were sent and Courier Guy's own breakdown per service", async () => {
+  enableCourier();
+  forbidDatabaseChanges();
+  const calls = mockFetch(() => ({ status: 200, json: LIVE_STYLE_RATES }));
+  const result = await getTestQuote({ destination: SANDTON, parcels: [{ weightKg: 1.8, lengthCm: 35, widthCm: 25, heightCm: 4 }, { weightKg: 0.9, lengthCm: 35, widthCm: 25, heightCm: 3 }] });
+
+  // What the page shows as "sent" is exactly what went over the wire.
+  assert.deepEqual(result.diagnostics.sentParcels, calls[0]!.body.parcels);
+  assert.equal(result.diagnostics.sentParcels.length, 2);
+  assert.deepEqual(result.diagnostics.providerSummary, { message: "ok", charged_weight: 2.7 });
+  const lpf = result.diagnostics.services.find((s) => s.code === "LPF")!;
+  assert.equal(lpf.name, "Local Priority Flyer");
+  assert.equal(lpf.values["base_rate.total_calculated_weight"], 2.7);
+  assert.equal(lpf.values["base_rate.group_name"], "Flyer");
+  assert.equal(lpf.values.rate, 128.86);
+  assert.ok(!JSON.stringify(result).includes(API_KEY));
+});
+
+test("206.6: LPF and ECO are the proposed preferred services; the preferred option skips services marked unavailable", async () => {
+  enableCourier({ autoBookingServiceCodes: ["LPF", "ECO"] });
+  forbidDatabaseChanges();
+  mockFetch(() => ({ status: 200, json: LIVE_STYLE_RATES }));
+  const gauteng = await getTestQuote({ destination: SANDTON, parcels: [FLYER] });
+  assert.deepEqual(gauteng.preferredServiceCodes, ["LPF", "ECO"]);
+  assert.deepEqual(gauteng.preferredOption, { code: "LPF", price: 128.86 });
+
+  restores.pop()!();
+  mockFetch(() => ({ status: 200, json: { rates: [{ rate: 128.86, service_level: { code: "ECO", name: "Economy" } }, { rate: 215.62, service_level: { code: "PRI", name: "Priority" } }] } }));
+  const national = await getTestQuote({ destination: CAPE_TOWN, parcels: [FLYER] });
+  assert.deepEqual(national.preferredOption, { code: "ECO", price: 128.86 });
+
+  // A stricter LPF limit makes LPF unavailable, so no preferred service is offered for Gauteng.
+  restores.splice(0).reverse().forEach((r) => r());
+  enableCourier({ autoBookingServiceCodes: ["LPF", "ECO"] });
+  forbidDatabaseChanges({ serviceParcelLimits: [{ code: "LPF", maxWeightKg: 0.4 }] });
+  mockFetch(() => ({ status: 200, json: LIVE_STYLE_RATES }));
+  const limited = await getTestQuote({ destination: SANDTON, parcels: [FLYER] });
+  assert.equal(limited.preferredOption, null);
+});
+
+test("206.6: the default automatic-booking services are LPF then ECO (LOF is no longer offered)", () => {
+  const source = readFileSync(new URL("../config/env.ts", import.meta.url), "utf8");
+  assert.match(source, /getEnv\("COURIER_GUY_AUTO_BOOKING_SERVICE_CODES", "LPF,ECO"\)/);
+});
+
+test("206.6: diagnostics are capped, shorten long text and never contain the key", () => {
+  enableCourier();
+  const big = { rates: [{ service_level: { code: "X", name: "Y" }, note: `token ${API_KEY} ${"z".repeat(500)}`, list: Array.from({ length: 50 }, (_, i) => i) }] };
+  const d = buildTestQuoteDiagnostics(big, []);
+  const values = d.services[0]!.values;
+  assert.ok(String(values.note).length <= 120);
+  assert.ok(!String(values.note).includes(API_KEY));
+  assert.equal(values["list.length"], 50);
+  assert.ok(Object.keys(values).length <= 80);
 });

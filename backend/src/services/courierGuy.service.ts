@@ -574,9 +574,25 @@ export interface TestQuoteAddress {
   type: string;
 }
 
+// Milestone 206.6: what was actually sent to Courier Guy and the
+// primitive values of its answer, so a surprising price can be checked
+// (for example whether every parcel was counted). Courier Guy's answer
+// holds no secrets; strings are shortened and the key is never included.
+export interface TestQuoteDiagnostics {
+  sentParcels: ReturnType<typeof buildParcels>;
+  providerSummary: Record<string, string | number | boolean>;
+  services: { code: string | null; name: string | null; values: Record<string, string | number | boolean> }[];
+}
+
 export interface TestQuoteResult {
   options: QuoteOption[];
   message?: string;
+  // The proposed preferred service for this route: the first of
+  // COURIER_GUY_AUTO_BOOKING_SERVICE_CODES that was offered (same rule
+  // automatic booking would use). Display only.
+  preferredServiceCodes: string[];
+  preferredOption: { code: string | null; price: number } | null;
+  diagnostics: TestQuoteDiagnostics;
   parcels: StoredParcel[];
   totalWeightKg: number;
   collectionAddress: Record<string, unknown>;
@@ -649,6 +665,53 @@ export function parseTestQuoteInput(input: unknown): { deliveryAddress: TestQuot
   };
 }
 
+const DIAGNOSTIC_MAX_VALUES = 80;
+
+function flattenProviderValues(value: unknown, prefix: string, out: Record<string, string | number | boolean>, depth: number): void {
+  if (Object.keys(out).length >= DIAGNOSTIC_MAX_VALUES || depth > 5) return;
+  if (value === null || value === undefined) return;
+  if (typeof value === "number" || typeof value === "boolean") {
+    out[prefix] = value;
+    return;
+  }
+  if (typeof value === "string") {
+    const key = courierGuyConfig.apiKey;
+    const safe = key ? value.split(key).join("[hidden]") : value;
+    out[prefix] = safe.length > 120 ? `${safe.slice(0, 117)}...` : safe;
+    return;
+  }
+  if (Array.isArray(value)) {
+    value.slice(0, 10).forEach((item, i) => flattenProviderValues(item, `${prefix}[${i}]`, out, depth + 1));
+    if (value.length > 10) out[`${prefix}.length`] = value.length;
+    return;
+  }
+  if (typeof value === "object") {
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      flattenProviderValues(v, prefix ? `${prefix}.${k}` : k, out, depth + 1);
+    }
+  }
+}
+
+export function buildTestQuoteDiagnostics(raw: unknown, sentParcels: ReturnType<typeof buildParcels>): TestQuoteDiagnostics {
+  const rateArray = findArray(raw, ["rates", "data", "results"]) ?? [];
+  const providerSummary: Record<string, string | number | boolean> = {};
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+      if (v === rateArray) continue;
+      flattenProviderValues(v, k, providerSummary, 1);
+    }
+  }
+  const services = rateArray.map((entry) => {
+    const obj = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+    const code = pickFirst(obj, ["service_level.code", "serviceLevelCode", "code"]);
+    const name = pickFirst(obj, ["service_level.name", "serviceName", "name"]);
+    const values: Record<string, string | number | boolean> = {};
+    flattenProviderValues(obj, "", values, 0);
+    return { code: typeof code === "string" ? code : null, name: typeof name === "string" ? name : null, values };
+  });
+  return { sentParcels, providerSummary, services };
+}
+
 function testQuoteFailure(error: RatesHttpError): CourierTestQuoteError {
   const detail = error.providerMessage ? ` Courier Guy said: "${error.providerMessage}"` : "";
   if (error.kind === "unreachable") {
@@ -685,7 +748,8 @@ export async function getTestQuote(input: unknown): Promise<TestQuoteResult> {
 
   const { deliveryAddress, parcels, declaredValue } = parseTestQuoteInput(input);
   const collectionAddress = buildCollectionAddress();
-  const body: Record<string, unknown> = { collection_address: collectionAddress, delivery_address: deliveryAddress, parcels: buildParcels(parcels) };
+  const sentParcels = buildParcels(parcels);
+  const body: Record<string, unknown> = { collection_address: collectionAddress, delivery_address: deliveryAddress, parcels: sentParcels };
   if (declaredValue !== undefined) body.declared_value = declaredValue;
 
   let json: unknown;
@@ -707,9 +771,13 @@ export async function getTestQuote(input: unknown): Promise<TestQuoteResult> {
   const options = applyServiceLimits(result.options, parcels, settings.serviceParcelLimits)
     .map(({ rawProvider: _raw, ...rest }) => rest)
     .sort((a, b) => a.price - b.price);
+  const preferred = selectApprovedServiceOption(options, courierGuyConfig.autoBookingServiceCodes);
   return {
     options,
     ...(options.length === 0 ? { message: result.message ?? "Courier Guy returned no services for this route and parcel." } : {}),
+    preferredServiceCodes: [...courierGuyConfig.autoBookingServiceCodes],
+    preferredOption: preferred ? { code: preferred.serviceLevelCode, price: preferred.price } : null,
+    diagnostics: buildTestQuoteDiagnostics(json, sentParcels),
     parcels,
     totalWeightKg: Number(parcels.reduce((sum, p) => sum + p.weightKg, 0).toFixed(3)),
     collectionAddress,

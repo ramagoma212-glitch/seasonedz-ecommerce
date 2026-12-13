@@ -25,7 +25,7 @@ function settings({ connected = true } = {}) {
       flags: { quotes: connected, booking: false, autoBooking: false, statusSync: false, lockerPicker: false },
       dispatchAddress: { company: "Seasonedz Group", streetAddress: "99 Nikkel Street", localArea: "Proclamation Hill", city: "Pretoria", zone: "Gauteng", code: "0183" },
       dispatchContactConfigured: true,
-      approvedServiceCodes: ["LOF", "ECO"],
+      approvedServiceCodes: ["LPF", "ECO"],
       webhook: { secretConfigured: true, url: "https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event", lastEventAt: null },
       recentErrors: [],
     },
@@ -229,5 +229,77 @@ test.describe("Admin courier test quote (Milestone 206.5)", () => {
     await expect(page.locator("[data-test-quote-result]")).toBeVisible();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
     expect(overflow).toBeLessThanOrEqual(1);
+  });
+
+  // --- Milestone 206.6 -------------------------------------------------------------
+  const LIVE_SANDTON_TWO = (body) => ({
+    ...quoteResult(body.destination, [{ weightKg: 1.8, lengthCm: 35, widthCm: 25, heightCm: 4 }, { weightKg: 0.9, lengthCm: 35, widthCm: 25, heightCm: 3 }], [
+      opt("LPF", "Local Priority Flyer", 128.86, 112.05, "2026-12-14T00:00:00Z", "2026-12-15T00:00:00Z"),
+      opt("LPP", "Local Priority Parcel", 148.18, 128.85, "2026-12-14T00:00:00Z", "2026-12-15T00:00:00Z"),
+      opt("LSP", "Local Same Day Parcel", 154.34, 134.21, "2026-12-14T00:00:00Z", "2026-12-14T00:00:00Z"),
+      opt("LSF", "Local Same Day Flyer", 154.34, 134.21, "2026-12-14T00:00:00Z", "2026-12-14T00:00:00Z"),
+      opt("SDX", "Same Day Express", 1203.01, 1046.1, "2026-12-14T00:00:00Z", "2026-12-14T00:00:00Z"),
+    ]),
+    preferredServiceCodes: ["LPF", "ECO"],
+    preferredOption: { code: "LPF", price: 128.86 },
+    diagnostics: {
+      sentParcels: [
+        { submitted_length_cm: 35, submitted_width_cm: 25, submitted_height_cm: 4, submitted_weight_kg: 1.8 },
+        { submitted_length_cm: 35, submitted_width_cm: 25, submitted_height_cm: 3, submitted_weight_kg: 0.9 },
+      ],
+      providerSummary: { message: "ok" },
+      services: [{ code: "LPF", name: "Local Priority Flyer", values: { rate: 128.86, "base_rate.total_calculated_weight": 2.7, "base_rate.group_name": "Flyer" } }],
+    },
+  });
+
+  async function runSandtonTwo(page) {
+    await page.locator("[data-action='test-quote-preset'][data-preset='sandton']").click();
+    await page.locator("[data-test-quote-parcel-count]").selectOption("2");
+    await page.locator("#testQuoteP1weightKg").fill("1.8");
+    await page.locator("#testQuoteP2weightKg").fill("0.9");
+    await page.locator("[data-test-quote-submit]").click();
+    await expect(page.locator("[data-test-quote-result]")).toBeVisible();
+  }
+
+  test("206.6: LPF is marked as the proposed preferred service and the breakdown shows both parcels were sent", async ({ page }) => {
+    await openTestQuote(page, { reply: (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: envelope(LIVE_SANDTON_TWO(body)) }) });
+    await runSandtonTwo(page);
+    await expect(page.locator("[data-test-quote-option='LPF'] [data-test-quote-preferred-badge]")).toHaveText("Proposed preferred");
+    await expect(page.locator("[data-test-quote-preferred-badge]")).toHaveCount(1);
+    await expect(page.locator("[data-test-quote-preferred]")).toHaveText("LPF at R128.86");
+    const details = page.locator("[data-test-quote-details]");
+    await details.locator("summary").click();
+    await expect(details.locator("[data-test-quote-sent-count]")).toHaveText("Sent to Courier Guy: 2 parcels");
+    await expect(details.locator("[data-test-quote-sent] li")).toHaveText(["Parcel 1: 1.8 kg, 35 x 25 x 4 cm", "Parcel 2: 0.9 kg, 35 x 25 x 3 cm"]);
+    await expect(details).toContainText("base_rate.total_calculated_weight");
+    await expect(details).toContainText("2.7");
+  });
+
+  for (const width of [1280, 1024]) {
+    test(`206.6: on a ${width}px laptop screen the whole price table fits, including the profit or shortfall column`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await openTestQuote(page, { reply: (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: envelope(LIVE_SANDTON_TWO(body)) }) });
+      await runSandtonTwo(page);
+      const fits = await page.locator("[data-test-quote-result] .admin-table-wrap").evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+      expect(fits).toBe(true);
+      await expect(page.locator("[data-test-quote-option='SDX'] [data-test-quote-margin]")).toBeInViewport({ ratio: 1 }).catch(async () => {
+        await page.locator("[data-test-quote-option='SDX']").scrollIntoViewIfNeeded();
+        await expect(page.locator("[data-test-quote-option='SDX'] [data-test-quote-margin]")).toBeInViewport({ ratio: 1 });
+      });
+    });
+  }
+
+  test("206.6: on a 375px phone each service is a stacked card with labels and nothing scrolls sideways", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 800 });
+    await openTestQuote(page, { reply: (route, body) => route.fulfill({ status: 200, contentType: "application/json", body: envelope(LIVE_SANDTON_TWO(body)) }) });
+    await runSandtonTwo(page);
+    await expect(page.locator("[data-test-quote-table] thead")).toBeHidden();
+    const wrapFits = await page.locator("[data-test-quote-result] .admin-table-wrap").evaluate((el) => el.scrollWidth <= el.clientWidth + 1);
+    expect(wrapFits).toBe(true);
+    const pageOverflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(pageOverflow).toBeLessThanOrEqual(1);
+    const label = await page.locator("[data-test-quote-option='LPF'] td[data-label='vs customer fee']").evaluate((el) => getComputedStyle(el, "::before").content);
+    expect(label).toContain("vs customer fee");
+    await expect(page.locator("[data-test-quote-option='LPF'] [data-test-quote-margin]")).toHaveText("R38.86 shortfall");
   });
 });

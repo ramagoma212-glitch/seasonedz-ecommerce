@@ -530,7 +530,14 @@ const courierGuyAutoBookingEnabled = getEnv("COURIER_GUY_AUTO_BOOKING_ENABLED", 
 // excludes SDX (Same Day Express) and any other premium/emergency
 // service — those are never chosen automatically, only ever by an
 // admin manually.
-const courierGuyAutoBookingServiceCodes = getEnv("COURIER_GUY_AUTO_BOOKING_SERVICE_CODES", "LOF,ECO")
+//
+// Milestone 206.6: the live production quotes of 13 December 2026 no
+// longer offer LOF. Gauteng now returns LPF (Local Priority Flyer), LPP,
+// LSP, LSF and SDX; other provinces return ECO (Economy), PRI and SDX.
+// LPF and ECO were the cheapest in each zone, so they are the proposed
+// default, still subject to Courier Guy confirming each service's rules
+// for this account. Automatic booking stays off regardless.
+const courierGuyAutoBookingServiceCodes = getEnv("COURIER_GUY_AUTO_BOOKING_SERVICE_CODES", "LPF,ECO")
   .split(",")
   .map((code) => code.trim().toUpperCase())
   .filter((code) => code.length > 0);

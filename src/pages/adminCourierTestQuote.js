@@ -65,7 +65,7 @@ function renderForm(status, profiles, fees) {
   const from = [a.company, a.streetAddress, a.localArea, a.city, a.zone, a.code].filter(Boolean).map(escapeHtml).join(", ");
   const usable = profiles.filter((p) => p.isActive !== false);
   return `
-    <form class="admin-product-form" data-courier-test-quote-form novalidate>
+    <form class="admin-product-form admin-product-form--wide" data-courier-test-quote-form novalidate>
       <div class="order-confirmation__card">
         <h3>From (dispatch address)</h3>
         <p data-test-quote-from>${from || "Not set yet. Add the dispatch address in Render first."}</p>
@@ -154,9 +154,39 @@ export function testQuoteMargin(price, fee, packagingCost = 0) {
 }
 
 function marginCell(margin) {
-  if (margin === null) return `<td>Not known</td>`;
-  if (margin < 0) return `<td class="admin-fulfilment__loss" data-test-quote-margin="${margin}">${formatCurrency(-margin)} shortfall</td>`;
-  return `<td data-test-quote-margin="${margin}">${formatCurrency(margin)} profit</td>`;
+  if (margin === null) return `<td data-label="vs customer fee">Not known</td>`;
+  if (margin < 0) return `<td data-label="vs customer fee" class="admin-fulfilment__loss" data-test-quote-margin="${margin}">${formatCurrency(-margin)} shortfall</td>`;
+  return `<td data-label="vs customer fee" data-test-quote-margin="${margin}">${formatCurrency(margin)} profit</td>`;
+}
+
+function diagnosticRows(values) {
+  const entries = Object.entries(values || {});
+  if (!entries.length) return `<p class="admin-product-form__hint">Nothing else was returned.</p>`;
+  return `<dl class="admin-test-quote-details__list">${entries.map(([k, v]) => `<dt>${escapeHtml(k)}</dt><dd>${escapeHtml(String(v))}</dd>`).join("")}</dl>`;
+}
+
+// Milestone 206.6: what was sent to Courier Guy, and its own breakdown of
+// each price, for checking a surprising result.
+export function renderTestQuoteDiagnostics(diagnostics) {
+  if (!diagnostics) return "";
+  const sent = diagnostics.sentParcels || [];
+  return `
+      <details class="admin-test-quote-details" data-test-quote-details>
+        <summary>What was sent and Courier Guy's breakdown</summary>
+        <p data-test-quote-sent-count><strong>Sent to Courier Guy: ${sent.length} parcel${sent.length === 1 ? "" : "s"}</strong></p>
+        <ul data-test-quote-sent>
+          ${sent
+            .map(
+              (p, i) =>
+                `<li>Parcel ${i + 1}: ${escapeHtml(String(p.submitted_weight_kg))} kg, ${escapeHtml(String(p.submitted_length_cm))} x ${escapeHtml(String(p.submitted_width_cm))} x ${escapeHtml(String(p.submitted_height_cm))} cm</li>`
+            )
+            .join("")}
+        </ul>
+        ${Object.keys(diagnostics.providerSummary || {}).length ? `<p><strong>Answer details</strong></p>${diagnosticRows(diagnostics.providerSummary)}` : ""}
+        ${(diagnostics.services || [])
+          .map((s) => `<p><strong>${escapeHtml(s.name || "Service")}${s.code ? ` (${escapeHtml(s.code)})` : ""}</strong></p>${diagnosticRows(s.values)}`)
+          .join("")}
+      </details>`;
 }
 
 export function renderTestQuoteResults(result, { fee = null, feeLabel = "", packagingCost = 0 } = {}) {
@@ -165,6 +195,7 @@ export function renderTestQuoteResults(result, { fee = null, feeLabel = "", pack
   const parcels = result.parcels || [];
   const parcelText = parcels.map((p, i) => `Parcel ${i + 1}: ${p.weightKg} kg, ${p.lengthCm} x ${p.widthCm} x ${p.heightCm} cm`).map(escapeHtml).join("<br />");
   const cheapest = result.options.find((o) => !o.unavailableReason) || null;
+  const preferredCode = result.preferredOption?.code ? String(result.preferredOption.code).toUpperCase() : null;
   const feeNote =
     fee === null || fee === undefined || fee === ""
       ? ""
@@ -182,19 +213,20 @@ export function renderTestQuoteResults(result, { fee = null, feeLabel = "", pack
         result.options.length
           ? `
       <div class="admin-table-wrap">
-        <table class="admin-table" data-test-quote-table>
+        <table class="admin-table admin-test-quote-table" data-test-quote-table>
           <thead><tr><th>Service</th><th>Code</th><th>Price (incl. VAT)</th><th>Excl. VAT</th><th>Delivery estimate</th><th>Customer fee minus cost</th></tr></thead>
           <tbody>
             ${result.options
               .map((o) => {
                 const margin = testQuoteMargin(o.price, fee, packagingCost);
+                const isPreferred = preferredCode && (o.serviceLevelCode || "").toUpperCase() === preferredCode;
                 return `
             <tr data-test-quote-option="${escapeHtml(o.serviceLevelCode || o.serviceName)}"${o.unavailableReason ? ' class="admin-table__row--warning"' : ""}>
-              <td>${escapeHtml(o.serviceName)}${o.unavailableReason ? `<br /><small data-test-quote-unavailable>${escapeHtml(o.unavailableReason)}</small>` : ""}</td>
-              <td>${escapeHtml(o.serviceLevelCode || "")}</td>
-              <td>${formatCurrency(o.price)}</td>
-              <td>${typeof o.priceExVat === "number" ? formatCurrency(o.priceExVat) : "Not given"}</td>
-              <td>${escapeHtml(formatTestQuoteEta(o.etaFrom, o.etaTo))}</td>
+              <td data-label="Service">${escapeHtml(o.serviceName)}${isPreferred ? ` <span class="admin-badge admin-badge--success" data-test-quote-preferred-badge>Proposed preferred</span>` : ""}${o.unavailableReason ? `<small data-test-quote-unavailable>${escapeHtml(o.unavailableReason)}</small>` : ""}</td>
+              <td data-label="Code">${escapeHtml(o.serviceLevelCode || "")}</td>
+              <td data-label="Incl. VAT">${formatCurrency(o.price)}</td>
+              <td data-label="Excl. VAT">${typeof o.priceExVat === "number" ? formatCurrency(o.priceExVat) : "Not given"}</td>
+              <td data-label="Delivery">${escapeHtml(formatTestQuoteEta(o.etaFrom, o.etaTo))}</td>
               ${marginCell(margin)}
             </tr>`;
               })
@@ -207,9 +239,19 @@ export function renderTestQuoteResults(result, { fee = null, feeLabel = "", pack
           ? `<div class="order-confirmation__row admin-total-row"><span>Cheapest total</span><span data-test-quote-cheapest>${formatCurrency(cheapest.price)} (${escapeHtml(cheapest.serviceLevelCode || cheapest.serviceName)})</span></div>`
           : ""
       }
+      ${
+        Array.isArray(result.preferredServiceCodes)
+          ? `<div class="order-confirmation__row"><span>Proposed preferred service</span><span data-test-quote-preferred>${
+              result.preferredOption
+                ? `${escapeHtml(result.preferredOption.code || "")} at ${formatCurrency(result.preferredOption.price)}`
+                : `None of ${escapeHtml(result.preferredServiceCodes.join(", ") || "the approved services")} was offered`
+            }</span></div>`
+          : ""
+      }
       <p class="admin-product-form__hint">${feeNote} Prices are Courier Guy's own figures for this account. "Excl. VAT" shows only when Courier Guy gives it.</p>`
           : `<p class="admin-empty" data-test-quote-empty>${escapeHtml(result.message || "Courier Guy returned no services for this route and parcel.")}</p>`
       }
+      ${renderTestQuoteDiagnostics(result.diagnostics)}
     </div>`;
 }
 
