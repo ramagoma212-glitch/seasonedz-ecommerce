@@ -2296,6 +2296,68 @@
   color: var(--color-text-light);
 }
 
+/* Milestone 206.10: compact picker, picked-locker summary, show more */
+.locker-picker__row .btn,
+.locker-picker__more,
+.locker-picker__change {
+  min-height: 44px;
+}
+
+.locker-picker__results {
+  gap: var(--space-xs);
+}
+
+.locker-option {
+  padding: var(--space-xs) var(--space-sm);
+  min-height: 44px;
+  align-items: center;
+}
+
+.locker-option input {
+  flex-shrink: 0;
+}
+
+.locker-picker__more {
+  margin-top: var(--space-sm);
+  width: 100%;
+}
+
+.locker-picker__selected {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-sm);
+  padding: var(--space-sm);
+  border: 1px solid var(--color-primary);
+  border-radius: var(--radius-md);
+  background-color: var(--color-bg-alt);
+}
+
+.locker-picker__selected-text {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 12rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.locker-picker__selected-label {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-light);
+}
+
+@media (max-width: 400px) {
+  .locker-picker__row {
+    flex-wrap: wrap;
+  }
+
+  .locker-picker__row .btn,
+  .locker-picker__change {
+    width: 100%;
+  }
+}
+
 .admin-measurement {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);

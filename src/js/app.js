@@ -51,7 +51,15 @@ import { ApiError, ApiUnavailableError } from "./apiClient.js";
 import { buildOrderPayload, createOrder } from "./api/ordersApi.js";
 import { previewCouponCode } from "./api/couponApi.js";
 import { searchLockers } from "./api/deliveryApi.js";
-import { lockerFieldsFromChoice, lockerPickupPointFromFields, renderLockerChoices } from "./lockerChoice.js";
+import {
+  LOCKER_RESULTS_FIRST,
+  LOCKER_RESULTS_STEP,
+  clearCheckoutLocker,
+  lockerFieldsFromChoice,
+  lockerPickupPointFromFields,
+  renderLockerChoices,
+  saveCheckoutLocker,
+} from "./lockerChoice.js";
 import { clearReferralAttribution, markReferralAttributionPendingOrder } from "./referral.js";
 import { submitEnquiry } from "./api/enquiriesApi.js";
 import { subscribeToNewsletter } from "./api/newsletterApi.js";
@@ -1235,38 +1243,145 @@ function adjustQuantity(buttonEl, delta) {
 // lockerChoice.js (shared with the owner's preview since 206.9). Results come from the server
 // (which cleans them); they are still escaped here. Picking a result fills
 // the hidden lockerId/lockerName/lockerProvider/lockerAddress inputs.
+// Milestone 206.10: five results first ("Show more lockers" adds five at a
+// time), the search folds into a summary once a locker is picked, and the
+// pick is kept for this browser tab (see lockerChoice.js).
 async function runLockerSearch(picker) {
   const input = picker.querySelector("[data-locker-search]");
   const status = picker.querySelector("[data-locker-status]");
   const results = picker.querySelector("[data-locker-results]");
+  const more = picker.querySelector('[data-action="show-more-lockers"]');
   const query = (input?.value || "").trim();
   if (query.length < 2) {
-    if (status) status.textContent = "Type at least 2 characters of a town, suburb or postal code.";
+    if (status) status.textContent = "Type at least 2 characters of a suburb, town, postal code or locker name.";
     return;
   }
+  // Only the latest search may draw its results (a slow earlier answer
+  // must not replace a newer one).
+  const searchId = String(Number(picker.dataset.lockerSearchId || "0") + 1);
+  picker.dataset.lockerSearchId = searchId;
   if (status) status.textContent = "Searching lockers...";
   try {
     const response = await searchLockers(query);
+    if (picker.dataset.lockerSearchId !== searchId) return;
     const lockers = response?.data?.lockers || [];
-    if (results) results.innerHTML = renderLockerChoices(lockers);
-    if (status) status.textContent = lockers.length ? `${lockers.length} locker${lockers.length === 1 ? "" : "s"} found. Pick one.` : "No lockers found. Try a nearby town or postal code.";
+    if (results) results.innerHTML = renderLockerChoices(lockers, { visible: LOCKER_RESULTS_FIRST });
+    if (more) more.hidden = lockers.length <= LOCKER_RESULTS_FIRST;
+    if (status) {
+      status.textContent = !lockers.length
+        ? "No lockers found. Try a nearby suburb, town or postal code."
+        : lockers.length > LOCKER_RESULTS_FIRST
+          ? `${lockers.length} lockers found. Showing the closest ${LOCKER_RESULTS_FIRST}. Pick one.`
+          : `${lockers.length} locker${lockers.length === 1 ? "" : "s"} found. Pick one.`;
+    }
   } catch (error) {
+    if (picker.dataset.lockerSearchId !== searchId) return;
     if (results) results.innerHTML = "";
+    if (more) more.hidden = true;
     if (status) status.textContent = error instanceof ApiError && error.status === 429 ? "Too many searches. Please wait a minute and try again." : "Locker search isn't working right now. Please try again shortly, or choose another delivery option.";
   }
 }
 
+function showMoreLockers(picker) {
+  const hiddenItems = [...picker.querySelectorAll("[data-locker-results] > li[hidden]")];
+  hiddenItems.slice(0, LOCKER_RESULTS_STEP).forEach((item) => {
+    item.hidden = false;
+  });
+  const more = picker.querySelector('[data-action="show-more-lockers"]');
+  if (more) more.hidden = hiddenItems.length <= LOCKER_RESULTS_STEP;
+  const shown = picker.querySelectorAll("[data-locker-results] > li:not([hidden])").length;
+  const total = picker.querySelectorAll("[data-locker-results] > li").length;
+  const status = picker.querySelector("[data-locker-status]");
+  if (status) status.textContent = shown < total ? `Showing ${shown} of ${total} lockers. Pick one.` : `Showing all ${total} lockers. Pick one.`;
+  // Keyboard users land on the first newly shown locker.
+  hiddenItems[0]?.querySelector('input[name="lockerChoice"]')?.focus();
+}
+
+function setLockerFields(form, fields) {
+  for (const [name, value] of Object.entries(fields)) {
+    const input = form.querySelector(`[name="${name}"]`);
+    if (input) input.value = value;
+  }
+}
+
+// Fold the search away and show the picked locker with "Change locker".
+function collapseLockerPicker(picker, fields, { focus = true } = {}) {
+  const selected = picker.querySelector("[data-locker-selected]");
+  const panel = picker.querySelector("[data-locker-search-panel]");
+  const nameEl = picker.querySelector("[data-locker-selected-name]");
+  const addressEl = picker.querySelector("[data-locker-selected-address]");
+  if (nameEl) nameEl.textContent = fields.lockerName;
+  if (addressEl) addressEl.textContent = fields.lockerAddress;
+  if (selected) selected.hidden = false;
+  if (panel) panel.hidden = true;
+  if (focus) picker.querySelector('[data-action="change-locker"]')?.focus();
+}
+
+// Back to searching, with nothing picked (the server needs a fresh pick).
+function reopenLockerSearch(form, { focus = true } = {}) {
+  const picker = form.querySelector("[data-locker-picker]");
+  if (!picker) return;
+  clearCheckoutLocker();
+  setLockerFields(form, { lockerId: "", lockerName: "", lockerProvider: "", lockerAddress: "", lockerToken: "" });
+  picker.querySelectorAll('input[name="lockerChoice"]').forEach((radio) => {
+    radio.checked = false;
+  });
+  const selected = picker.querySelector("[data-locker-selected]");
+  const panel = picker.querySelector("[data-locker-search-panel]");
+  if (selected) selected.hidden = true;
+  if (panel) panel.hidden = false;
+  if (focus) picker.querySelector("[data-locker-search]")?.focus();
+}
+
+function chooseLocker(radio, { collapse }) {
+  const form = radio.closest("#checkout-form");
+  const picker = radio.closest("[data-locker-picker]");
+  if (!form || !picker) return;
+  const fields = lockerFieldsFromChoice(radio);
+  setLockerFields(form, fields);
+  saveCheckoutLocker(fields);
+  clearFieldError(form, "lockerId");
+  if (collapse) collapseLockerPicker(picker, fields);
+}
+
 function setupCheckoutLockerPicker() {
   let timer = null;
+  // Arrow keys move through a radio list and pick as they go; folding the
+  // list on every arrow press would stop a keyboard user reaching the
+  // third locker. So an arrow pick waits for Enter or Space to fold.
+  let arrowPick = false;
 
   document.addEventListener("click", (event) => {
-    const button = event.target.closest('[data-action="search-lockers"]');
+    const button = event.target.closest('[data-action="search-lockers"], [data-action="show-more-lockers"], [data-action="change-locker"]');
     if (!button) return;
     const picker = button.closest("[data-locker-picker]");
-    if (picker) runLockerSearch(picker);
+    if (!picker) return;
+    const action = button.dataset.action;
+    if (action === "search-lockers") {
+      // The typing search may still be pending; this search replaces it.
+      clearTimeout(timer);
+      runLockerSearch(picker);
+    }
+    else if (action === "show-more-lockers") showMoreLockers(picker);
+    else {
+      const form = picker.closest("#checkout-form");
+      if (form) reopenLockerSearch(form);
+    }
   });
 
   document.addEventListener("keydown", (event) => {
+    const radio = event.target.closest?.('input[name="lockerChoice"]');
+    if (radio && radio.closest("#checkout-form")) {
+      if (event.key.startsWith("Arrow")) {
+        arrowPick = true;
+      } else if (event.key === "Enter" || (event.key === " " && radio.checked)) {
+        // Enter on a radio would otherwise submit the whole order.
+        event.preventDefault();
+        if (!radio.checked) radio.checked = true;
+        chooseLocker(radio, { collapse: true });
+      }
+      return;
+    }
     const input = event.target.closest?.("[data-locker-search]");
     if (!input || event.key !== "Enter") return;
     // Enter here searches; it must never submit the checkout form.
@@ -1284,10 +1399,9 @@ function setupCheckoutLockerPicker() {
 
   document.addEventListener("change", (event) => {
     if (event.target.name !== "lockerChoice") return;
-    const form = event.target.closest("#checkout-form");
-    if (!form) return;
-    for (const [name, value] of Object.entries(lockerFieldsFromChoice(event.target))) form.querySelector(`[name="${name}"]`).value = value;
-    clearFieldError(form, "lockerId");
+    if (!event.target.closest("#checkout-form")) return;
+    chooseLocker(event.target, { collapse: !arrowPick });
+    arrowPick = false;
   });
 }
 
@@ -1868,6 +1982,9 @@ async function handleCheckoutSubmit(form) {
     const orderNumber = response.data.orderNumber;
 
     clearCart();
+    // Milestone 206.10: the order holds the locker now; a later checkout
+    // in this tab starts fresh.
+    clearCheckoutLocker();
     updateHeaderCounters();
 
     // Milestone 197.1B: the server, not this form's own selection,
@@ -1903,7 +2020,15 @@ async function handleCheckoutSubmit(form) {
     if (error instanceof ApiUnavailableError) {
       showCheckoutFormBanner(form, "We could not connect to the order system right now. Please try again shortly.");
     } else if (error instanceof ApiError && error.errors?.length) {
+      if (payload.lockerPickupPoint && error.errors.some((item) => item.field === "lockerPickupPoint")) reopenLockerSearch(form, { focus: false });
       mapBackendErrorsToCheckoutForm(form, error.errors);
+    } else if (error instanceof ApiError && payload.lockerPickupPoint && error.status === 400 && /locker/i.test(error.message)) {
+      // Milestone 206.10: the server refused the picked locker (its
+      // search signature is missing, altered or out of date). Reopen the
+      // search so the customer picks again; nothing was ordered.
+      reopenLockerSearch(form, { focus: false });
+      showCheckoutErrors(form, { lockerId: error.message });
+      focusFirstCheckoutError(form);
     } else if (error instanceof ApiError) {
       showCheckoutFormBanner(form, error.message);
     } else {

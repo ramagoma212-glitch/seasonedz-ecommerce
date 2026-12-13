@@ -24,6 +24,7 @@ import { renderPreorderDiscountNotice } from "../components/preorderDiscountNoti
 import { trackBeginCheckout } from "../js/analytics.js";
 import { getDeliveryFeesSafely } from "./shippingPolicy.js";
 import { getLockerAvailability } from "../js/api/deliveryApi.js";
+import { loadCheckoutLocker } from "../js/lockerChoice.js";
 
 // Milestone 206: best effort. Any failure keeps the city/province fallback.
 async function isLockerPickerAvailableSafely() {
@@ -35,23 +36,40 @@ async function isLockerPickerAvailableSafely() {
   }
 }
 
+// Milestone 206.10: compact picker. Search, see the five closest lockers
+// (more on request), pick one, and the search folds away into a short
+// summary with a "Change locker" button. A locker picked earlier in this
+// browser tab is shown straight away (see lockerChoice.js).
 function renderLockerPicker() {
+  const saved = loadCheckoutLocker();
+  const field = (name) => escapeHtml(saved?.[name] || "");
   return `
     <div class="form-field form-field--full locker-picker" data-locker-picker data-field-group="lockerId" hidden>
       <label class="form-field__label" for="lockerSearch">
         Choose your Courier Guy locker <span class="form-field__required" aria-hidden="true">*</span>
       </label>
-      <div class="locker-picker__row">
-        <input type="search" id="lockerSearch" class="form-field__input" placeholder="Town, suburb or postal code" autocomplete="off" maxlength="60" aria-describedby="lockerSearchHint" data-locker-search />
-        <button type="button" class="btn btn--secondary btn--sm" data-action="search-lockers">Search</button>
+      <div class="locker-picker__selected" data-locker-selected ${saved ? "" : "hidden"}>
+        <div class="locker-picker__selected-text">
+          <span class="locker-picker__selected-label">Your locker</span>
+          <strong data-locker-selected-name>${field("lockerName")}</strong>
+          <span class="locker-option__address" data-locker-selected-address>${field("lockerAddress")}</span>
+        </div>
+        <button type="button" class="btn btn--secondary btn--sm locker-picker__change" data-action="change-locker">Change locker</button>
       </div>
-      <p class="form-field__hint" id="lockerSearchHint" data-locker-status aria-live="polite">Search, then pick the locker you'll collect from.</p>
-      <ul class="locker-picker__results" data-locker-results></ul>
-      <input type="hidden" name="lockerId" value="" />
-      <input type="hidden" name="lockerName" value="" />
-      <input type="hidden" name="lockerProvider" value="" />
-      <input type="hidden" name="lockerAddress" value="" />
-      <input type="hidden" name="lockerToken" value="" />
+      <div class="locker-picker__search" data-locker-search-panel ${saved ? "hidden" : ""}>
+        <div class="locker-picker__row">
+          <input type="search" id="lockerSearch" class="form-field__input" placeholder="Suburb, town, postal code or locker name" autocomplete="off" maxlength="60" aria-describedby="lockerSearchHint" data-locker-search />
+          <button type="button" class="btn btn--secondary btn--sm" data-action="search-lockers">Search</button>
+        </div>
+        <p class="form-field__hint" id="lockerSearchHint" data-locker-status aria-live="polite">Search by suburb, town, postal code or locker name, then pick the locker you'll collect from.</p>
+        <ul class="locker-picker__results" data-locker-results></ul>
+        <button type="button" class="btn btn--secondary btn--sm locker-picker__more" data-action="show-more-lockers" hidden>Show more lockers</button>
+      </div>
+      <input type="hidden" name="lockerId" value="${field("lockerId")}" />
+      <input type="hidden" name="lockerName" value="${field("lockerName")}" />
+      <input type="hidden" name="lockerProvider" value="${field("lockerProvider")}" />
+      <input type="hidden" name="lockerAddress" value="${field("lockerAddress")}" />
+      <input type="hidden" name="lockerToken" value="${field("lockerToken")}" />
       <span class="form-field__error" data-error-for="lockerId"></span>
     </div>
   `;

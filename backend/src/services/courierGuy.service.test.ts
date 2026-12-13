@@ -17,6 +17,7 @@ import {
   autoQuoteForOrder,
   chooseServiceOption,
   fetchCheckoutLockers,
+  lockerRelevance,
   parcelFitsSize,
   serviceCodesFor,
   bookCourierShipment,
@@ -641,4 +642,36 @@ test("206.9 the owner's preview runs checkout's own search while the picker is o
   while (restores.length) restores.pop()!();
   enableCourier({ enabled: false });
   await assert.rejects(fetchCheckoutLockers("Sandton"), CourierLockerError);
+});
+
+test("206.10 checkout locker search puts the closest matches first and keeps the signature", async () => {
+  enableCourier({ lockerPickerEnabled: true });
+  // Courier Guy's own order (by ID): a Germiston locker on Hatfield Avenue
+  // comes before the lockers in Hatfield itself.
+  fakeFetch({
+    "/pickup-points": {
+      json: {
+        pickup_points: [
+          { pickup_point_id: "CG1102", pickup_point_provider: "tcg-locker", name: "Albemarle", address: { street_address: "12 Hatfield Avenue", local_area: "Albemarle", city: "Germiston", code: "1401" }, status: "online" },
+          { pickup_point_id: "CG1200", pickup_point_provider: "tcg-locker", name: "Burnett Street Spar", address: { street_address: "1 Burnett St", local_area: "Hatfield", city: "Pretoria", code: "0083" }, status: "online" },
+          { pickup_point_id: "CG1300", pickup_point_provider: "tcg-locker", name: "Hatfield Plaza", address: { street_address: "2 Burnett St", local_area: "Hatfield", city: "Pretoria", code: "0083" }, status: "online" },
+          { pickup_point_id: "CG1400", pickup_point_provider: "tcg-locker", name: "Hatfield Square", address: { street_address: "3 Burnett St", local_area: "Hatfield", city: "Pretoria", code: "0083" }, is_hidden: true, status: "online" },
+        ],
+      },
+    },
+  });
+  const lockers = await searchCourierLockers("hatfield");
+  assert.deepEqual(lockers.map((l) => l.id), ["CG1300", "CG1200", "CG1102"]);
+  assert.ok(lockers.every((l) => /^\d+\.[0-9a-f]{64}$/.test(l.token ?? "")));
+});
+
+test("206.10 locker relevance: name, suburb, postal code and town beat a street match; no match keeps 0", () => {
+  const point = { name: "Woodmead Retail Park", address: { street_address: "1 Waterval Crescent", local_area: "Woodmead", city: "Sandton", code: "2191" } };
+  assert.equal(lockerRelevance(point, "Woodmead Retail Park"), 100);
+  assert.equal(lockerRelevance(point, "woodmead"), 80);
+  assert.equal(lockerRelevance(point, "Retail"), 60);
+  assert.equal(lockerRelevance(point, "2191"), 70);
+  assert.equal(lockerRelevance(point, "Sandton"), 50);
+  assert.equal(lockerRelevance(point, "Waterval"), 10);
+  assert.equal(lockerRelevance(point, "Polokwane"), 0);
 });

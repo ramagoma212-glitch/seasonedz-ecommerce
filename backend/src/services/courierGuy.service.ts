@@ -2048,6 +2048,54 @@ export function mapLockerResponse(raw: unknown, max: number = LOCKER_RESULTS_MAX
   return lockers;
 }
 
+// Milestone 206.10: Courier Guy answers in locker ID order, so a search for
+// "Hatfield" can list a Germiston locker on Hatfield Avenue before the
+// lockers in Hatfield itself. Checkout shows five results first, so the
+// closest matches are moved up: a match on the locker's name, suburb,
+// postal code or town beats a match on its street. Ties keep Courier Guy's
+// order. Nothing is added or removed here.
+function normaliseForMatch(raw: unknown): string {
+  return typeof raw === "string" ? raw.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim() : "";
+}
+
+export function lockerRelevance(obj: Record<string, unknown>, query: string): number {
+  const q = normaliseForMatch(query);
+  if (!q) return 0;
+  const name = normaliseForMatch(pickFirst(obj, ["name", "title", "description"]));
+  const rawAddress = pickFirst(obj, ["address", "location.address"]);
+  const address = rawAddress && typeof rawAddress === "object" ? (rawAddress as Record<string, unknown>) : {};
+  const suburb = normaliseForMatch(address.local_area);
+  const city = normaliseForMatch(address.city);
+  const code = normaliseForMatch(address.code);
+  const street = normaliseForMatch(typeof rawAddress === "string" ? rawAddress : address.street_address);
+
+  let score = 0;
+  if (name === q) score = Math.max(score, 100);
+  else if (name.startsWith(q)) score = Math.max(score, 80);
+  else if (` ${name}`.includes(` ${q}`)) score = Math.max(score, 60);
+  else if (name.includes(q)) score = Math.max(score, 30);
+  if (suburb && suburb === q) score = Math.max(score, 70);
+  else if (suburb && ` ${suburb}`.includes(` ${q}`)) score = Math.max(score, 45);
+  if (code && code === q) score = Math.max(score, 70);
+  if (city && city === q) score = Math.max(score, 50);
+  else if (city && ` ${city}`.includes(` ${q}`)) score = Math.max(score, 35);
+  if (street && street.includes(q)) score = Math.max(score, 10);
+  return score;
+}
+
+export function rankLockerEntries(raw: unknown, query: string): { pickup_points: unknown[] } {
+  const entries = findArray(raw, ["pickup_points", "data", "results"]) ?? [];
+  const ranked = entries
+    .map((entry, index) => ({
+      entry,
+      index,
+      score: entry && typeof entry === "object" ? lockerRelevance(entry as Record<string, unknown>, query) : 0,
+    }))
+    .sort((a, b) => b.score - a.score || a.index - b.index)
+    .map((item) => item.entry);
+  return { pickup_points: ranked };
+}
+
 export function isLockerPickerAvailable(): boolean {
   return courierGuyConfig.enabled && courierGuyConfig.lockerPickerEnabled && Boolean(courierGuyConfig.apiKey);
 }
@@ -2097,7 +2145,8 @@ export async function fetchCheckoutLockers(rawQuery: unknown): Promise<LockerOpt
   // Each locker carries the search's signature; order creation only
   // accepts a locker that comes back with it (Milestone 206.9).
   const now = Date.now();
-  return mapLockerResponse(json, LOCKER_RESULTS_MAX, true).map((locker) => ({ ...locker, token: signLockerChoice(locker, now) }));
+  // Milestone 206.10: closest matches first, before the 20 result cap.
+  return mapLockerResponse(rankLockerEntries(json, query), LOCKER_RESULTS_MAX, true).map((locker) => ({ ...locker, token: signLockerChoice(locker, now) }));
 }
 
 // Picks the first approved code (in priority order) present in the quote,

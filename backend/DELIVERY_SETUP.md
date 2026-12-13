@@ -882,3 +882,14 @@ Checkout now only accepts a locker that came from its own locker search: the sea
 2. In Render set `COURIER_GUY_LOCKER_PICKER_ENABLED=true` and let the backend redeploy.
 3. Checkout then shows "Choose your Courier Guy locker" for locker delivery. The R60 locker fee and free delivery from R350 are unchanged. Booking stays off: staff see the chosen locker on the order and book it themselves once booking is authorised.
 4. To switch it off again, set the variable back to false. Locker orders then go back to "we arrange the nearest locker".
+
+## Milestone 206.10: locker picker for customers
+
+Checkout's locker picker was made easier to use. Nothing about how a locker is checked or charged changed.
+
+- Search by suburb, town, postal code or locker name. Courier Guy lists results by locker ID, so the server now puts the closest matches first (name, then suburb or postal code, then town, then street), before the 20 result cap.
+- Five lockers show first. "Show more lockers" adds five at a time.
+- Picking a locker folds the search into a short summary (name, address, "Change locker").
+- The pick is kept for the browser tab (sessionStorage) so leaving checkout and coming back keeps it. It is dropped after 47 hours (the signature lasts 48), after "Change locker", after the order is placed, or when the server refuses it.
+- The server still checks the search signature on every order. A refused locker reopens the search with the server's message; no order is created.
+- Delivery prices are unchanged: Collection free, Locker R60, Door R90, free delivery from R350.
