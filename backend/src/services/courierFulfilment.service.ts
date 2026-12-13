@@ -8,8 +8,32 @@ import { prisma } from "../config/prisma.js";
 import * as notificationEngine from "./notificationEngine.service.js";
 import { renderCollectionReadyEmail } from "./email/emailTemplates.js";
 import { estimateOrderContents, type ContentsEstimate } from "./productMeasurements.service.js";
-import { applyAutomaticPackaging } from "./packaging.service.js";
-import { autoBookAfterPacking, autoQuoteForOrder, isPaidForFulfilment, BOOKING_IN_FLIGHT_STALE_MS, isDigitalOnlyOrder, isLockerPickerAvailable } from "./courierGuy.service.js";
+import {
+  AUTOMATIC_PLAN_SOURCES,
+  ParcelAllocationError,
+  applyAutomaticPackaging,
+  countUnits,
+  hasLockingParts,
+  isParcelComplete,
+  loadPackLines,
+  loadProfilesForSelection,
+  loadStoreDefaultProfileId,
+  planShipments,
+  readParcelPlan,
+  resetParcelAllocation,
+  saveParcelAllocation,
+  type ParcelPlan,
+  type PlannedParcel,
+} from "./packaging.service.js";
+import {
+  autoBookAfterPacking,
+  autoQuoteForOrder,
+  finalizeSeparateShipments,
+  isPaidForFulfilment,
+  BOOKING_IN_FLIGHT_STALE_MS,
+  isDigitalOnlyOrder,
+  isLockerPickerAvailable,
+} from "./courierGuy.service.js";
 import {
   canApproveDispatch,
   getCourierSettings,
@@ -18,6 +42,7 @@ import {
   recordCourierEvent,
   type CourierEventActor,
   type CourierEventOutput,
+  type ParcelMeasurements,
 } from "./courierSettings.service.js";
 
 export class FulfilmentError extends Error {
@@ -61,8 +86,12 @@ async function loadOrder(orderNumber: string) {
           parcelHeightCm: true,
           parcelSource: true,
           parcelMeasurementsVerified: true,
+          parcelPlan: true,
+          packagingProfileId: true,
+          packagingProfileName: true,
         },
       },
+      courierShipmentParts: { orderBy: { partIndex: "asc" }, select: { id: true, partIndex: true, status: true } },
     },
   });
   if (!order) throw new FulfilmentError(`Order not found: ${orderNumber}`, 404);
@@ -84,11 +113,39 @@ export interface RecordParcelInput {
   lengthCm?: unknown;
   widthCm?: unknown;
   heightCm?: unknown;
+  // Milestone 206.3: several parcels measured by hand, each with all four
+  // values. Used instead of the single fields above.
+  parcels?: unknown;
   confirmPacked?: unknown;
 }
 
+const MAX_PARCELS = 20;
+
 function hasMeasurements(input: RecordParcelInput): boolean {
+  if (Array.isArray(input.parcels)) return input.parcels.length > 0;
   return [input.weightKg, input.lengthCm, input.widthCm, input.heightCm].some((v) => v !== undefined && v !== null && v !== "");
+}
+
+// Every parcel staff measured, each with all four values.
+export function parseMeasuredParcels(input: RecordParcelInput): ParcelMeasurements[] {
+  if (input.parcels !== undefined) {
+    if (!Array.isArray(input.parcels) || input.parcels.length === 0) throw new FulfilmentError("Enter at least one parcel.", 400);
+    if (input.parcels.length > MAX_PARCELS) throw new FulfilmentError(`At most ${MAX_PARCELS} parcels can be entered.`, 400);
+    return input.parcels.map((raw, i) => {
+      const row = (raw ?? {}) as Record<string, unknown>;
+      try {
+        return parseParcelMeasurements({ weightKg: row.weightKg, lengthCm: row.lengthCm, widthCm: row.widthCm, heightCm: row.heightCm }, FulfilmentError);
+      } catch (error) {
+        if (error instanceof FulfilmentError && input.parcels && (input.parcels as unknown[]).length > 1) throw new FulfilmentError(`Parcel ${i + 1}: ${error.message}`, 400);
+        throw error;
+      }
+    });
+  }
+  return [parseParcelMeasurements({ weightKg: input.weightKg, lengthCm: input.lengthCm, widthCm: input.widthCm, heightCm: input.heightCm }, FulfilmentError)];
+}
+
+function partsLocked(order: { courierShipmentParts?: { status: string }[] | null }): boolean {
+  return hasLockingParts(order.courierShipmentParts);
 }
 
 // Two ways to use this:
@@ -105,7 +162,7 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
     throw new FulfilmentError("Customer collection orders don't need courier parcel details.", 400);
   }
   if (isDigitalOnlyOrder(order.items)) throw new FulfilmentError("Digital-only orders have nothing to pack.", 400);
-  if (order.shipping!.courierShipmentId || order.shipping!.courierBookedAt || order.shipping!.trackingNumber) {
+  if (order.shipping!.courierShipmentId || order.shipping!.courierBookedAt || order.shipping!.trackingNumber || partsLocked(order)) {
     throw new FulfilmentError("This order is already booked with the courier, so its parcel details can't change.", 409);
   }
   if (order.shipping!.bookingInFlightAt || order.shipping!.bookingOutcomeUncertain) {
@@ -123,20 +180,23 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
   if (!hasMeasurements(input)) {
     if (!confirmPacked) throw new FulfilmentError("Enter the packed weight and outside size, or confirm the order is packed.", 400);
     const s = order.shipping!;
-    const automatic = s.parcelSource === "AUTO_STANDARD" || s.parcelSource === "AUTO_CAPACITY";
-    const complete = Boolean(s.parcelWeightKg && s.parcelLengthCm && s.parcelWidthCm && s.parcelHeightCm);
+    const plan = readParcelPlan(s);
+    const automatic = s.parcelSource !== null && AUTOMATIC_PLAN_SOURCES.includes(s.parcelSource) && plan !== null;
+    const complete = Boolean(plan && plan.parcels.every(isParcelComplete));
+    const allVerified = Boolean(plan && plan.parcels.every((p) => p.verified));
     if (!automatic && !(complete && s.parcelMeasurementsVerified)) {
       throw new FulfilmentError("This order has no packaging chosen yet. Weigh and measure the packed parcel and enter it.", 400);
     }
-    const verified = complete && s.parcelMeasurementsVerified;
+    const verified = complete && allVerified && s.parcelMeasurementsVerified;
+    const count = plan?.parcels.length ?? 1;
     await prisma.$transaction([prisma.shipping.update({ where: { orderId: order.id }, data: packedData }), ...orderPacked]);
     await recordCourierEvent({
       orderId: order.id,
       type: "PACKED",
       source: "ADMIN",
       message: verified
-        ? "Order confirmed packed using the automatically chosen packaging and measurements."
-        : "Order confirmed packed. The parcel measurements are still an unverified estimate, so courier booking stays blocked until they are verified.",
+        ? `Order confirmed packed${count > 1 ? ` in ${count} parcels` : ""} using the automatically chosen packaging and measurements.`
+        : `Order confirmed packed${count > 1 ? ` in ${count} parcels` : ""}. The parcel measurements are still an unverified estimate, so courier booking stays blocked until they are verified.`,
       actor,
     });
     void autoBookAfterPacking(order.orderNumber).catch(() => {});
@@ -152,21 +212,42 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
     if (!profile) throw new FulfilmentError("That packaging profile was not found or is inactive.", 400);
   }
 
-  const parcel = parseParcelMeasurements(
-    { weightKg: input.weightKg, lengthCm: input.lengthCm, widthCm: input.widthCm, heightCm: input.heightCm },
-    FulfilmentError
-  );
+  const measured = parseMeasuredParcels(input);
+  const parcel = measured[0]!;
+  const single = measured.length === 1;
+  const plan: ParcelPlan = {
+    version: 1,
+    source: "MANUAL",
+    parcels: measured.map((m, i) => ({
+      index: i + 1,
+      profileId: profile?.id ?? null,
+      profileName: profile?.name ?? null,
+      packagingType: null,
+      weightKg: m.weightKg,
+      lengthCm: m.lengthCm,
+      widthCm: m.widthCm,
+      heightCm: m.heightCm,
+      contentsWeightGrams: null,
+      packagingWeightKg: profile?.packagingWeightKg ? profile.packagingWeightKg.toNumber() : null,
+      heightAllowanceCm: null,
+      contents: [],
+      verified: true,
+      issues: [],
+    })),
+  };
 
   await prisma.$transaction([
     prisma.shipping.update({
       where: { orderId: order.id },
       data: {
-        parcelWeightKg: new Prisma.Decimal(parcel.weightKg),
-        parcelLengthCm: new Prisma.Decimal(parcel.lengthCm),
-        parcelWidthCm: new Prisma.Decimal(parcel.widthCm),
-        parcelHeightCm: new Prisma.Decimal(parcel.heightCm),
+        parcelPlan: plan as unknown as Prisma.InputJsonValue,
+        // The single parcel columns only describe a one-parcel order.
+        parcelWeightKg: single ? new Prisma.Decimal(parcel.weightKg) : null,
+        parcelLengthCm: single ? new Prisma.Decimal(parcel.lengthCm) : null,
+        parcelWidthCm: single ? new Prisma.Decimal(parcel.widthCm) : null,
+        parcelHeightCm: single ? new Prisma.Decimal(parcel.heightCm) : null,
         packagingProfileId: profile?.id ?? null,
-        packagingCost: profile?.packagingCost ?? null,
+        packagingCost: profile?.packagingCost ? new Prisma.Decimal((profile.packagingCost.toNumber() * measured.length).toFixed(2)) : null,
         // Measured by a person: staff-confirmed, so bookable once packed.
         parcelSource: "MANUAL",
         parcelMeasurementsVerified: true,
@@ -180,15 +261,36 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
     }),
     ...orderPacked,
   ]);
+  if ((order.courierShipmentParts ?? []).some((p) => p.status === "PENDING" || p.status === "FAILED")) await clearUnbookedParts(order.id);
 
-  const summary = `${parcel.weightKg} kg, ${parcel.lengthCm} x ${parcel.widthCm} x ${parcel.heightCm} cm`;
-  await recordCourierEvent({ orderId: order.id, type: "PARCEL_RECORDED", source: "ADMIN", message: `Parcel measured by staff: ${summary}.`, actor });
+  const describe = (m: ParcelMeasurements) => `${m.weightKg} kg, ${m.lengthCm} x ${m.widthCm} x ${m.heightCm} cm`;
+  const summary = single ? describe(parcel) : measured.map((m, i) => `parcel ${i + 1}: ${describe(m)}`).join("; ");
+  await recordCourierEvent({ orderId: order.id, type: "PARCEL_RECORDED", source: "ADMIN", message: `${single ? "Parcel" : `${measured.length} parcels`} measured by staff: ${summary}.`, actor });
   if (confirmPacked) {
     await recordCourierEvent({ orderId: order.id, type: "PACKED", source: "ADMIN", message: "Order confirmed packed and ready for dispatch approval.", actor });
     void autoBookAfterPacking(order.orderNumber).catch(() => {});
   }
   void autoQuoteForOrder(order.orderNumber).catch(() => {});
-  return { orderNumber: order.orderNumber, parcel, packed: confirmPacked };
+  return { orderNumber: order.orderNumber, parcel, parcels: measured, packed: confirmPacked };
+}
+
+// Shipment rows that never booked describe old parcels.
+async function clearUnbookedParts(orderId: string): Promise<void> {
+  await prisma.courierShipmentPart.deleteMany({ where: { orderId, status: { in: ["PENDING", "FAILED"] } } });
+}
+
+// --- Staff choosing which items go in which parcel ---------------------------------
+
+export async function allocateParcels(orderNumber: string, input: { allocation?: unknown; reset?: unknown }, actor: CourierEventActor) {
+  const order = await loadOrder(orderNumber);
+  assertActive(order);
+  try {
+    if (input.reset === true) return { reset: true, outcome: await resetParcelAllocation(orderNumber, actor) };
+    return { reset: false, plan: await saveParcelAllocation(orderNumber, input.allocation, actor) };
+  } catch (error) {
+    if (error instanceof ParcelAllocationError) throw new FulfilmentError(error.message, error.statusCode);
+    throw error;
+  }
 }
 
 // Staff can ask for packaging to be chosen again, for example after
@@ -232,7 +334,9 @@ export async function setOrderLocker(orderNumber: string, input: Record<string, 
   const order = await loadOrder(orderNumber);
   assertActive(order);
   if (order.deliveryMethod !== DeliveryMethod.COURIER_LOCKER) throw new FulfilmentError("Only locker delivery orders have a locker.", 400);
-  if (order.shipping!.courierShipmentId || order.shipping!.courierBookedAt) throw new FulfilmentError("This order is already booked, so its locker can't change.", 409);
+  if (order.shipping!.courierShipmentId || order.shipping!.courierBookedAt || partsLocked(order)) {
+    throw new FulfilmentError("This order is already booked, so its locker can't change.", 409);
+  }
   const locker = parseLockerSelection(input);
   await prisma.order.update({
     where: { id: order.id },
@@ -289,6 +393,60 @@ export interface ReconcileInput {
   courierCost?: unknown;
 }
 
+function parseReconcileFields(input: ReconcileInput) {
+  const trackingNumber = typeof input.trackingNumber === "string" ? input.trackingNumber.trim() : "";
+  if (!trackingNumber || trackingNumber.length > 100 || !/^[A-Za-z0-9 _-]+$/.test(trackingNumber)) {
+    throw new FulfilmentError("Enter the tracking number shown in the Courier Guy portal.", 400);
+  }
+  const shipmentId = typeof input.courierShipmentId === "string" && input.courierShipmentId.trim() ? input.courierShipmentId.trim().slice(0, 100) : null;
+  let cost: Prisma.Decimal | undefined;
+  if (input.courierCost !== undefined && input.courierCost !== null && input.courierCost !== "") {
+    const value = Number(input.courierCost);
+    if (!Number.isFinite(value) || value < 0 || value > 10000) throw new FulfilmentError("Courier cost must be a number between 0 and 10000.", 400);
+    cost = new Prisma.Decimal(value.toFixed(2));
+  }
+  return { trackingNumber, shipmentId, cost };
+}
+
+// Milestone 206.3: the unresolved attempt belongs to one shipment of a
+// split order. NOT_CREATED lets that shipment be booked again; CREATED
+// records it, and completes the order once every shipment is booked.
+async function reconcileShipmentPart(
+  order: { id: string; orderNumber: string },
+  part: { id: string; partIndex: number },
+  partCount: number,
+  input: ReconcileInput,
+  actor: CourierEventActor
+) {
+  const label = `shipment ${part.partIndex} of ${partCount}`;
+  if (input.outcome === "NOT_CREATED") {
+    await prisma.courierShipmentPart.update({ where: { id: part.id }, data: { status: "FAILED", error: "Checked the Courier Guy portal: not created." } });
+    await prisma.shipping.update({ where: { orderId: order.id }, data: { bookingOutcomeUncertain: false, bookingInFlightAt: null } });
+    await recordCourierEvent({ orderId: order.id, type: "BOOKING_RECONCILED", source: "ADMIN", message: `Checked the Courier Guy portal: ${label} was not created. It can be booked again.`, actor });
+    return { orderNumber: order.orderNumber, outcome: "NOT_CREATED" as const, partIndex: part.partIndex };
+  }
+  if (input.outcome === "CREATED") {
+    const { trackingNumber, shipmentId, cost } = parseReconcileFields(input);
+    await prisma.courierShipmentPart.update({
+      where: { id: part.id },
+      data: { status: "BOOKED", trackingNumber, courierShipmentId: shipmentId, bookedAt: new Date(), error: null, ...(cost ? { courierCost: cost } : {}) },
+    });
+    await prisma.shipping.update({ where: { orderId: order.id }, data: { bookingOutcomeUncertain: false, bookingInFlightAt: null } });
+    await recordCourierEvent({ orderId: order.id, type: "BOOKING_RECONCILED", source: "ADMIN", message: `Checked the Courier Guy portal: ${label} exists, tracking ${trackingNumber}. Recorded without booking again.`, actor });
+    const parts = await prisma.courierShipmentPart.findMany({ where: { orderId: order.id }, select: { status: true } });
+    if (parts.length > 0 && parts.every((p) => p.status === "BOOKED")) {
+      await finalizeSeparateShipments(order.id, actor);
+    } else {
+      await prisma.shipping.update({
+        where: { orderId: order.id },
+        data: { courierBookingError: `Some shipments of this order are booked and some are not. Approve again to book only the remaining shipments.` },
+      });
+    }
+    return { orderNumber: order.orderNumber, outcome: "CREATED" as const, partIndex: part.partIndex };
+  }
+  throw new FulfilmentError('Outcome must be "CREATED" or "NOT_CREATED".', 400);
+}
+
 // After checking the Courier Guy portal, staff say what really happened.
 // "NOT_CREATED" unlocks a fresh booking; "CREATED" records the shipment
 // they found so it can never be booked twice.
@@ -303,6 +461,15 @@ export async function reconcileUncertainBooking(orderNumber: string, input: Reco
     throw new FulfilmentError("There is no unresolved booking attempt on this order.", 400);
   }
 
+  const parts = order.courierShipmentParts ?? [];
+  const unresolvedPart = parts.find((p) => p.status === "UNCERTAIN" || p.status === "IN_FLIGHT");
+  if (unresolvedPart) return reconcileShipmentPart(order, unresolvedPart, parts.length, input, actor);
+  if (parts.length > 0 && input.outcome === "CREATED") {
+    // Split order with nothing in flight: never record one tracking number
+    // for the whole order.
+    throw new FulfilmentError("This order is booked as separate shipments and none of them is unresolved. Check each shipment instead.", 400);
+  }
+
   if (input.outcome === "NOT_CREATED") {
     await prisma.shipping.update({ where: { orderId: order.id }, data: { bookingOutcomeUncertain: false, bookingInFlightAt: null } });
     await recordCourierEvent({ orderId: order.id, type: "BOOKING_RECONCILED", source: "ADMIN", message: "Checked the Courier Guy portal: no shipment was created. Booking can be retried.", actor });
@@ -310,17 +477,7 @@ export async function reconcileUncertainBooking(orderNumber: string, input: Reco
   }
 
   if (input.outcome === "CREATED") {
-    const trackingNumber = typeof input.trackingNumber === "string" ? input.trackingNumber.trim() : "";
-    if (!trackingNumber || trackingNumber.length > 100 || !/^[A-Za-z0-9 _-]+$/.test(trackingNumber)) {
-      throw new FulfilmentError("Enter the tracking number shown in the Courier Guy portal.", 400);
-    }
-    const shipmentId = typeof input.courierShipmentId === "string" && input.courierShipmentId.trim() ? input.courierShipmentId.trim().slice(0, 100) : null;
-    let cost: Prisma.Decimal | undefined;
-    if (input.courierCost !== undefined && input.courierCost !== null && input.courierCost !== "") {
-      const value = Number(input.courierCost);
-      if (!Number.isFinite(value) || value < 0 || value > 10000) throw new FulfilmentError("Courier cost must be a number between 0 and 10000.", 400);
-      cost = new Prisma.Decimal(value.toFixed(2));
-    }
+    const { trackingNumber, shipmentId, cost } = parseReconcileFields(input);
     await prisma.shipping.update({
       where: { orderId: order.id },
       data: {
@@ -411,7 +568,33 @@ export async function countFulfilmentViews(): Promise<Record<FulfilmentView, num
 
 // --- Admin order detail augmentation -------------------------------------------
 
+export interface FulfilmentShipmentPart {
+  partIndex: number;
+  parcels: number[];
+  status: string;
+  serviceName: string | null;
+  quotedCost: number | null;
+  courierCost: number | null;
+  trackingNumber: string | null;
+  trackingUrl: string | null;
+  parcelReferences: string[];
+  bookedAt: Date | null;
+  error: string | null;
+}
+
 export interface FulfilmentDetail {
+  // Milestone 206.3: every parcel of the order (number, contents,
+  // measurements, verified), and how they travel: one shipment for door
+  // delivery, or one per locker shipment when the order must be split.
+  parcels: PlannedParcel[];
+  shipmentGroups: number[][];
+  shipments: FulfilmentShipmentPart[];
+  courierParcelReferences: string[];
+  // What staff can move between parcels (empty when not possible).
+  allocation: { available: boolean; reason: string | null; items: { key: string; label: string; partOf: string | null; quantity: number }[] };
+  // Cheapest bookable quoted total against the delivery fee collected.
+  quoteCheck: { cheapestTotal: number | null; exceedsDeliveryFee: boolean };
+  lockerParcelsPerShipment: number;
   parcel: { weightKg: number; lengthCm: number; widthCm: number; heightCm: number } | null;
   // Whatever is known of an automatic estimate, unknown values as null.
   parcelEstimate: { weightKg: number | null; lengthCm: number | null; widthCm: number | null; heightCm: number | null } | null;
@@ -483,8 +666,29 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
       lockerPickupPointProvider: true,
       lockerPickupPointName: true,
       lockerPickupPointAddress: true,
+      deliveryMethod: true,
+      courierShipmentParts: {
+        orderBy: { partIndex: "asc" },
+        select: {
+          partIndex: true,
+          parcelIndexes: true,
+          status: true,
+          serviceName: true,
+          quotedCost: true,
+          courierCost: true,
+          trackingNumber: true,
+          trackingUrl: true,
+          parcelReferences: true,
+          bookedAt: true,
+          error: true,
+        },
+      },
       shipping: {
         select: {
+          parcelPlan: true,
+          courierParcelReferences: true,
+          courierShipmentId: true,
+          courierBookedAt: true,
           parcelWeightKg: true,
           parcelLengthCm: true,
           parcelWidthCm: true,
@@ -514,7 +718,38 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
   const s = order.shipping;
   const settings = await getCourierSettings();
   const parcelComplete = s.parcelWeightKg && s.parcelLengthCm && s.parcelWidthCm && s.parcelHeightCm;
+  const plan = readParcelPlan(s);
+  const parts = order.courierShipmentParts ?? [];
+  const isCourier = order.deliveryMethod === DeliveryMethod.COURIER_DOOR || order.deliveryMethod === DeliveryMethod.COURIER_LOCKER;
+  const shipmentGroups = !plan || !isCourier
+    ? []
+    : parts.some((p) => p.status === "BOOKED")
+      ? parts.map((p) => [...p.parcelIndexes])
+      : planShipments(plan.parcels.length, order.deliveryMethod === DeliveryMethod.COURIER_LOCKER, settings.lockerParcelsPerShipment);
+  const quoteOptions = s.courierQuotedAt && Array.isArray(s.courierQuoteOptions) ? (s.courierQuoteOptions as { price?: unknown; unavailableReason?: unknown }[]) : [];
+  const bookable = quoteOptions.filter((o) => !o.unavailableReason && Number.isFinite(Number(o.price))).map((o) => Number(o.price));
+  const cheapestTotal = bookable.length ? Math.min(...bookable) : null;
+  const deliveryFee = order.deliveryFee.toNumber();
   return {
+    parcels: plan?.parcels ?? [],
+    shipmentGroups,
+    shipments: parts.map((p) => ({
+      partIndex: p.partIndex,
+      parcels: [...p.parcelIndexes],
+      status: p.status,
+      serviceName: p.serviceName,
+      quotedCost: num(p.quotedCost),
+      courierCost: num(p.courierCost),
+      trackingNumber: p.trackingNumber,
+      trackingUrl: p.trackingUrl,
+      parcelReferences: Array.isArray(p.parcelReferences) ? (p.parcelReferences as unknown[]).map(String) : [],
+      bookedAt: p.bookedAt,
+      error: p.error,
+    })),
+    courierParcelReferences: Array.isArray(s.courierParcelReferences) ? (s.courierParcelReferences as unknown[]).map(String) : [],
+    allocation: isCourier ? await allocationFor(order.id, s, parts) : { available: false, reason: "Not sent with a courier.", items: [] },
+    quoteCheck: { cheapestTotal, exceedsDeliveryFee: cheapestTotal !== null && cheapestTotal + (num(s.packagingCost) ?? 0) > deliveryFee },
+    lockerParcelsPerShipment: settings.lockerParcelsPerShipment,
     parcel: parcelComplete
       ? { weightKg: s.parcelWeightKg!.toNumber(), lengthCm: s.parcelLengthCm!.toNumber(), widthCm: s.parcelWidthCm!.toNumber(), heightCm: s.parcelHeightCm!.toNumber() }
       : null,
@@ -554,6 +789,25 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
       bookingCostLimit: settings.bookingCostLimit,
     },
   };
+}
+
+// What staff may move between parcels. Only for the standard bag
+// packaging, and never once a courier shipment is booked or in progress.
+async function allocationFor(
+  orderId: string,
+  s: { courierShipmentId: string | null; courierBookedAt: Date | null; bookingInFlightAt: Date | null; bookingOutcomeUncertain: boolean; parcelPlan: unknown; packagingProfileId: string | null },
+  parts: { status: string }[]
+): Promise<FulfilmentDetail["allocation"]> {
+  const lines = await loadPackLines(orderId);
+  const items = countUnits(lines).map(({ unit, count }) => ({ key: unit.key ?? unit.label, label: unit.label, partOf: unit.partOf ?? null, quantity: count }));
+  if (s.courierShipmentId || s.courierBookedAt || hasLockingParts(parts)) return { available: false, reason: "A courier shipment is booked, so the parcels are fixed.", items };
+  if (s.bookingInFlightAt || s.bookingOutcomeUncertain) return { available: false, reason: "A booking attempt is in progress or unresolved.", items };
+  const [profiles, storeDefault] = await Promise.all([loadProfilesForSelection(), loadStoreDefaultProfileId()]);
+  const ids = [...new Set(lines.map((l) => l.defaultProfileId ?? storeDefault))];
+  const bag = ids.length === 1 && ids[0] ? profiles.find((p) => p.id === ids[0] && p.packagingType === "FLEXIBLE") : undefined;
+  const stored = s.packagingProfileId ? profiles.find((p) => p.id === s.packagingProfileId && p.packagingType === "FLEXIBLE") : undefined;
+  if (!bag && !stored) return { available: false, reason: "Choosing parcels works with the standard flyer packaging. Enter measured parcels instead.", items };
+  return { available: items.length > 0, reason: items.length > 0 ? null : "Nothing physical to pack.", items };
 }
 
 // --- Courier cost report ---------------------------------------------------------

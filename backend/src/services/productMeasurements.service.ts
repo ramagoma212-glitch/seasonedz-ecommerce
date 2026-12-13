@@ -21,6 +21,9 @@ export interface MeasuredUnit {
   label: string;
   weightGrams: number | null;
   weightVerified: boolean;
+  // Milestone 206.3: the scale read 0.00. The weight is below what the
+  // scale can measure reliably, so it is unknown, never zero.
+  weightBelowScaleResolution?: boolean;
 }
 
 export interface EstimateLine {
@@ -30,6 +33,7 @@ export interface EstimateLine {
   unitWeightGrams: number | null;
   totalWeightGrams: number | null;
   status: MeasurementStatus;
+  belowScaleResolution: boolean;
 }
 
 export interface ContentsEstimate {
@@ -65,6 +69,7 @@ export function computeContentsEstimate(input: EstimateInputLine[]): ContentsEst
       unitWeightGrams: unit.weightGrams,
       totalWeightGrams: unit.weightGrams === null ? null : unit.weightGrams * quantity,
       status: statusFor(unit),
+      belowScaleResolution: unit.weightGrams === null && unit.weightBelowScaleResolution === true,
     });
   };
 
@@ -89,7 +94,7 @@ export function computeContentsEstimate(input: EstimateInputLine[]): ContentsEst
   };
 }
 
-const measurementSelect = { shippingWeightGrams: true, shippingWeightVerified: true } as const;
+const measurementSelect = { shippingWeightGrams: true, shippingWeightVerified: true, shippingWeightBelowScaleResolution: true } as const;
 
 function variantLabel(optionValues: Prisma.JsonValue | null): string {
   if (!optionValues || typeof optionValues !== "object" || Array.isArray(optionValues)) return "";
@@ -99,15 +104,17 @@ function variantLabel(optionValues: Prisma.JsonValue | null): string {
 }
 
 // A variant's own weight wins; otherwise the product's applies.
-function unitFrom(
-  product: { name: string; shippingWeightGrams: number | null; shippingWeightVerified: boolean },
-  variant: { shippingWeightGrams: number | null; shippingWeightVerified: boolean; optionValues: Prisma.JsonValue | null } | null
-): MeasuredUnit {
+type WeightRow = { shippingWeightGrams: number | null; shippingWeightVerified: boolean; shippingWeightBelowScaleResolution?: boolean };
+
+function unitFrom(product: WeightRow & { name: string }, variant: (WeightRow & { optionValues: Prisma.JsonValue | null }) | null): MeasuredUnit {
   const label = variant ? `${product.name}${variantLabel(variant.optionValues) ? ` (${variantLabel(variant.optionValues)})` : ""}` : product.name;
-  if (variant && variant.shippingWeightGrams !== null) {
-    return { label, weightGrams: variant.shippingWeightGrams, weightVerified: variant.shippingWeightVerified };
-  }
-  return { label, weightGrams: product.shippingWeightGrams, weightVerified: product.shippingWeightGrams !== null && product.shippingWeightVerified };
+  const row: WeightRow = variant && (variant.shippingWeightGrams !== null || variant.shippingWeightBelowScaleResolution === true) ? variant : product;
+  return {
+    label,
+    weightGrams: row.shippingWeightGrams,
+    weightVerified: row.shippingWeightGrams !== null && row.shippingWeightVerified,
+    weightBelowScaleResolution: row.shippingWeightGrams === null && row.shippingWeightBelowScaleResolution === true,
+  };
 }
 
 export async function estimateOrderContents(orderId: string): Promise<ContentsEstimate> {
@@ -153,6 +160,7 @@ export interface MeasurementFields {
   defaultPackagingProfileId: string | null;
   shippingWeightGrams: number | null;
   shippingWeightVerified: boolean;
+  shippingWeightBelowScaleResolution: boolean;
   shippingLengthCm: number | null;
   shippingWidthCm: number | null;
   shippingHeightCm: number | null;
@@ -165,13 +173,14 @@ export interface ProductMeasurementRow extends MeasurementFields {
   name: string;
   status: string;
   variants: (MeasurementFields & { id: string; label: string; sku: string | null })[];
-  bundle: { components: { label: string; quantity: number; status: MeasurementStatus; weightGrams: number | null }[]; weightGrams: number | null } | null;
+  bundle: { components: { label: string; quantity: number; status: MeasurementStatus; belowScaleResolution: boolean; weightGrams: number | null }[]; weightGrams: number | null } | null;
 }
 
 const fieldSelect = {
   defaultPackagingProfileId: true,
   shippingWeightGrams: true,
   shippingWeightVerified: true,
+  shippingWeightBelowScaleResolution: true,
   shippingLengthCm: true,
   shippingWidthCm: true,
   shippingHeightCm: true,
@@ -184,6 +193,7 @@ function toFields(row: {
   defaultPackagingProfileId: string | null;
   shippingWeightGrams: number | null;
   shippingWeightVerified: boolean;
+  shippingWeightBelowScaleResolution: boolean;
   shippingLengthCm: Prisma.Decimal | null;
   shippingWidthCm: Prisma.Decimal | null;
   shippingHeightCm: Prisma.Decimal | null;
@@ -193,6 +203,7 @@ function toFields(row: {
     defaultPackagingProfileId: row.defaultPackagingProfileId,
     shippingWeightGrams: row.shippingWeightGrams,
     shippingWeightVerified: row.shippingWeightVerified,
+    shippingWeightBelowScaleResolution: row.shippingWeightBelowScaleResolution,
     shippingLengthCm: dec(row.shippingLengthCm),
     shippingWidthCm: dec(row.shippingWidthCm),
     shippingHeightCm: dec(row.shippingHeightCm),
@@ -240,7 +251,7 @@ export async function listProductMeasurements(): Promise<ProductMeasurementRow[]
       variants: product.variants.map((v) => ({ id: v.id, sku: v.sku, label: variantLabel(v.optionValues) || v.sku || v.id, ...toFields(v) })),
       bundle: bundle
         ? {
-            components: bundle.lines.map((l) => ({ label: l.label, quantity: l.quantity, status: l.status, weightGrams: l.unitWeightGrams })),
+            components: bundle.lines.map((l) => ({ label: l.label, quantity: l.quantity, status: l.status, belowScaleResolution: l.belowScaleResolution, weightGrams: l.unitWeightGrams })),
             weightGrams: bundle.contentsWeightGrams,
           }
         : null,
@@ -266,6 +277,15 @@ export function parseMeasurementInput(input: Record<string, unknown>) {
   const weightVerified = input.shippingWeightVerified === true;
   const dimensionsVerified = input.shippingDimensionsVerified === true;
   if (weightVerified && weight === null) throw new ProductMeasurementError("Enter the weight before marking it verified.");
+  // "The scale read 0.00": the item is lighter than the scale can measure
+  // reliably. Its weight stays unknown (never zero) and blocks booking
+  // until it is weighed on a more precise scale. Sent explicitly, or kept
+  // as it was when the form did not include it; entering a weight clears it.
+  const belowRaw = input.shippingWeightBelowScaleResolution;
+  if (belowRaw === true && weight !== null) {
+    throw new ProductMeasurementError("Leave the weight empty when the scale read 0.00, or untick \"scale read 0.00\" to enter a measured weight.");
+  }
+  const belowResolution = weight !== null ? { shippingWeightBelowScaleResolution: false } : belowRaw === true || belowRaw === false ? { shippingWeightBelowScaleResolution: belowRaw } : {};
   if (dimensionsVerified && (length === null || width === null || height === null)) {
     throw new ProductMeasurementError("Enter length, width and height before marking the size verified.");
   }
@@ -276,6 +296,7 @@ export function parseMeasurementInput(input: Record<string, unknown>) {
     shippingWidthCm: width === null ? null : new Prisma.Decimal(width),
     shippingHeightCm: height === null ? null : new Prisma.Decimal(height),
     shippingDimensionsVerified: dimensionsVerified,
+    ...belowResolution,
   };
 }
 

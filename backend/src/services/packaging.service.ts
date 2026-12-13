@@ -1,294 +1,66 @@
-// Milestone 206.1/206.2: automatic packaging. When an order is paid, choose
-// packaging and fill in the packed weight and outside size, so staff only
-// pack, confirm and approve. Never invents measurements: anything unknown
-// stays unknown, and the parcel is only marked verified when every input
-// (product weights and sizes, the packaging itself) is verified.
+// Milestones 206.1 to 206.3: automatic packaging. When an order is paid,
+// choose packaging and work out every parcel (how many flyers, what goes
+// in each, each one's packed weight and outside size), so staff only pack,
+// confirm and approve. Never invents measurements: anything unknown stays
+// unknown, and a parcel is only marked verified when every input (product
+// weights and sizes, the packaging itself) is verified. The packing rules
+// themselves live in parcelPacking.ts (pure, no database).
 
 import { DeliveryMethod, OrderStatus, PaymentStatus, Prisma, ProductType } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
 import { AUTO_BOOKING_EARLIEST_ORDER_DATE, autoQuoteForOrder, isDigitalOnlyOrder, isPaidForFulfilment } from "./courierGuy.service.js";
-import { PARCEL_LIMITS, recordCourierEvent } from "./courierSettings.service.js";
+import { recordCourierEvent, type CourierEventActor } from "./courierSettings.service.js";
+import {
+  AllocationError,
+  allocationMatchesOrder,
+  choosePackaging,
+  countUnits,
+  isParcelComplete,
+  planFromAllocation,
+  readParcelPlan,
+  remeasurePlan,
+  type AllocationEntry,
+  type Dims,
+  type PackLine,
+  type PackUnit,
+  type PackagingDecision,
+  type ParcelPlan,
+  type PlannedParcel,
+  type ProfileForSelection,
+} from "./parcelPacking.js";
 
-type Dims = [number, number, number];
-
-export interface PackUnit {
-  label: string;
-  // How many of this unit ONE line unit contains (1 for a single product,
-  // the component quantity for a bundle part).
-  quantity: number;
-  weightGrams: number | null;
-  weightVerified: boolean;
-  dims: Dims | null;
-  // Length and width when the thickness is not known yet (A4 books).
-  footprint?: [number, number] | null;
-  dimsVerified: boolean;
-}
-
-export interface PackLine {
-  label: string;
-  quantity: number;
-  defaultProfileId: string | null;
-  units: PackUnit[];
-}
-
-export interface ProfileForSelection {
-  id: string;
-  name: string;
-  isVerified: boolean;
-  isActive: boolean;
-  // RIGID: a box with a fixed outside size. FLEXIBLE: a plastic courier
-  // bag; its length and width are the usable flat size and the packed
-  // height comes from what is inside.
-  packagingType?: "RIGID" | "FLEXIBLE";
-  packagingWeightKg: number | null;
-  packagingCost: number | null;
-  outer: [number, number, number | null];
-  heightAllowanceCm?: number | null;
-  inner: Dims | null;
-  maxContentsWeightKg: number | null;
-}
-
-export interface PackedParcel {
-  weightKg: number | null;
-  lengthCm: number;
-  widthCm: number;
-  heightCm: number | null;
-}
-
-export type PackagingDecision =
-  | {
-      status: "AUTO_STANDARD" | "AUTO_CAPACITY";
-      profile: ProfileForSelection;
-      parcel: PackedParcel;
-      contentsWeightGrams: number | null;
-      // True only when every value is known and every input is verified.
-      verified: boolean;
-      // What is still unknown or unverified, in plain words.
-      issues: string[];
-      note: string;
-    }
-  | { status: "MANUAL"; reason: string; contentsWeightGrams: number | null; doesNotFit?: boolean };
-
-const desc = (d: number[]) => [...d].sort((a, b) => b - a);
-const roundUpTenth = (n: number) => Math.ceil(n * 10 - 1e-9) / 10;
-
-// Conservative fit check for flat items stacked in one box: every item's
-// two largest sides must fit the box's two largest inside sides, and the
-// stacked thicknesses must fit the remaining inside side.
-export function fitsStacked(inner: Dims, items: { dims: Dims; count: number }[]): boolean {
-  const [A, B, C] = desc(inner) as Dims;
-  let stack = 0;
-  for (const item of items) {
-    const [a, b, c] = desc(item.dims) as Dims;
-    if (a > A || b > B) return false;
-    stack += c * item.count;
-  }
-  return stack <= C;
-}
-
-type Counted = { unit: PackUnit; count: number };
-
-function sizeOfUnit(unit: PackUnit): { footprint: [number, number] | null; thickness: number | null } {
-  if (unit.dims) {
-    const [a, b, c] = desc(unit.dims) as Dims;
-    return { footprint: [a, b], thickness: c };
-  }
-  if (unit.footprint) {
-    const [a, b] = desc(unit.footprint) as [number, number];
-    return { footprint: [a, b], thickness: null };
-  }
-  return { footprint: null, thickness: null };
-}
-
-function weightIssues(units: Counted[]): string[] {
-  const issues: string[] = [];
-  for (const { unit } of units) {
-    if (unit.weightGrams === null) issues.push(`${unit.label}: weight unknown`);
-    else if (!unit.weightVerified) issues.push(`${unit.label}: weight not verified`);
-  }
-  return issues;
-}
-
-function sizeIssues(units: Counted[]): string[] {
-  const issues: string[] = [];
-  for (const { unit } of units) {
-    const size = sizeOfUnit(unit);
-    if (!size.footprint) issues.push(`${unit.label}: size unknown`);
-    else if (size.thickness === null) issues.push(`${unit.label}: thickness unknown`);
-    else if (!unit.dimsVerified) issues.push(`${unit.label}: size not verified`);
-  }
-  return issues;
-}
-
-function profileIssues(profile: ProfileForSelection): string[] {
-  const issues: string[] = [];
-  if (profile.packagingWeightKg === null) issues.push(`${profile.name}: empty weight unknown`);
-  if (!profile.isVerified) issues.push(`${profile.name}: packaging not verified yet`);
-  return issues;
-}
-
-function packedWeightKg(profile: ProfileForSelection, contentsGrams: number | null): number | null {
-  if (contentsGrams === null || profile.packagingWeightKg === null) return null;
-  return Math.round(contentsGrams + profile.packagingWeightKg * 1000) / 1000;
-}
-
-const unique = (items: string[]) => [...new Set(items)];
-
-type Evaluation = { fits: true; parcel: PackedParcel; issues: string[] } | { fits: false; reason: string };
-
-// A flexible courier bag stretches around its contents. Flat-bag rule:
-// each item's length plus the total stack thickness must fit the bag's
-// length, and its width plus the stack thickness must fit the bag's width.
-// The packed height is the stack thickness plus the bag's allowance.
-export function evaluateFlexibleBag(profile: ProfileForSelection, units: Counted[], contentsGrams: number | null): Evaluation {
-  const [L, W] = desc([profile.outer[0], profile.outer[1]]) as [number, number];
-  const sized = units.map((u) => ({ ...u, size: sizeOfUnit(u.unit) }));
-  const knownStack = sized.reduce((sum, u) => sum + (u.size.thickness ?? 0) * u.count, 0);
-  const stackKnown = sized.every((u) => u.size.thickness !== null);
-
-  for (const { unit, size } of sized) {
-    if (!size.footprint) continue;
-    const [a, b] = size.footprint;
-    if (a > L || b > W) {
-      return { fits: false, reason: `${unit.label} (${a} x ${b} cm) is larger than one ${profile.name} (${L} x ${W} cm).` };
-    }
-    if (a + knownStack > L || b + knownStack > W) {
-      return {
-        fits: false,
-        reason: `The items stack ${roundUpTenth(knownStack)} cm thick${stackKnown ? "" : " or more"}, which is too thick for one ${profile.name} (${L} x ${W} cm).`,
-      };
-    }
-  }
-  if (contentsGrams !== null && profile.maxContentsWeightKg !== null && contentsGrams > profile.maxContentsWeightKg * 1000) {
-    return { fits: false, reason: `The items weigh ${contentsGrams} g, more than one ${profile.name} may hold (${profile.maxContentsWeightKg * 1000} g).` };
-  }
-
-  const heightCm = stackKnown ? Math.max(PARCEL_LIMITS.minDimensionCm, roundUpTenth(knownStack + (profile.heightAllowanceCm ?? 0))) : null;
-  return {
-    fits: true,
-    parcel: { weightKg: packedWeightKg(profile, contentsGrams), lengthCm: profile.outer[0], widthCm: profile.outer[1], heightCm },
-    issues: unique([...weightIssues(units), ...sizeIssues(units), ...profileIssues(profile)]),
-  };
-}
-
-// A box keeps its outside size whatever is inside. As in Milestone 206.1 a
-// box is only assumed to fit for its own product (one line, quantity 1);
-// anything else goes through the inside-size check below.
-function evaluateRigidStandard(profile: ProfileForSelection, units: Counted[], contentsGrams: number | null): Evaluation {
-  if (contentsGrams !== null && profile.maxContentsWeightKg !== null && contentsGrams > profile.maxContentsWeightKg * 1000) {
-    return { fits: false, reason: `The contents are heavier than ${profile.name} allows.` };
-  }
-  return {
-    fits: true,
-    parcel: { weightKg: packedWeightKg(profile, contentsGrams), lengthCm: profile.outer[0], widthCm: profile.outer[1], heightCm: profile.outer[2] },
-    issues: unique([...weightIssues(units), ...profileIssues(profile)]),
-  };
-}
-
-function auto(status: "AUTO_STANDARD" | "AUTO_CAPACITY", profile: ProfileForSelection, evaluation: { parcel: PackedParcel; issues: string[] }, contents: number | null, note: string): PackagingDecision {
-  const { parcel, issues } = evaluation;
-  const complete = parcel.weightKg !== null && parcel.heightCm !== null;
-  return { status, profile, parcel, contentsWeightGrams: contents, verified: complete && issues.length === 0, issues, note };
-}
-
-const parcelVolume = (p: PackedParcel) => p.lengthCm * p.widthCm * (p.heightCm ?? 0);
-
-export function choosePackaging(lines: PackLine[], profiles: ProfileForSelection[], storeDefaultProfileId: string | null = null): PackagingDecision {
-  const units: Counted[] = lines.flatMap((line) => line.units.map((unit) => ({ unit, count: unit.quantity * line.quantity })));
-  if (units.length === 0) return { status: "MANUAL", reason: "This order has no physical items to pack.", contentsWeightGrams: null };
-
-  const contents = units.some(({ unit }) => unit.weightGrams === null) ? null : units.reduce((sum, { unit, count }) => sum + unit.weightGrams! * count, 0);
-  const active = profiles.filter((p) => p.isActive);
-  const itemCount = units.reduce((n, u) => n + u.count, 0);
-
-  // 1. The order's default packaging: each line's product default, or the
-  //    store-wide default when the product has none.
-  const defaultIds = [...new Set(lines.map((l) => l.defaultProfileId ?? storeDefaultProfileId))];
-  const defaultProfile = defaultIds.length === 1 && defaultIds[0] ? active.find((p) => p.id === defaultIds[0]) : undefined;
-  const singleUnitOrder = lines.length === 1 && lines[0]!.quantity === 1;
-  let defaultEval: Evaluation | null = null;
-  if (defaultProfile?.packagingType === "FLEXIBLE") defaultEval = evaluateFlexibleBag(defaultProfile, units, contents);
-  else if (defaultProfile && singleUnitOrder) defaultEval = evaluateRigidStandard(defaultProfile, units, contents);
-
-  const defaultNote = defaultProfile
-    ? singleUnitOrder && defaultProfile.packagingType !== "FLEXIBLE"
-      ? `Standard packaging for ${lines[0]!.label}.`
-      : `Standard packaging for all ${itemCount} item(s).`
-    : "";
-  if (defaultProfile && defaultEval?.fits && defaultProfile.isVerified) {
-    return auto("AUTO_STANDARD", defaultProfile, defaultEval, contents, defaultNote);
-  }
-
-  // 2. Mixed carts and multiple quantities: the smallest verified
-  //    packaging whose inside size (or flat-bag size) and weight limit
-  //    really fit everything. Needs verified weights and sizes.
-  const weightsReady = contents !== null && units.every(({ unit }) => unit.weightVerified);
-  const unsized = units.find(({ unit }) => !unit.dims || !unit.dimsVerified);
-  if (weightsReady && !unsized) {
-    const items = units.map(({ unit, count }) => ({ dims: unit.dims!, count }));
-    const fitting = active
-      .filter((p) => p.isVerified && p.packagingWeightKg !== null && p.maxContentsWeightKg !== null && contents <= p.maxContentsWeightKg * 1000)
-      .map((p) => {
-        if (p.packagingType === "FLEXIBLE") {
-          const evaluation = evaluateFlexibleBag(p, units, contents);
-          return evaluation.fits ? { profile: p, evaluation } : null;
-        }
-        if (!p.inner || p.outer[2] === null || !fitsStacked(p.inner, items)) return null;
-        return { profile: p, evaluation: { parcel: { weightKg: packedWeightKg(p, contents), lengthCm: p.outer[0], widthCm: p.outer[1], heightCm: p.outer[2] }, issues: [] as string[] } };
-      })
-      .filter((x): x is NonNullable<typeof x> => x !== null)
-      .sort((a, b) => parcelVolume(a.evaluation.parcel) - parcelVolume(b.evaluation.parcel) || a.profile.packagingWeightKg! - b.profile.packagingWeightKg!);
-    const chosen = fitting[0];
-    if (chosen) {
-      return auto("AUTO_CAPACITY", chosen.profile, chosen.evaluation, contents, `Smallest verified packaging that fits all ${itemCount} item(s).`);
-    }
-  }
-
-  // 3. Default packaging that is not verified yet (or whose contents are
-  //    not fully measured): keep it as an estimate. Booking stays blocked
-  //    until every value is verified.
-  if (defaultProfile && defaultEval?.fits) {
-    return auto("AUTO_STANDARD", defaultProfile, defaultEval, contents, defaultNote);
-  }
-
-  // 4. Needs a person: the order doesn't fit the default packaging, or
-  //    there's nothing suitable.
-  if (defaultEval && !defaultEval.fits) {
-    return {
-      status: "MANUAL",
-      reason: `Does not fit one ${defaultProfile!.name}. ${defaultEval.reason} Pack it in suitable packaging and enter the measured parcel.`,
-      contentsWeightGrams: contents,
-      doesNotFit: true,
-    };
-  }
-  const unweighed = units.find(({ unit }) => unit.weightGrams === null || !unit.weightVerified);
-  if (unweighed) {
-    return {
-      status: "MANUAL",
-      reason: `${unweighed.unit.label} has no verified weight, so the parcel must be weighed and entered by hand.`,
-      contentsWeightGrams: contents,
-    };
-  }
-  if (unsized) {
-    return {
-      status: "MANUAL",
-      reason: `${unsized.unit.label} has no verified size, so suitable packaging can't be chosen automatically.`,
-      contentsWeightGrams: contents,
-    };
-  }
-  return {
-    status: "MANUAL",
-    reason: "No verified packaging with a known inside size and weight limit fits these items.",
-    contentsWeightGrams: contents,
-    doesNotFit: true,
-  };
-}
+export {
+  AllocationError,
+  allocationMatchesOrder,
+  choosePackaging,
+  countUnits,
+  evaluateFlexibleBag,
+  fitsStacked,
+  isParcelComplete,
+  measureBag,
+  packIntoBags,
+  planFromAllocation,
+  planShipments,
+  readParcelPlan,
+  remeasurePlan,
+  type AllocationEntry,
+  type Counted,
+  type PackLine,
+  type PackUnit,
+  type PackagingDecision,
+  type PackedParcel,
+  type ParcelPlan,
+  type PlannedParcel,
+  type PlannedParcelItem,
+  type ProfileForSelection,
+} from "./parcelPacking.js";
 
 // --- Loading an order ------------------------------------------------------------
 
 const unitSelect = {
   shippingWeightGrams: true,
   shippingWeightVerified: true,
+  shippingWeightBelowScaleResolution: true,
   shippingLengthCm: true,
   shippingWidthCm: true,
   shippingHeightCm: true,
@@ -298,6 +70,7 @@ const unitSelect = {
 type UnitRow = {
   shippingWeightGrams: number | null;
   shippingWeightVerified: boolean;
+  shippingWeightBelowScaleResolution?: boolean;
   shippingLengthCm: Prisma.Decimal | null;
   shippingWidthCm: Prisma.Decimal | null;
   shippingHeightCm: Prisma.Decimal | null;
@@ -312,16 +85,20 @@ function sizeOfRow(row: UnitRow | null): { dims: Dims | null; footprint: [number
 }
 
 // A variant's own values win; otherwise the product's apply.
-function toUnit(label: string, quantity: number, product: UnitRow, variant: UnitRow | null): PackUnit {
-  const useVariantWeight = variant && variant.shippingWeightGrams !== null;
+function toUnit(key: string, label: string, quantity: number, product: UnitRow, variant: UnitRow | null, partOf: string | null = null): PackUnit {
+  const useVariantWeight = variant && (variant.shippingWeightGrams !== null || variant.shippingWeightBelowScaleResolution === true);
+  const weightRow = useVariantWeight ? variant! : product;
   const variantSize = sizeOfRow(variant);
   const useVariantSize = variantSize.footprint !== null;
   const size = useVariantSize ? variantSize : sizeOfRow(product);
   return {
+    key,
     label,
+    ...(partOf ? { partOf } : {}),
     quantity,
-    weightGrams: useVariantWeight ? variant!.shippingWeightGrams : product.shippingWeightGrams,
-    weightVerified: useVariantWeight ? variant!.shippingWeightVerified : product.shippingWeightGrams !== null && product.shippingWeightVerified,
+    weightGrams: weightRow.shippingWeightGrams,
+    weightVerified: weightRow.shippingWeightGrams !== null && weightRow.shippingWeightVerified,
+    weightBelowScaleResolution: weightRow.shippingWeightGrams === null && weightRow.shippingWeightBelowScaleResolution === true,
     dims: size.dims,
     footprint: size.footprint,
     dimsVerified: size.dims !== null && (useVariantSize ? variant!.shippingDimensionsVerified : product.shippingDimensionsVerified),
@@ -331,7 +108,9 @@ function toUnit(label: string, quantity: number, product: UnitRow, variant: Unit
 export async function loadPackLines(orderId: string): Promise<PackLine[]> {
   const items = await prisma.orderItem.findMany({
     where: { orderId, productType: ProductType.PHYSICAL },
+    orderBy: { id: "asc" },
     select: {
+      id: true,
       productName: true,
       quantity: true,
       variant: { select: { ...unitSelect, defaultPackagingProfileId: true } },
@@ -341,7 +120,14 @@ export async function loadPackLines(orderId: string): Promise<PackLine[]> {
           ...unitSelect,
           defaultPackagingProfileId: true,
           bundleComponents: {
-            select: { quantity: true, componentProduct: { select: { name: true, ...unitSelect } }, componentVariant: { select: unitSelect } },
+            orderBy: { id: "asc" },
+            select: {
+              quantity: true,
+              componentProductId: true,
+              componentVariantId: true,
+              componentProduct: { select: { name: true, ...unitSelect } },
+              componentVariant: { select: unitSelect },
+            },
           },
         },
       },
@@ -350,11 +136,18 @@ export async function loadPackLines(orderId: string): Promise<PackLine[]> {
 
   return items.map((item) => {
     if (!item.product) {
-      return { label: item.productName, quantity: item.quantity, defaultProfileId: null, units: [{ label: item.productName, quantity: 1, weightGrams: null, weightVerified: false, dims: null, footprint: null, dimsVerified: false }] };
+      return {
+        label: item.productName,
+        quantity: item.quantity,
+        defaultProfileId: null,
+        units: [{ key: item.id, label: item.productName, quantity: 1, weightGrams: null, weightVerified: false, dims: null, footprint: null, dimsVerified: false }],
+      };
     }
     const units = item.product.bundleComponents.length
-      ? item.product.bundleComponents.map((c) => toUnit(c.componentProduct.name, c.quantity, c.componentProduct, c.componentVariant))
-      : [toUnit(item.productName, 1, item.product, item.variant)];
+      ? item.product.bundleComponents.map((c) =>
+          toUnit(`${item.id}:${c.componentProductId}:${c.componentVariantId ?? "-"}`, c.componentProduct.name, c.quantity, c.componentProduct, c.componentVariant, item.productName)
+        )
+      : [toUnit(item.id, item.productName, 1, item.product, item.variant)];
     return {
       label: item.productName,
       quantity: item.quantity,
@@ -383,7 +176,18 @@ export async function loadProfilesForSelection(): Promise<ProfileForSelection[]>
     heightAllowanceCm: p.heightAllowanceCm ? p.heightAllowanceCm.toNumber() : null,
     inner: p.innerLengthCm && p.innerWidthCm && p.innerHeightCm ? [p.innerLengthCm.toNumber(), p.innerWidthCm.toNumber(), p.innerHeightCm.toNumber()] : null,
     maxContentsWeightKg: p.maxContentsWeightKg ? p.maxContentsWeightKg.toNumber() : null,
+    maxPackedWeightKg: p.maxPackedWeightKg ? p.maxPackedWeightKg.toNumber() : null,
   }));
+}
+
+// The flexible (bag) packaging this order is packed in: every line's
+// default, or the store default, must be the same active bag profile.
+function orderBagProfile(lines: PackLine[], profiles: ProfileForSelection[], storeDefault: string | null, plan: ParcelPlan | null): ProfileForSelection | null {
+  const ids = [...new Set(lines.map((l) => l.defaultProfileId ?? storeDefault))];
+  const fromDefault = ids.length === 1 && ids[0] ? profiles.find((p) => p.id === ids[0] && p.isActive && p.packagingType === "FLEXIBLE") : undefined;
+  if (fromDefault) return fromDefault;
+  const storedId = plan?.parcels[0]?.profileId;
+  return (storedId && profiles.find((p) => p.id === storedId && p.isActive && p.packagingType === "FLEXIBLE")) || null;
 }
 
 // --- Applying to an order -----------------------------------------------------------
@@ -392,20 +196,110 @@ export type AutoPackagingOutcome =
   | { applied: true; changed: boolean; decision: PackagingDecision }
   | { applied: false; reason: string; decision?: PackagingDecision };
 
-const AUTO_SOURCES = ["AUTO_STANDARD", "AUTO_CAPACITY"];
-const dec = (n: number | null) => (n === null ? null : new Prisma.Decimal(n));
-const num = (d: Prisma.Decimal | null) => (d === null ? null : d.toNumber());
+export const AUTO_SOURCES = ["AUTO_STANDARD", "AUTO_CAPACITY"];
+// Staff chose what goes in each parcel; measurements are still worked out
+// automatically, so this counts as automatic packaging.
+export const STAFF_ALLOCATION = "STAFF_ALLOCATION";
+export const AUTOMATIC_PLAN_SOURCES = [...AUTO_SOURCES, STAFF_ALLOCATION];
+// Once any courier shipment of an order is booked, being booked, or
+// unresolved, its parcels are fixed.
+export const LOCKING_PART_STATUSES = ["BOOKED", "IN_FLIGHT", "UNCERTAIN"];
 
-function describeParcel(p: PackedParcel): string {
+const dec = (n: number | null) => (n === null ? null : new Prisma.Decimal(n));
+
+function describeParcel(p: PlannedParcel): string {
   const weight = p.weightKg === null ? "weight unknown" : `${p.weightKg} kg`;
   const height = p.heightCm === null ? "height unknown" : `${p.heightCm} cm`;
   return `${weight}, ${p.lengthCm} x ${p.widthCm} cm, ${height}`;
 }
 
-// Writes the chosen packaging and measurements onto the order's Shipping
+function describeContents(p: PlannedParcel): string {
+  return p.contents.map((c) => `${c.quantity} x ${c.label}`).join(", ");
+}
+
+export function planNote(baseNote: string, issues: string[]): string {
+  return (issues.length ? `${baseNote} Before booking: ${issues.join("; ")}.` : baseNote).slice(0, 500);
+}
+
+function planJson(plan: ParcelPlan | null): string {
+  return JSON.stringify(plan ? readParcelPlan({ parcelPlan: plan }) : null);
+}
+
+// The Shipping columns that describe the parcels. The single parcel
+// columns only hold a value for a one-parcel order; with several parcels
+// the plan is the only source, so nothing can book one parcel by mistake.
+export function shippingDataForPlan(plan: ParcelPlan, profile: ProfileForSelection | null, verified: boolean, contentsWeightGrams: number | null, note: string | null) {
+  const single = plan.parcels.length === 1 ? plan.parcels[0]! : null;
+  const bagCost = profile?.packagingCost ?? null;
+  return {
+    parcelPlan: plan as unknown as Prisma.InputJsonValue,
+    parcelWeightKg: dec(single?.weightKg ?? null),
+    parcelLengthCm: dec(single?.lengthCm ?? null),
+    parcelWidthCm: dec(single?.widthCm ?? null),
+    parcelHeightCm: dec(single?.heightCm ?? null),
+    packagingProfileId: profile?.id ?? null,
+    packagingCost: bagCost === null ? null : dec(Math.round(bagCost * plan.parcels.length * 100) / 100),
+    parcelSource: plan.source,
+    parcelMeasurementsVerified: verified,
+    packagingProfileName: profile?.name ?? null,
+    packagingWeightKgSnapshot: dec(profile?.packagingWeightKg ?? null),
+    contentsWeightGrams,
+    autoPackagingNote: note,
+    // A stored quote was for the old parcels.
+    courierQuoteOptions: Prisma.DbNull,
+    courierQuotedAt: null,
+  };
+}
+
+const CLEARED_PLAN = {
+  parcelPlan: Prisma.DbNull,
+  parcelWeightKg: null,
+  parcelLengthCm: null,
+  parcelWidthCm: null,
+  parcelHeightCm: null,
+  packagingProfileId: null,
+  packagingCost: null,
+  parcelSource: null,
+  parcelMeasurementsVerified: false,
+  packagingProfileName: null,
+  packagingWeightKgSnapshot: null,
+  courierQuoteOptions: Prisma.DbNull,
+  courierQuotedAt: null,
+} as const;
+
+const shippingPlanSelect = {
+  parcelSource: true,
+  parcelPlan: true,
+  packedAt: true,
+  courierShipmentId: true,
+  courierBookedAt: true,
+  bookingInFlightAt: true,
+  bookingOutcomeUncertain: true,
+  parcelWeightKg: true,
+  parcelLengthCm: true,
+  parcelWidthCm: true,
+  parcelHeightCm: true,
+  packagingProfileId: true,
+  packagingProfileName: true,
+  parcelMeasurementsVerified: true,
+  autoPackagingNote: true,
+} as const;
+
+type PartStatusRow = { status: string };
+
+export function hasLockingParts(parts: PartStatusRow[] | undefined | null): boolean {
+  return (parts ?? []).some((p) => LOCKING_PART_STATUSES.includes(p.status));
+}
+
+function plannedContentsSignature(parcels: PlannedParcel[]): string {
+  return JSON.stringify(parcels.map((p) => p.contents.map((c) => `${c.key}=${c.quantity}`).sort()));
+}
+
+// Writes the chosen packaging and every parcel onto the order's Shipping
 // row as a snapshot. Never overwrites staff-entered measurements or a
-// booked parcel. An automatically packaged order may be recalculated
-// after packing (for example once the packaging is verified).
+// booked parcel. An automatically packaged order is recalculated when
+// measurements change; once packed (or when staff chose the allocation),
+// what is in each parcel is kept and only the measurements are redone.
 export async function applyAutomaticPackaging(orderNumber: string): Promise<AutoPackagingOutcome> {
   const order = await prisma.order.findUnique({
     where: { orderNumber },
@@ -417,23 +311,8 @@ export async function applyAutomaticPackaging(orderNumber: string): Promise<Auto
       total: true,
       deliveryMethod: true,
       items: { select: { productType: true } },
-      shipping: {
-        select: {
-          parcelSource: true,
-          packedAt: true,
-          courierShipmentId: true,
-          courierBookedAt: true,
-          bookingInFlightAt: true,
-          bookingOutcomeUncertain: true,
-          parcelWeightKg: true,
-          parcelLengthCm: true,
-          parcelWidthCm: true,
-          parcelHeightCm: true,
-          packagingProfileId: true,
-          parcelMeasurementsVerified: true,
-          autoPackagingNote: true,
-        },
-      },
+      shipping: { select: shippingPlanSelect },
+      courierShipmentParts: { select: { id: true, status: true } },
     },
   });
   if (!order?.shipping) return { applied: false, reason: "Order not found." };
@@ -444,15 +323,28 @@ export async function applyAutomaticPackaging(orderNumber: string): Promise<Auto
     return { applied: false, reason: "Order is not paid." };
   }
   const s = order.shipping;
-  if (s.courierShipmentId || s.courierBookedAt || s.bookingInFlightAt || s.bookingOutcomeUncertain) return { applied: false, reason: "A booking exists or is in progress." };
+  if (s.courierShipmentId || s.courierBookedAt || s.bookingInFlightAt || s.bookingOutcomeUncertain || hasLockingParts(order.courierShipmentParts)) {
+    return { applied: false, reason: "A booking exists or is in progress." };
+  }
   if (s.parcelSource === "MANUAL") return { applied: false, reason: "Staff entered measurements by hand; they are kept." };
-  const isAuto = s.parcelSource !== null && AUTO_SOURCES.includes(s.parcelSource);
+  const isAuto = s.parcelSource !== null && AUTOMATIC_PLAN_SOURCES.includes(s.parcelSource);
   if (s.packedAt && !isAuto) return { applied: false, reason: "Already packed; change measurements by hand if needed." };
 
   const [lines, profiles, storeDefault] = await Promise.all([loadPackLines(order.id), loadProfilesForSelection(), loadStoreDefaultProfileId()]);
+  const storedPlan = isAuto ? readParcelPlan(s) : null;
+  const units = countUnits(lines);
+
+  // Keep what is in each parcel when staff chose it or it is already packed.
+  let kept: { plan: ParcelPlan; profile: ProfileForSelection } | null = null;
+  if (storedPlan && (s.parcelSource === STAFF_ALLOCATION || s.packedAt)) {
+    const bag = orderBagProfile(lines, profiles, storeDefault, storedPlan);
+    const parcels = bag ? remeasurePlan(bag, units, storedPlan) : null;
+    if (bag && parcels) kept = { plan: { version: 1, source: s.parcelSource!, parcels }, profile: bag };
+  }
+
   const decision = choosePackaging(lines, profiles, storeDefault);
 
-  if (decision.status === "MANUAL") {
+  if (!kept && decision.status === "MANUAL") {
     const note = decision.reason.slice(0, 500);
     if (!isAuto && s.autoPackagingNote === note) return { applied: false, reason: decision.reason, decision };
     await prisma.shipping.update({
@@ -462,71 +354,90 @@ export async function applyAutomaticPackaging(orderNumber: string): Promise<Auto
         contentsWeightGrams: decision.contentsWeightGrams,
         // An earlier automatic estimate no longer applies: clear it so it
         // can never be booked. Staff measure this parcel by hand.
-        ...(isAuto
-          ? {
-              parcelWeightKg: null,
-              parcelLengthCm: null,
-              parcelWidthCm: null,
-              parcelHeightCm: null,
-              packagingProfileId: null,
-              packagingCost: null,
-              parcelSource: null,
-              parcelMeasurementsVerified: false,
-              packagingProfileName: null,
-              packagingWeightKgSnapshot: null,
-              courierQuoteOptions: Prisma.DbNull,
-              courierQuotedAt: null,
-            }
-          : {}),
+        ...(isAuto ? CLEARED_PLAN : {}),
       },
     });
+    await clearStaleParts(order.id, order.courierShipmentParts);
     await recordCourierEvent({ orderId: order.id, type: "PACKAGING_NEEDS_STAFF", source: "SYSTEM", message: decision.reason });
     return { applied: false, reason: decision.reason, decision };
   }
 
-  const { profile, parcel, verified, issues } = decision;
-  const note = (issues.length ? `${decision.note} Before booking: ${issues.join("; ")}.` : decision.note).slice(0, 500);
-  const unchanged =
-    isAuto &&
-    s.parcelSource === decision.status &&
-    s.packagingProfileId === profile.id &&
-    num(s.parcelWeightKg) === parcel.weightKg &&
-    num(s.parcelLengthCm) === parcel.lengthCm &&
-    num(s.parcelWidthCm) === parcel.widthCm &&
-    num(s.parcelHeightCm) === parcel.heightCm &&
-    s.parcelMeasurementsVerified === verified &&
-    s.autoPackagingNote === note;
-  if (unchanged) return { applied: true, changed: false, decision };
+  let plan: ParcelPlan;
+  let profile: ProfileForSelection;
+  let baseNote: string;
+  if (kept) {
+    plan = kept.plan;
+    profile = kept.profile;
+    const count = plan.parcels.length;
+    const itemCount = units.reduce((n, u) => n + u.count, 0);
+    // Same wording as when the plan was first made, so a re-measure that
+    // changes nothing is recognised as unchanged.
+    baseNote =
+      s.parcelSource === STAFF_ALLOCATION
+        ? `Parcels chosen by staff: ${count} x ${profile.name}.`
+        : count === 1
+          ? `Standard packaging for all ${itemCount} item(s).`
+          : `Standard packaging: ${count} x ${profile.name} for ${itemCount} item(s).`;
+  } else if (decision.status !== "MANUAL") {
+    plan = { version: 1, source: decision.status, parcels: decision.parcels };
+    profile = decision.profile;
+    baseNote = decision.note;
+  } else {
+    return { applied: false, reason: decision.reason, decision };
+  }
 
+  const extraIssues = kept ? [] : decision.status !== "MANUAL" ? decision.issues.filter((i) => !plan.parcels.some((p) => p.issues.includes(i))) : [];
+  const issues = [...new Set([...plan.parcels.flatMap((p) => p.issues), ...extraIssues])];
+  const verified = plan.parcels.every((p) => p.verified) && extraIssues.length === 0;
+  const contentsWeightGrams = plan.parcels.some((p) => p.contentsWeightGrams === null) ? null : plan.parcels.reduce((sum, p) => sum + p.contentsWeightGrams!, 0);
+  const note = planNote(baseNote, issues);
+
+  const unchanged = isAuto && s.parcelSource === plan.source && s.packagingProfileId === profile.id && planJson(storedPlan) === planJson(plan) && s.parcelMeasurementsVerified === verified && s.autoPackagingNote === note;
+  const outcomeDecision: PackagingDecision =
+    decision.status === "MANUAL" || kept
+      ? {
+          status: "AUTO_STANDARD",
+          profile,
+          parcel: { weightKg: plan.parcels[0]!.weightKg, lengthCm: plan.parcels[0]!.lengthCm!, widthCm: plan.parcels[0]!.widthCm!, heightCm: plan.parcels[0]!.heightCm },
+          parcels: plan.parcels,
+          contentsWeightGrams,
+          verified,
+          issues,
+          note: baseNote,
+        }
+      : decision;
+  if (unchanged) return { applied: true, changed: false, decision: outcomeDecision };
+
+  // Packed, but the parcels themselves changed: staff must check the
+  // parcels and confirm packing again.
+  const repack = Boolean(s.packedAt) && storedPlan !== null && plannedContentsSignature(storedPlan.parcels) !== plannedContentsSignature(plan.parcels) && storedPlan.parcels.some((p) => p.contents.length > 0);
   await prisma.shipping.update({
     where: { orderId: order.id },
-    data: {
-      parcelWeightKg: dec(parcel.weightKg),
-      parcelLengthCm: dec(parcel.lengthCm),
-      parcelWidthCm: dec(parcel.widthCm),
-      parcelHeightCm: dec(parcel.heightCm),
-      packagingProfileId: profile.id,
-      packagingCost: dec(profile.packagingCost),
-      parcelSource: decision.status,
-      parcelMeasurementsVerified: verified,
-      packagingProfileName: profile.name,
-      packagingWeightKgSnapshot: dec(profile.packagingWeightKg),
-      contentsWeightGrams: decision.contentsWeightGrams,
-      autoPackagingNote: note,
-      // A stored quote was for the old measurements.
-      courierQuoteOptions: Prisma.DbNull,
-      courierQuotedAt: null,
-    },
+    data: { ...shippingDataForPlan(plan, profile, verified, contentsWeightGrams, note), ...(repack ? { packedAt: null, packedByAdminUserId: null } : {}) },
   });
-  const contentsText = decision.contentsWeightGrams === null ? "products weight unknown" : `products ${decision.contentsWeightGrams} g`;
+  await clearStaleParts(order.id, order.courierShipmentParts);
+  const contentsText = contentsWeightGrams === null ? "products weight unknown" : `products ${contentsWeightGrams} g`;
+  const parcelsText =
+    plan.parcels.length === 1
+      ? `Packed parcel ${describeParcel(plan.parcels[0]!)}`
+      : `${plan.parcels.length} parcels: ${plan.parcels.map((p) => `parcel ${p.index} (${describeContents(p)}): ${describeParcel(p)}`).join("; ")}`;
   await recordCourierEvent({
     orderId: order.id,
     type: "PACKAGING_ASSIGNED",
     source: "SYSTEM",
-    message: `Packaging chosen automatically: ${profile.name}. Packed parcel ${describeParcel(parcel)} (${contentsText}).${verified ? " All measurements verified." : ` Estimate only, not verified: ${issues.join("; ") || "incomplete"}.`}`.slice(0, 1000),
+    message: `Packaging chosen automatically: ${profile.name}. ${parcelsText} (${contentsText}).${verified ? " All measurements verified." : ` Estimate only, not verified: ${issues.join("; ") || "incomplete"}.`}${repack ? " The parcels changed after packing, so confirm packing again." : ""}`.slice(0, 1000),
   });
-  if (parcel.weightKg !== null && parcel.heightCm !== null) void autoQuoteForOrder(orderNumber).catch(() => {});
-  return { applied: true, changed: true, decision };
+  if (plan.parcels.every(isParcelComplete)) void autoQuoteForOrder(orderNumber).catch(() => {});
+  return { applied: true, changed: true, decision: outcomeDecision };
+}
+
+// Shipment parts that never booked (waiting or rejected) describe the old
+// parcels; remove them so a new plan starts clean. Booked, in-flight or
+// unresolved parts are never touched (and lock the plan anyway).
+async function clearStaleParts(orderId: string, parts: { id: string; status: string }[] | undefined | null): Promise<void> {
+  const stale = (parts ?? []).filter((p) => p.status === "PENDING" || p.status === "FAILED");
+  if (stale.length === 0) return;
+  await prisma.courierShipmentPart.deleteMany({ where: { orderId, id: { in: stale.map((p) => p.id) }, status: { in: ["PENDING", "FAILED"] } } });
 }
 
 // After packaging, a store default or product measurements change, refresh
@@ -540,13 +451,14 @@ export async function refreshOpenOrderPackaging(): Promise<{ checked: number; ch
       paymentStatus: PaymentStatus.PAID,
       status: { notIn: [OrderStatus.CANCELLED, OrderStatus.REFUNDED] },
       deliveryMethod: { not: DeliveryMethod.COLLECTION },
+      courierShipmentParts: { none: { status: { in: LOCKING_PART_STATUSES } } },
       shipping: {
         is: {
           courierShipmentId: null,
           courierBookedAt: null,
           bookingInFlightAt: null,
           bookingOutcomeUncertain: false,
-          OR: [{ parcelSource: null }, { parcelSource: { in: AUTO_SOURCES } }],
+          OR: [{ parcelSource: null }, { parcelSource: { in: AUTOMATIC_PLAN_SOURCES } }],
         },
       },
     },
@@ -564,6 +476,120 @@ export async function refreshOpenOrderPackaging(): Promise<{ checked: number; ch
     }
   }
   return { checked: orders.length, changed };
+}
+
+// --- Staff choosing the parcels ------------------------------------------------------
+
+export class ParcelAllocationError extends Error {
+  statusCode: number;
+  constructor(message: string, statusCode = 400) {
+    super(message);
+    this.name = "ParcelAllocationError";
+    this.statusCode = statusCode;
+  }
+}
+
+function parseAllocation(input: unknown): AllocationEntry[] {
+  if (!Array.isArray(input) || input.length === 0) throw new ParcelAllocationError("Choose a parcel for every item.");
+  if (input.length > 500) throw new ParcelAllocationError("Too many allocation lines.");
+  return input.map((raw) => {
+    const entry = (raw ?? {}) as Record<string, unknown>;
+    if (typeof entry.key !== "string" || entry.key.length === 0 || entry.key.length > 200) throw new ParcelAllocationError("Each allocation line needs an item.");
+    return { key: entry.key, parcel: Number(entry.parcel), quantity: Number(entry.quantity) };
+  });
+}
+
+// For unusual orders: staff decide which items go in which flyer. Every
+// item must be placed exactly once; each flyer is measured with the same
+// rules as the automatic plan, and an overfull flyer is refused. Never
+// books anything.
+export async function saveParcelAllocation(orderNumber: string, rawAllocation: unknown, actor: CourierEventActor): Promise<ParcelPlan> {
+  const allocation = parseAllocation(rawAllocation);
+  const order = await prisma.order.findUnique({
+    where: { orderNumber },
+    select: {
+      id: true,
+      status: true,
+      paymentStatus: true,
+      paymentMethod: true,
+      total: true,
+      deliveryMethod: true,
+      items: { select: { productType: true } },
+      shipping: { select: shippingPlanSelect },
+      courierShipmentParts: { select: { id: true, status: true } },
+    },
+  });
+  if (!order?.shipping) throw new ParcelAllocationError(`Order not found: ${orderNumber}`, 404);
+  if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) throw new ParcelAllocationError("Cancelled or refunded orders cannot be fulfilled.");
+  if (order.deliveryMethod === DeliveryMethod.COLLECTION) throw new ParcelAllocationError("Customer collection orders are not sent with a courier.");
+  if (isDigitalOnlyOrder(order.items)) throw new ParcelAllocationError("Digital-only orders have nothing to pack.");
+  if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber() })) {
+    throw new ParcelAllocationError("This order is not paid yet.");
+  }
+  const s = order.shipping;
+  if (s.courierShipmentId || s.courierBookedAt || hasLockingParts(order.courierShipmentParts)) {
+    throw new ParcelAllocationError("A courier shipment for this order is already booked, so its parcels can't change.", 409);
+  }
+  if (s.bookingInFlightAt || s.bookingOutcomeUncertain) {
+    throw new ParcelAllocationError("A booking attempt for this order is in progress or unresolved. Reconcile it first.", 409);
+  }
+
+  const [lines, profiles, storeDefault] = await Promise.all([loadPackLines(order.id), loadProfilesForSelection(), loadStoreDefaultProfileId()]);
+  const storedPlan = readParcelPlan(s);
+  const bag = orderBagProfile(lines, profiles, storeDefault, storedPlan);
+  if (!bag) throw new ParcelAllocationError("Choosing parcels works with the standard flyer packaging. For other packaging, enter the measured parcels.");
+  const units = countUnits(lines);
+  let parcels: PlannedParcel[];
+  try {
+    parcels = planFromAllocation(bag, units, allocation);
+  } catch (error) {
+    if (error instanceof AllocationError) throw new ParcelAllocationError(error.message);
+    throw error;
+  }
+  if (!allocationMatchesOrder(units, parcels)) throw new ParcelAllocationError("Every item must be in exactly one parcel.");
+
+  const plan: ParcelPlan = { version: 1, source: STAFF_ALLOCATION, parcels };
+  const issues = [...new Set(parcels.flatMap((p) => p.issues))];
+  const verified = parcels.every((p) => p.verified);
+  const contentsWeightGrams = parcels.some((p) => p.contentsWeightGrams === null) ? null : parcels.reduce((sum, p) => sum + p.contentsWeightGrams!, 0);
+  const note = planNote(`Parcels chosen by staff: ${parcels.length} x ${bag.name}.`, issues);
+  const changedContents = !storedPlan || plannedContentsSignature(storedPlan.parcels) !== plannedContentsSignature(parcels);
+
+  await prisma.shipping.update({
+    where: { orderId: order.id },
+    data: {
+      ...shippingDataForPlan(plan, bag, verified, contentsWeightGrams, note),
+      // Different parcels than were packed: pack and confirm again.
+      ...(s.packedAt && changedContents ? { packedAt: null, packedByAdminUserId: null } : {}),
+    },
+  });
+  await clearStaleParts(order.id, order.courierShipmentParts);
+  await recordCourierEvent({
+    orderId: order.id,
+    type: "PARCELS_ALLOCATED",
+    source: "ADMIN",
+    actor,
+    message: `Parcels chosen by staff: ${parcels.map((p) => `parcel ${p.index} (${describeContents(p)}): ${describeParcel(p)}`).join("; ")}.${verified ? "" : ` Not verified yet: ${issues.join("; ") || "incomplete"}.`}`,
+  });
+  if (parcels.every(isParcelComplete)) void autoQuoteForOrder(orderNumber).catch(() => {});
+  return plan;
+}
+
+// Puts an order back on the automatic plan after staff chose parcels.
+export async function resetParcelAllocation(orderNumber: string, actor: CourierEventActor): Promise<AutoPackagingOutcome> {
+  const order = await prisma.order.findUnique({
+    where: { orderNumber },
+    select: { id: true, shipping: { select: { parcelSource: true, courierShipmentId: true, courierBookedAt: true, bookingInFlightAt: true, bookingOutcomeUncertain: true } }, courierShipmentParts: { select: { status: true } } },
+  });
+  if (!order?.shipping) throw new ParcelAllocationError(`Order not found: ${orderNumber}`, 404);
+  const s = order.shipping;
+  if (s.courierShipmentId || s.courierBookedAt || s.bookingInFlightAt || s.bookingOutcomeUncertain || hasLockingParts(order.courierShipmentParts)) {
+    throw new ParcelAllocationError("A courier shipment for this order is booked or in progress, so its parcels can't change.", 409);
+  }
+  if (s.parcelSource !== STAFF_ALLOCATION) throw new ParcelAllocationError("This order is already on the automatic parcel plan.");
+  await prisma.shipping.update({ where: { orderId: order.id }, data: { ...CLEARED_PLAN, packedAt: null, packedByAdminUserId: null } });
+  await recordCourierEvent({ orderId: order.id, type: "PARCELS_ALLOCATED", source: "ADMIN", actor, message: "Staff parcel choice removed; the automatic parcel plan applies again." });
+  return applyAutomaticPackaging(orderNumber);
 }
 
 // --- After verified payment -----------------------------------------------------------

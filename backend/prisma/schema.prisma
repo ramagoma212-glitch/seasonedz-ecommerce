@@ -315,18 +315,21 @@ model Product {
   // estimates only (never customer pricing). Weight in grams. A value is
   // only trusted when its *Verified flag is true; missing or unverified
   // values are flagged to staff, never guessed.
-  shippingWeightGrams        Int?
-  shippingWeightVerified     Boolean                  @default(false)
-  shippingLengthCm           Decimal?                 @db.Decimal(10, 1)
-  shippingWidthCm            Decimal?                 @db.Decimal(10, 1)
-  shippingHeightCm           Decimal?                 @db.Decimal(10, 1)
-  shippingDimensionsVerified Boolean                  @default(false)
+  shippingWeightGrams                Int?
+  shippingWeightVerified             Boolean                  @default(false)
+  shippingLengthCm                   Decimal?                 @db.Decimal(10, 1)
+  shippingWidthCm                    Decimal?                 @db.Decimal(10, 1)
+  shippingHeightCm                   Decimal?                 @db.Decimal(10, 1)
+  shippingDimensionsVerified         Boolean                  @default(false)
+  // Milestone 206.3: the scale read 0.00, so the weight is below what it
+  // can measure reliably. Never a verified zero: the weight stays unknown.
+  shippingWeightBelowScaleResolution Boolean                  @default(false)
   // Milestone 206.1: the packaging one unit of this product ships in.
-  defaultPackagingProfileId  String?
-  defaultPackagingProfile    PackagingProfile?        @relation("ProductDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
+  defaultPackagingProfileId          String?
+  defaultPackagingProfile            PackagingProfile?        @relation("ProductDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
   // A bundle's weight is the sum of its parts; its own weight is ignored.
-  bundleComponents           ProductBundleComponent[] @relation("BundleParent")
-  usedInBundles              ProductBundleComponent[] @relation("BundleComponentProduct")
+  bundleComponents                   ProductBundleComponent[] @relation("BundleParent")
+  usedInBundles                      ProductBundleComponent[] @relation("BundleComponentProduct")
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -455,15 +458,16 @@ model ProductVariant {
   // estimates only (never customer pricing). Weight in grams. A value is
   // only trusted when its *Verified flag is true; missing or unverified
   // values are flagged to staff, never guessed.
-  shippingWeightGrams        Int?
-  shippingWeightVerified     Boolean                  @default(false)
-  shippingLengthCm           Decimal?                 @db.Decimal(10, 1)
-  shippingWidthCm            Decimal?                 @db.Decimal(10, 1)
-  shippingHeightCm           Decimal?                 @db.Decimal(10, 1)
-  shippingDimensionsVerified Boolean                  @default(false)
-  defaultPackagingProfileId  String?
-  defaultPackagingProfile    PackagingProfile?        @relation("VariantDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
-  usedInBundles              ProductBundleComponent[]
+  shippingWeightGrams                Int?
+  shippingWeightVerified             Boolean                  @default(false)
+  shippingLengthCm                   Decimal?                 @db.Decimal(10, 1)
+  shippingWidthCm                    Decimal?                 @db.Decimal(10, 1)
+  shippingHeightCm                   Decimal?                 @db.Decimal(10, 1)
+  shippingDimensionsVerified         Boolean                  @default(false)
+  shippingWeightBelowScaleResolution Boolean                  @default(false)
+  defaultPackagingProfileId          String?
+  defaultPackagingProfile            PackagingProfile?        @relation("VariantDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
+  usedInBundles                      ProductBundleComponent[]
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -818,6 +822,7 @@ model Order {
   statusHistory               OrderStatusHistory[]
   // Milestone 206: auditable courier/fulfilment history (see CourierEvent).
   courierEvents               CourierEvent[]
+  courierShipmentParts        CourierShipmentPart[]
   // Version 7, Milestone 152: guest secure digital-download tokens —
   // see GuestDownloadToken below. Empty for every order with no digital
   // items and for every order placed by a logged-in customer (who
@@ -1246,6 +1251,12 @@ model Shipping {
   autoPackagingNote          String?
   courierQuoteOptions        Json?
   courierQuotedAt            DateTime?
+  // Milestone 206.3: every parcel of the order (one or more bags), each
+  // with its contents and measurements. The single parcel columns above
+  // mirror parcel 1 when there is exactly one parcel.
+  parcelPlan                 Json?
+  // Per-parcel references the courier returned for a booked shipment.
+  courierParcelReferences    Json?
 
   // Approval and booking safety. bookingInFlightAt is an atomic claim so
   // two clicks can never book twice; bookingOutcomeUncertain blocks any
@@ -1290,6 +1301,8 @@ model PackagingProfile {
   innerWidthCm        Decimal?          @db.Decimal(10, 1)
   innerHeightCm       Decimal?          @db.Decimal(10, 1)
   maxContentsWeightKg Decimal?          @db.Decimal(10, 3)
+  // Milestone 206.3: most a packed parcel (contents + packaging) may weigh.
+  maxPackedWeightKg   Decimal?          @db.Decimal(10, 3)
   defaultForProducts  Product[]         @relation("ProductDefaultPackaging")
   defaultForVariants  ProductVariant[]  @relation("VariantDefaultPackaging")
   defaultForStore     CourierSettings[] @relation("StoreDefaultPackaging")
@@ -1305,6 +1318,12 @@ model CourierSettings {
   bookingCostLimit          Decimal?          @db.Decimal(10, 2)
   trackingEmailsEnabled     Boolean           @default(true)
   staffMayApproveDispatch   Boolean           @default(false)
+  // Milestone 206.3: how many parcels one locker shipment may carry. 1
+  // (one shipment, one cost and one tracking number per parcel) until
+  // Courier Guy confirms more are allowed.
+  lockerParcelsPerShipment  Int               @default(1)
+  // Optional stricter per-service parcel limits, e.g. [{"code":"LOX","maxWeightKg":2}].
+  serviceParcelLimits       Json?
   // Milestone 206.2: packaging used for any product without its own default.
   defaultPackagingProfileId String?
   defaultPackagingProfile   PackagingProfile? @relation("StoreDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)
@@ -1327,6 +1346,36 @@ model CourierEvent {
 
   @@index([orderId, createdAt])
   @@index([type, createdAt])
+}
+
+// Milestone 206.3: when one order needs several courier shipments (for
+// example one locker shipment per parcel), each shipment is booked and
+// tracked here separately, so a retry never books a shipment twice.
+model CourierShipmentPart {
+  id                String    @id @default(cuid())
+  orderId           String
+  order             Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  partIndex         Int
+  parcelIndexes     Int[]
+  // PENDING | IN_FLIGHT | BOOKED | FAILED | UNCERTAIN
+  status            String    @default("PENDING")
+  serviceLevelCode  String?
+  serviceName       String?
+  quotedCost        Decimal?  @db.Decimal(10, 2)
+  courierCost       Decimal?  @db.Decimal(10, 2)
+  courierShipmentId String?
+  trackingNumber    String?
+  trackingUrl       String?
+  parcelReferences  Json?
+  attemptedAt       DateTime?
+  bookedAt          DateTime?
+  error             String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@unique([orderId, partIndex])
+  @@index([courierShipmentId])
+  @@index([trackingNumber])
 }
 
 // ============================================================================

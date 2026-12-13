@@ -13,6 +13,10 @@ export const reconcileBooking = (orderNumber, payload) => post(`${orderPath(orde
 export const setOrderLocker = (orderNumber, payload) => post(`${orderPath(orderNumber)}/courier/locker`, payload);
 export const getCourierQuote = (orderNumber) => post(`${orderPath(orderNumber)}/courier/quote`);
 export const bookCourier = (orderNumber, payload) => post(`${orderPath(orderNumber)}/courier/book`, payload);
+// Milestone 206.3: staff choose which items go in which flyer, or go back
+// to the automatic plan.
+export const saveParcelAllocation = (orderNumber, allocation) => post(`${orderPath(orderNumber)}/fulfilment/parcel-allocation`, { allocation });
+export const resetParcelAllocation = (orderNumber) => post(`${orderPath(orderNumber)}/fulfilment/parcel-allocation`, { reset: true });
 export const searchLockersAdmin = (query) => adminRequest(`/admin/courier/lockers?q=${encodeURIComponent(query)}`, { method: "GET" });
 
 export const getCourierSettings = () => adminRequest("/admin/courier/settings", { method: "GET" });
@@ -24,11 +28,13 @@ export const updatePackagingProfile = (id, payload) =>
 export const getCourierCosts = (month) => adminRequest(`/admin/courier/costs${month ? `?month=${encodeURIComponent(month)}` : ""}`, { method: "GET" });
 
 // The waybill may come back as a PDF or as a JSON link, so this one call
-// can't use adminRequest's JSON-only parsing.
-export async function openWaybill(orderNumber) {
+// can't use adminRequest's JSON-only parsing. A split locker order has one
+// waybill per shipment, chosen with part (1, 2, ...).
+export async function openWaybill(orderNumber, part) {
   let response;
+  const query = part ? `?part=${encodeURIComponent(part)}` : "";
   try {
-    response = await fetch(`${ADMIN_API_BASE_URL}${orderPath(orderNumber)}/courier/waybill`, { credentials: "include" });
+    response = await fetch(`${ADMIN_API_BASE_URL}${orderPath(orderNumber)}/courier/waybill${query}`, { credentials: "include" });
   } catch {
     throw new ApiUnavailableError();
   }

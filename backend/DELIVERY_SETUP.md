@@ -565,3 +565,78 @@ What the owner does once, so standard orders need no typing at all:
    approve it, and chargeable booking stays switched off in Render until a
    live test booking is authorised.
 
+
+### Milestone 206.3: automatic multi-parcel packing
+
+Orders that don't fit one flyer are no longer sent to staff. The system
+splits them across as many **Courier Guy A4 Flyers** as needed. There is no
+fixed number of books per bag. A flyer takes items until the next one would
+break one of these rules:
+
+- **Size:** the same fit rule as above. An item's length plus the stack
+  thickness must fit the bag's length, and the same for its width.
+- **Weight:** the flyer's **Max packed weight** (products plus the empty
+  bag). This starts at **2 kg**. The 5 kg local flyer allowance is not
+  assumed. The **Max contents weight**, if set, also applies.
+- An item that can't fit even one empty flyer (too long, too thick or too
+  heavy on its own) makes the order **Needs staff** as before.
+
+Items are placed largest first (first-fit decreasing). Bundle parts are
+placed separately but keep their bundle name. Each parcel records its
+number, contents, packed weight, outside size, packaging allowance and what
+is still unverified. Packaging cost is the flyer cost times the number of
+flyers.
+
+What staff see on the order: a table of parcels (contents, weight, size,
+status), **Confirm packed** as before (pack each flyer as listed and write
+its parcel number on it), the courier quote for the whole order, and
+**Approve & book**. For unusual orders, **Unusual order? Choose which
+items go in each flyer** lets staff move items between flyers. Every item
+must be placed exactly once, and each flyer is checked and measured with
+the same rules. **Back to the automatic plan** undoes it. Staff who pack
+by hand can also enter several measured parcels.
+
+Quotes and booking:
+
+- **Door delivery:** one shipment carrying every parcel, quoted and booked
+  in one request using the parcels list in Courier Guy's API.
+- **Locker delivery:** Courier Guy has not confirmed that one locker
+  booking can hold several parcels, so Courier Settings > **Parcels per
+  locker shipment** starts at **1**. A two-flyer locker order becomes two
+  separate shipments. Each one has its own quote, cost, tracking number
+  and waybill. A service is offered only if it is quoted for every
+  shipment, and its price is the total.
+- **Service weight limits:** Courier Settings > **Service weight limits
+  per parcel** takes one line per service, for example `LOX: 2`. A
+  service is shown but can't be booked (or auto-booked) when any parcel is
+  heavier.
+- **Cost check:** the booking cost limit applies to the whole order. Any
+  quote that costs more than the delivery fee the customer paid is
+  flagged. Customer delivery rates are unchanged.
+- **No double booking:** split shipments are booked one at a time. Each one
+  is claimed before it is sent and recorded straight after. If one is
+  refused, the others stay booked and the order shows **Partly booked**.
+  Approving again books only the missing shipments. If a shipment's
+  outcome is unknown, the order locks until staff check the Courier Guy
+  portal and reconcile that shipment. The customer gets one dispatch email
+  listing every tracking number, only once all shipments are booked.
+- **Waybills:** one per shipment (**Waybill 1**, **Waybill 2**). Door
+  orders with several parcels have one waybill covering the shipment.
+
+Automatic courier status sync follows single shipments only. For split
+locker orders, follow each shipment in the Courier Guy portal and mark the
+order shipped and delivered by hand.
+
+**Below the scale's resolution:** the rotating wax crayons read 0.00 on
+the owner's scale. This is recorded as "too light for the scale", not as a
+zero weight. The weight stays empty. Any order containing the crayons
+stays blocked from booking until they are weighed on a more precise scale
+(for example a 0.01 g kitchen or jewellery scale) and the weight is
+entered. In Product measurements, the **The scale read 0.00** box records
+this for any product. Entering a real weight clears it.
+
+Still to confirm with Courier Guy before booking is switched on:
+whether one locker booking can take several parcels (then raise
+**Parcels per locker shipment**), each service's real per-parcel weight
+limit, and whether the label endpoint returns every parcel's label for a
+multi-parcel shipment.

@@ -8,14 +8,18 @@ import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
 import { courierGuyConfig } from "../config/courierGuy.js";
 import {
+  ParcelAllocationError,
   applyAutomaticPackaging,
   choosePackaging,
   evaluateFlexibleBag,
   fitsStacked,
   prepareFulfilmentForPaidOrder,
+  readParcelPlan,
   refreshOpenOrderPackaging,
+  saveParcelAllocation,
   type PackLine,
   type PackUnit,
+  type ParcelPlan,
   type ProfileForSelection,
 } from "./packaging.service.js";
 
@@ -193,39 +197,48 @@ test("flyer: an unverified size or weight keeps the parcel unverified even when 
   }
 });
 
-test("flyer: orders that can't safely fit one bag are flagged for staff", () => {
-  // Six books of 0.8 cm: 21 cm + 4.8 cm is wider than the 25 cm bag.
+test("flyer (206.3): orders that don't fit one bag go into more bags; only items that fit no bag go to staff", () => {
+  // Six books of 0.8 cm: 21 cm + 4.8 cm is wider than the 25 cm bag, so
+  // five go in one flyer (21 + 4.0 = 25) and one in a second.
   const six = choosePackaging([line("OT", 6, [measuredBook("OT", 187, 0.8)])], [FLYER], "courier-guy-a4-flyer");
-  assert.equal(six.status, "MANUAL");
-  if (six.status === "MANUAL") {
-    assert.equal(six.doesNotFit, true);
-    assert.match(six.reason, /Does not fit one Courier Guy A4 Flyer/);
+  if (six.status === "MANUAL") return assert.fail(six.reason);
+  {
+    assert.equal(six.parcels.length, 2);
+    assert.deepEqual(six.parcels.map((p) => p.contents[0]!.quantity), [5, 1]);
     assert.equal(six.contentsWeightGrams, 1122);
+    assert.equal(six.verified, true);
+    assert.match(six.note, /2 x Courier Guy A4 Flyer for 6 item\(s\)/);
   }
-  // Five fit exactly (21 + 4.0 = 25).
-  assert.equal(choosePackaging([line("OT", 5, [measuredBook("OT", 187, 0.8)])], [FLYER], "courier-guy-a4-flyer").status, "AUTO_STANDARD");
-  // Larger than the bag itself.
+  // Five fit exactly in one.
+  const five = choosePackaging([line("OT", 5, [measuredBook("OT", 187, 0.8)])], [FLYER], "courier-guy-a4-flyer");
+  assert.ok(five.status === "AUTO_STANDARD" && five.parcels.length === 1);
+  // Larger than the bag itself: no number of bags helps.
   const poster: PackUnit = { label: "Poster", quantity: 1, weightGrams: 200, weightVerified: true, dims: [42, 30, 0.2], dimsVerified: true };
   const big = choosePackaging([line("Poster", 1, [poster])], [FLYER], "courier-guy-a4-flyer");
-  assert.ok(big.status === "MANUAL" && /larger than one Courier Guy A4 Flyer/.test(big.reason));
-  // Too heavy for the bag's limit.
+  assert.ok(big.status === "MANUAL" && big.doesNotFit && /larger than one Courier Guy A4 Flyer/.test(big.reason));
+  // Over the bag's weight limit: split by weight (two books of 187 g per 500 g bag).
   const heavy = choosePackaging([line("OT", 4, [measuredBook("OT", 187, 0.8)])], [{ ...FLYER, maxContentsWeightKg: 0.5 }], "courier-guy-a4-flyer");
-  assert.ok(heavy.status === "MANUAL" && heavy.doesNotFit && /more than one Courier Guy A4 Flyer may hold/.test(heavy.reason));
-  // Even with unknown thicknesses, a stack that is already too thick is flagged.
-  const unknownPlus = choosePackaging(
-    [line("Markers", 2, [MARKERS]), line("ABC", 1, [footprintBook("ABC", 108)])],
-    [FLYER_UNVERIFIED],
-    "courier-guy-a4-flyer"
-  );
-  assert.ok(unknownPlus.status === "MANUAL" && /6 cm thick or more/.test(unknownPlus.reason));
+  assert.ok(heavy.status === "AUTO_STANDARD" && heavy.parcels.length === 2 && heavy.parcels.every((p) => (p.contentsWeightGrams ?? 0) <= 500));
+  // One item heavier than a whole bag may carry goes to staff.
+  const anvil: PackUnit = { label: "Heavy set", quantity: 1, weightGrams: 2500, weightVerified: true, dims: [30, 20, 3], dimsVerified: true };
+  const tooHeavy = choosePackaging([line("Heavy set", 1, [anvil])], [{ ...FLYER, maxPackedWeightKg: 2 }], "courier-guy-a4-flyer");
+  assert.ok(tooHeavy.status === "MANUAL" && tooHeavy.doesNotFit && /more than one Courier Guy A4 Flyer may carry/.test(tooHeavy.reason));
+  // Unknown thicknesses: the bags are counted with what is known, and the
+  // count is flagged as a minimum.
+  const unknownPlus = choosePackaging([line("Markers", 2, [MARKERS]), line("ABC", 1, [footprintBook("ABC", 108)])], [FLYER_UNVERIFIED], "courier-guy-a4-flyer");
+  assert.ok(unknownPlus.status === "AUTO_STANDARD" && unknownPlus.parcels.length === 2 && !unknownPlus.verified);
+  if (unknownPlus.status === "AUTO_STANDARD") assert.ok(unknownPlus.issues.includes("The number of parcels is a minimum until every item's weight and thickness are measured"));
 });
 
-test("flyer: a verified box that fits is preferred over an unverified bag, and a fitting order never goes to staff", () => {
+test("flyer (206.3): the store's standard flyer is used even when another verified box would fit", () => {
+  // Milestone 206.2 preferred a verified box over an unverified flyer. The
+  // A4 flyer is now the store's standard packaging, so it always applies;
+  // booking stays blocked until the flyer itself is verified.
   const decision = choosePackaging([line("OT", 2, [measuredBook("OT", 187, 0.8)])], [FLYER_UNVERIFIED, MAILER], "courier-guy-a4-flyer");
-  assert.equal(decision.status, "AUTO_CAPACITY");
+  assert.equal(decision.status, "AUTO_STANDARD");
   if ("profile" in decision) {
-    assert.equal(decision.profile.id, "mailer");
-    assert.equal(decision.verified, true);
+    assert.equal(decision.profile.id, "courier-guy-a4-flyer");
+    assert.equal(decision.verified, false);
   }
 });
 
@@ -454,7 +467,8 @@ test("apply: an automatic parcel is recalculated after packing, but an unchanged
   const note = String(db.updates[0]!.autoPackagingNote);
   while (restores.length) restores.pop()!();
 
-  db = fakeDb(orderRow({}, { ...packedAuto, autoPackagingNote: note }), [ITEM_ABC_NO_DEFAULT], [FLYER_ROW], false, "courier-guy-a4-flyer");
+  // What the first run stored (the plan included) is what the second sees.
+  db = fakeDb(orderRow({}, { ...packedAuto, autoPackagingNote: note, parcelPlan: db.updates[0]!.parcelPlan }), [ITEM_ABC_NO_DEFAULT], [FLYER_ROW], false, "courier-guy-a4-flyer");
   outcome = await applyAutomaticPackaging("SG-2026-TEST");
   assert.ok(outcome.applied && !outcome.changed);
   assert.equal(db.updates.length, 0);
@@ -462,8 +476,9 @@ test("apply: an automatic parcel is recalculated after packing, but an unchanged
 });
 
 test("apply: an order that no longer fits loses its old automatic estimate and is flagged", async () => {
-  const sixBooks = { ...ITEM_ABC_NO_DEFAULT, quantity: 6, product: { ...ITEM_ABC_NO_DEFAULT.product, shippingHeightCm: new Prisma.Decimal(0.8), shippingDimensionsVerified: true } };
-  const db = fakeDb(orderRow({}, { parcelSource: "AUTO_STANDARD", parcelMeasurementsVerified: true }), [sixBooks], [FLYER_ROW], false, "courier-guy-a4-flyer");
+  // A poster larger than the flyer: no number of flyers can carry it.
+  const poster = { ...ITEM_ABC_NO_DEFAULT, productName: "Poster", product: { ...ITEM_ABC_NO_DEFAULT.product, name: "Poster", shippingLengthCm: new Prisma.Decimal(42), shippingWidthCm: new Prisma.Decimal(30), shippingHeightCm: new Prisma.Decimal(0.2), shippingDimensionsVerified: true } };
+  const db = fakeDb(orderRow({}, { parcelSource: "AUTO_STANDARD", parcelMeasurementsVerified: true }), [poster], [FLYER_ROW], false, "courier-guy-a4-flyer");
   const outcome = await applyAutomaticPackaging("SG-2026-TEST");
   assert.equal(outcome.applied, false);
   const u = db.updates[0]!;
@@ -471,6 +486,7 @@ test("apply: an order that no longer fits loses its old automatic estimate and i
   assert.equal(u.parcelMeasurementsVerified, false);
   assert.equal(u.parcelWeightKg, null);
   assert.match(String(u.autoPackagingNote), /Does not fit one Courier Guy A4 Flyer/);
+  assert.equal(u.parcelPlan, Prisma.DbNull);
   assert.equal(db.events[0]!.type, "PACKAGING_NEEDS_STAFF");
 });
 
@@ -491,5 +507,166 @@ test("refresh: only recent, paid, unbooked courier orders without hand measureme
   assert.equal(shipping.courierBookedAt, null);
   assert.equal(shipping.bookingInFlightAt, null);
   assert.equal(shipping.bookingOutcomeUncertain, false);
-  assert.deepEqual(shipping.OR, [{ parcelSource: null }, { parcelSource: { in: ["AUTO_STANDARD", "AUTO_CAPACITY"] } }]);
+  assert.deepEqual(shipping.OR, [{ parcelSource: null }, { parcelSource: { in: ["AUTO_STANDARD", "AUTO_CAPACITY", "STAFF_ALLOCATION"] } }]);
+  // Never an order with a booked, in-flight or unresolved shipment.
+  assert.deepEqual(where.courierShipmentParts, { none: { status: { in: ["BOOKED", "IN_FLIGHT", "UNCERTAIN"] } } });
+});
+
+// --- Milestone 206.3: several flyers per order ------------------------------------------
+
+const VERIFIED_FLYER_ROW = {
+  ...FLYER_ROW,
+  isVerified: true,
+  packagingWeightKg: new Prisma.Decimal(0.02),
+  packagingCost: new Prisma.Decimal(4),
+  heightAllowanceCm: new Prisma.Decimal(0.5),
+  maxPackedWeightKg: new Prisma.Decimal(2),
+};
+const otBooks = (quantity: number) => ({
+  id: "item-ot",
+  productName: "Old Testament",
+  quantity,
+  variant: null,
+  product: {
+    name: "Old Testament",
+    shippingWeightGrams: 187,
+    shippingWeightVerified: true,
+    shippingWeightBelowScaleResolution: false,
+    shippingLengthCm: new Prisma.Decimal(29.7),
+    shippingWidthCm: new Prisma.Decimal(21),
+    shippingHeightCm: new Prisma.Decimal(0.8),
+    shippingDimensionsVerified: true,
+    defaultPackagingProfileId: null,
+    bundleComponents: [],
+  },
+});
+const CRAYONS = {
+  id: "item-crayons",
+  productName: "Rotating Wax Crayons",
+  quantity: 1,
+  variant: null,
+  product: {
+    name: "Rotating Wax Crayons",
+    shippingWeightGrams: null,
+    shippingWeightVerified: false,
+    shippingWeightBelowScaleResolution: true,
+    shippingLengthCm: null,
+    shippingWidthCm: null,
+    shippingHeightCm: null,
+    shippingDimensionsVerified: false,
+    defaultPackagingProfileId: null,
+    bundleComponents: [],
+  },
+};
+const ACTOR = { adminUserId: "staff-1", email: "staff@example.com", role: "STAFF" as const };
+
+test("apply (206.3): six books become two flyers stored as a plan; single parcel columns stay empty", async () => {
+  const db = fakeDb(orderRow(), [otBooks(6)], [VERIFIED_FLYER_ROW], false, "courier-guy-a4-flyer");
+  const outcome = await applyAutomaticPackaging("SG-2026-TEST");
+  assert.ok(outcome.applied && outcome.changed);
+  const u = db.updates[0]!;
+  const plan = readParcelPlan({ parcelPlan: u.parcelPlan })!;
+  assert.equal(plan.parcels.length, 2);
+  assert.deepEqual(plan.parcels.map((p) => p.contents[0]!.quantity), [5, 1]);
+  assert.deepEqual(plan.parcels.map((p) => p.weightKg), [0.955, 0.207]);
+  assert.equal(u.parcelWeightKg, null);
+  assert.equal(u.parcelHeightCm, null);
+  assert.equal(String(u.packagingCost), "8");
+  assert.equal(u.parcelMeasurementsVerified, true);
+  assert.equal(u.contentsWeightGrams, 1122);
+  assert.match(String(u.autoPackagingNote), /2 x Courier Guy A4 Flyer for 6 item\(s\)/);
+  assert.match(db.events[0]!.message, /2 parcels: parcel 1 \(5 x Old Testament\)/);
+});
+
+test("apply (206.3): a booked, in-flight or unresolved shipment fixes the parcels", async () => {
+  for (const status of ["BOOKED", "IN_FLIGHT", "UNCERTAIN"]) {
+    const db = fakeDb(orderRow({ courierShipmentParts: [{ id: "p1", status }] }, { parcelSource: "AUTO_STANDARD" }), [otBooks(6)], [VERIFIED_FLYER_ROW], false, "courier-guy-a4-flyer");
+    const outcome = await applyAutomaticPackaging("SG-2026-TEST");
+    assert.equal(outcome.applied, false);
+    assert.equal(db.updates.length, 0);
+    while (restores.length) restores.pop()!();
+  }
+});
+
+test("apply (206.3): crayons that read 0.00 keep the parcel blocked with a clear reason", async () => {
+  const db = fakeDb(orderRow(), [CRAYONS, otBooks(1)], [VERIFIED_FLYER_ROW], false, "courier-guy-a4-flyer");
+  await applyAutomaticPackaging("SG-2026-TEST");
+  const u = db.updates[0]!;
+  assert.equal(u.parcelMeasurementsVerified, false);
+  assert.equal(u.parcelWeightKg, null);
+  assert.equal(u.contentsWeightGrams, null);
+  assert.match(String(u.autoPackagingNote), /Rotating Wax Crayons: too light for the scale \(it read 0\.00\), weigh it on a more precise scale/);
+});
+
+function stubAllocationDb(shipping: Record<string, unknown> = {}, overrides: Record<string, unknown> = {}) {
+  return fakeDb(orderRow(overrides, { parcelSource: "AUTO_STANDARD", ...shipping }), [otBooks(6)], [VERIFIED_FLYER_ROW], false, "courier-guy-a4-flyer");
+}
+
+test("staff allocation (206.3): staff choose 3 + 3; both flyers are measured and saved", async () => {
+  const db = stubAllocationDb();
+  const plan = await saveParcelAllocation(
+    "SG-2026-TEST",
+    [
+      { key: "item-ot", parcel: 1, quantity: 3 },
+      { key: "item-ot", parcel: 2, quantity: 3 },
+    ],
+    ACTOR
+  );
+  assert.equal(plan.source, "STAFF_ALLOCATION");
+  assert.deepEqual(plan.parcels.map((p) => p.contents[0]!.quantity), [3, 3]);
+  const u = db.updates[0]!;
+  assert.equal(u.parcelSource, "STAFF_ALLOCATION");
+  assert.equal(u.parcelMeasurementsVerified, true);
+  assert.equal(db.events[0]!.type, "PARCELS_ALLOCATED");
+});
+
+test("staff allocation (206.3): every book must be placed exactly once", async () => {
+  stubAllocationDb();
+  await assert.rejects(saveParcelAllocation("SG-2026-TEST", [{ key: "item-ot", parcel: 1, quantity: 5 }], ACTOR), (e: unknown) => e instanceof ParcelAllocationError && /6 must be packed, but 5 are placed/.test(e.message));
+  await assert.rejects(
+    saveParcelAllocation("SG-2026-TEST", [{ key: "item-ot", parcel: 1, quantity: 4 }, { key: "item-ot", parcel: 2, quantity: 3 }], ACTOR),
+    /6 must be packed, but 7 are placed/
+  );
+  await assert.rejects(saveParcelAllocation("SG-2026-TEST", [{ key: "item-ot", parcel: 1, quantity: 6 }], ACTOR), /Parcel 1 is too full/);
+  await assert.rejects(saveParcelAllocation("SG-2026-TEST", [], ACTOR), ParcelAllocationError);
+});
+
+test("staff allocation (206.3): refused once a shipment is booked; packed orders must be packed again after a change", async () => {
+  stubAllocationDb({}, { courierShipmentParts: [{ id: "p1", status: "BOOKED" }] });
+  await assert.rejects(saveParcelAllocation("SG-2026-TEST", [{ key: "item-ot", parcel: 1, quantity: 3 }, { key: "item-ot", parcel: 2, quantity: 3 }], ACTOR), (e: unknown) => e instanceof ParcelAllocationError && e.statusCode === 409);
+  while (restores.length) restores.pop()!();
+
+  const db = stubAllocationDb({ packedAt: new Date() });
+  await saveParcelAllocation("SG-2026-TEST", [{ key: "item-ot", parcel: 1, quantity: 3 }, { key: "item-ot", parcel: 2, quantity: 3 }], ACTOR);
+  assert.equal(db.updates[0]!.packedAt, null);
+});
+
+test("apply (206.3): a staff allocation is kept and only re-measured", async () => {
+  const staffPlan: ParcelPlan = {
+    version: 1,
+    source: "STAFF_ALLOCATION",
+    parcels: [1, 2].map((index) => ({
+      index,
+      profileId: "courier-guy-a4-flyer",
+      profileName: "Courier Guy A4 Flyer",
+      packagingType: "FLEXIBLE" as const,
+      weightKg: null,
+      lengthCm: 35,
+      widthCm: 25,
+      heightCm: null,
+      contentsWeightGrams: null,
+      packagingWeightKg: null,
+      heightAllowanceCm: null,
+      contents: [{ key: "item-ot", label: "Old Testament", quantity: 3 }],
+      verified: false,
+      issues: [],
+    })),
+  };
+  const db = fakeDb(orderRow({}, { parcelSource: "STAFF_ALLOCATION", parcelPlan: staffPlan, packagingProfileId: "courier-guy-a4-flyer" }), [otBooks(6)], [VERIFIED_FLYER_ROW], false, "courier-guy-a4-flyer");
+  await applyAutomaticPackaging("SG-2026-TEST");
+  const plan = readParcelPlan({ parcelPlan: db.updates[0]!.parcelPlan })!;
+  // Automatic packing would choose 5 + 1; the staff choice of 3 + 3 stays.
+  assert.deepEqual(plan.parcels.map((p) => p.contents[0]!.quantity), [3, 3]);
+  assert.deepEqual(plan.parcels.map((p) => p.weightKg), [0.581, 0.581]);
+  assert.equal(db.updates[0]!.parcelSource, "STAFF_ALLOCATION");
 });

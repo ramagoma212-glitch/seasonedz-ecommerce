@@ -29,7 +29,8 @@ import { isProduction } from "../config/env.js";
 import { prisma } from "../config/prisma.js";
 import * as notificationEngine from "./notificationEngine.service.js";
 import { renderShipmentDispatchedEmail } from "./email/emailTemplates.js";
-import { canApproveDispatch, getCourierSettings, recordCourierEvent, type CourierEventActor } from "./courierSettings.service.js";
+import { canApproveDispatch, getCourierSettings, recordCourierEvent, type CourierEventActor, type CourierSettingsOutput, type ServiceParcelLimit } from "./courierSettings.service.js";
+import { isParcelComplete, planShipments, readParcelPlan } from "./parcelPacking.js";
 
 export class CourierQuoteError extends Error {
   statusCode: number;
@@ -86,12 +87,21 @@ export interface QuoteOption {
   etaTo: string | number | null;
   providerReference: string | null;
   rawProvider?: unknown;
+  // Milestone 206.3: the courier shipments this price covers (one for
+  // door delivery; one per locker shipment when an order must be split),
+  // each with the parcel numbers it carries and its own price.
+  shipments?: { parcels: number[]; price: number }[];
+  // Set when this service can't carry one of the parcels (a stricter
+  // service weight limit). Shown, but never bookable.
+  unavailableReason?: string | null;
 }
 
 export interface QuoteResult {
   options: QuoteOption[];
   message?: string;
   parcel?: { weightKg: number; lengthCm: number; widthCm: number; heightCm: number };
+  parcels?: StoredParcel[];
+  shipmentGroups?: number[][];
   bookingCostLimit?: number | null;
 }
 
@@ -134,9 +144,29 @@ const courierOrderSelect = {
       parcelWidthCm: true,
       parcelHeightCm: true,
       parcelMeasurementsVerified: true,
+      parcelPlan: true,
+      parcelSource: true,
+      packagingProfileId: true,
+      packagingProfileName: true,
       packedAt: true,
       bookingInFlightAt: true,
       bookingOutcomeUncertain: true,
+    },
+  },
+  courierShipmentParts: {
+    orderBy: { partIndex: "asc" },
+    select: {
+      id: true,
+      partIndex: true,
+      parcelIndexes: true,
+      status: true,
+      courierShipmentId: true,
+      trackingNumber: true,
+      trackingUrl: true,
+      courierCost: true,
+      quotedCost: true,
+      serviceLevelCode: true,
+      serviceName: true,
     },
   },
 } satisfies Prisma.OrderSelect;
@@ -238,33 +268,101 @@ function buildDestination(order: CourierOrder, ErrorClass: CourierErrorConstruct
   return { delivery_address: buildDeliveryAddress(order) };
 }
 
-interface StoredParcel {
+export interface StoredParcel {
   weightKg: number;
   lengthCm: number;
   widthCm: number;
   heightCm: number;
 }
 
-function storedParcel(order: CourierOrder): StoredParcel | null {
-  const s = order.shipping;
-  if (!s || !s.parcelWeightKg || !s.parcelLengthCm || !s.parcelWidthCm || !s.parcelHeightCm) return null;
-  return {
-    weightKg: s.parcelWeightKg.toNumber(),
-    lengthCm: s.parcelLengthCm.toNumber(),
-    widthCm: s.parcelWidthCm.toNumber(),
-    heightCm: s.parcelHeightCm.toNumber(),
-  };
+type ShippingParcelFields = Parameters<typeof readParcelPlan>[0];
+type ShipmentPartRow = CourierOrder["courierShipmentParts"][number];
+
+// Every parcel of the order (Milestone 206.3), or null while any parcel
+// is missing a measurement. Orders saved before 206.3 have one parcel.
+export function storedParcels(order: { shipping: ShippingParcelFields | null }): StoredParcel[] | null {
+  const plan = order.shipping ? readParcelPlan(order.shipping) : null;
+  if (!plan || !plan.parcels.every(isParcelComplete)) return null;
+  return plan.parcels.map((p) => ({ weightKg: p.weightKg!, lengthCm: p.lengthCm!, widthCm: p.widthCm!, heightCm: p.heightCm! }));
 }
 
-function buildParcels(parcel: StoredParcel) {
-  return [
-    {
-      submitted_length_cm: parcel.lengthCm,
-      submitted_width_cm: parcel.widthCm,
-      submitted_height_cm: parcel.heightCm,
-      submitted_weight_kg: parcel.weightKg,
-    },
-  ];
+// Bookable only when the order's verified flag is set AND every parcel is
+// verified (an automatic estimate with any unknown value never is).
+function parcelsVerified(order: { shipping: (ShippingParcelFields & { parcelMeasurementsVerified: boolean }) | null }): boolean {
+  const s = order.shipping;
+  if (!s?.parcelMeasurementsVerified) return false;
+  const plan = readParcelPlan(s);
+  return Boolean(plan && plan.parcels.every((p) => p.verified && isParcelComplete(p)));
+}
+
+export function buildParcels(parcels: StoredParcel[]) {
+  return parcels.map((parcel) => ({
+    submitted_length_cm: parcel.lengthCm,
+    submitted_width_cm: parcel.widthCm,
+    submitted_height_cm: parcel.heightCm,
+    submitted_weight_kg: parcel.weightKg,
+  }));
+}
+
+// Door delivery: one shipment carrying every parcel. Locker delivery: at
+// most lockerParcelsPerShipment parcels per shipment (1 until Courier Guy
+// confirms more), so a several-parcel locker order becomes several
+// shipments. Once part of an order is booked, its stored shipments win.
+export function shipmentGroupsFor(
+  order: { deliveryMethod: DeliveryMethod; courierShipmentParts?: { partIndex: number; parcelIndexes: number[]; status: string }[] | null },
+  parcelCount: number,
+  lockerParcelsPerShipment: number
+): number[][] {
+  const parts = [...(order.courierShipmentParts ?? [])].sort((a, b) => a.partIndex - b.partIndex);
+  if (parts.some((p) => p.status === "BOOKED")) return parts.map((p) => [...p.parcelIndexes]);
+  return planShipments(parcelCount, order.deliveryMethod === DeliveryMethod.COURIER_LOCKER, lockerParcelsPerShipment);
+}
+
+// Every parcel 1..count appears in exactly one shipment.
+export function groupsCoverParcels(groups: number[][], count: number): boolean {
+  const seen = groups.flat().sort((a, b) => a - b);
+  return seen.length === count && seen.every((n, i) => n === i + 1);
+}
+
+const round2 = (n: number) => Math.round(n * 100) / 100;
+const serviceKey = (o: QuoteOption) => (o.serviceLevelCode ? `code:${o.serviceLevelCode.trim().toUpperCase()}` : o.serviceLevelId ? `id:${o.serviceLevelId}` : null);
+
+// Combines the quotes of separate shipments: only services offered for
+// every shipment are kept, priced as the sum of the shipments.
+export function combineShipmentQuotes(results: { parcels: number[]; options: QuoteOption[] }[]): QuoteOption[] {
+  if (results.length === 0) return [];
+  if (results.length === 1) return results[0]!.options.map((o) => ({ ...o, shipments: [{ parcels: results[0]!.parcels, price: o.price }] }));
+  const cheapestByKey = results.map((r) => {
+    const map = new Map<string, QuoteOption>();
+    for (const o of r.options) {
+      const key = serviceKey(o);
+      if (!key) continue;
+      const existing = map.get(key);
+      if (!existing || o.price < existing.price) map.set(key, o);
+    }
+    return map;
+  });
+  const combined: QuoteOption[] = [];
+  for (const [key, first] of cheapestByKey[0]!) {
+    const perShipment = cheapestByKey.map((m) => m.get(key));
+    if (perShipment.some((o) => !o)) continue;
+    const shipments = perShipment.map((o, i) => ({ parcels: results[i]!.parcels, price: o!.price }));
+    const { rawProvider: _raw, ...rest } = first;
+    combined.push({ ...rest, providerReference: null, price: round2(shipments.reduce((sum, x) => sum + x.price, 0)), shipments });
+  }
+  return combined.sort((a, b) => a.price - b.price);
+}
+
+// Marks services that can't carry the heaviest parcel (stricter service
+// limits set in Courier Settings). Never removes them silently.
+export function applyServiceLimits(options: QuoteOption[], parcels: StoredParcel[], limits: ServiceParcelLimit[]): QuoteOption[] {
+  const heaviest = parcels.reduce((max, p) => Math.max(max, p.weightKg), 0);
+  return options.map((o) => {
+    const code = o.serviceLevelCode?.trim().toUpperCase();
+    const limit = code ? limits.find((l) => l.code === code) : undefined;
+    const unavailableReason = limit && heaviest > limit.maxWeightKg ? `A parcel weighs ${heaviest} kg, more than the ${limit.maxWeightKg} kg this service allows per parcel.` : null;
+    return { ...o, unavailableReason };
+  });
 }
 
 export function isDigitalOnlyOrder(items: { productType: ProductType }[]): boolean {
@@ -348,11 +446,11 @@ export interface GetCourierQuoteInput {
   declaredValue?: unknown;
 }
 
-async function requestRates(order: CourierOrder, parcel: StoredParcel, declaredValue?: number): Promise<QuoteResult> {
+async function requestRates(order: CourierOrder, parcels: StoredParcel[], declaredValue?: number): Promise<QuoteResult> {
   const body: Record<string, unknown> = {
     collection_address: buildCollectionAddress(),
     ...buildDestination(order, CourierQuoteError),
-    parcels: buildParcels(parcel),
+    parcels: buildParcels(parcels),
   };
   if (declaredValue !== undefined) body.declared_value = declaredValue;
 
@@ -392,6 +490,31 @@ function parseDeclaredValue(raw: unknown): number | undefined {
   return value;
 }
 
+// Quotes the complete parcel configuration: one rate request per courier
+// shipment (one for door delivery, which carries every parcel), combined
+// into one total per service. Read-only towards Courier Guy.
+async function quoteForParcels(order: CourierOrder, parcels: StoredParcel[], settings: CourierSettingsOutput, declaredValue?: number): Promise<QuoteResult> {
+  const groups = shipmentGroupsFor(order, parcels.length, settings.lockerParcelsPerShipment);
+  if (!groupsCoverParcels(groups, parcels.length)) {
+    throw new CourierQuoteError("The order's parcels no longer match its booked shipments. Check the order before quoting.", 409);
+  }
+  const results: { parcels: number[]; options: QuoteOption[] }[] = [];
+  for (const group of groups) {
+    // A declared value covers the whole order, so it is only sent when the
+    // order travels as one shipment.
+    const result = await requestRates(order, group.map((i) => parcels[i - 1]!), groups.length === 1 ? declaredValue : undefined);
+    results.push({ parcels: group, options: result.options });
+  }
+  const options = applyServiceLimits(combineShipmentQuotes(results), parcels, settings.serviceParcelLimits);
+  const message =
+    options.length === 0
+      ? groups.length > 1
+        ? `No courier service was offered for all ${groups.length} shipments of this order.`
+        : "No courier quote options were returned for this destination and parcel."
+      : undefined;
+  return { options, ...(message ? { message } : {}), parcels, shipmentGroups: groups };
+}
+
 // Keeps the latest quote on the order so staff see prices without asking
 // again. Display only: booking always re-quotes on the server.
 async function storeQuote(orderId: string, result: QuoteResult): Promise<void> {
@@ -414,18 +537,25 @@ export async function autoQuoteForOrder(orderNumber: string): Promise<void> {
   try {
     const order = await loadCourierOrder(orderNumber);
     if (!order || order.deliveryMethod === DeliveryMethod.COLLECTION || isDigitalOnlyOrder(order.items)) return;
-    const parcel = storedParcel(order);
+    const parcels = storedParcels(order);
     // An unverified estimate may be quoted (shown as an estimate); booking
     // still needs verified measurements and fetches its own fresh quote.
-    if (!parcel || !order.shipping) return;
+    if (!parcels || !order.shipping) return;
     if (order.shipping.courierShipmentId || order.shipping.courierBookedAt) return;
+    if ((order.courierShipmentParts ?? []).some((p) => p.status !== "PENDING" && p.status !== "FAILED")) return;
     if (order.deliveryMethod === DeliveryMethod.COURIER_LOCKER && !order.lockerPickupPointId) {
       await recordCourierEvent({ orderId: order.id, type: "QUOTE_SKIPPED", source: "SYSTEM", message: "Quote waits until the customer's locker is chosen." });
       return;
     }
-    const result = await requestRates(order, parcel);
+    const result = await quoteForParcels(order, parcels, await getCourierSettings());
     await storeQuote(order.id, result);
-    await recordCourierEvent({ orderId: order.id, type: "QUOTE_REQUESTED", source: "SYSTEM", message: `Quote fetched automatically: ${result.options.length} option(s).` });
+    const shipmentsText = (result.shipmentGroups?.length ?? 1) > 1 ? ` for ${result.shipmentGroups!.length} separate shipments` : "";
+    await recordCourierEvent({
+      orderId: order.id,
+      type: "QUOTE_REQUESTED",
+      source: "SYSTEM",
+      message: `Quote fetched automatically for ${parcels.length} parcel(s)${shipmentsText}: ${result.options.length} option(s).`,
+    });
   } catch (error) {
     console.warn(`[courier-guy] automatic quote failed for order=${orderNumber}: ${error instanceof Error ? error.message : "unknown error"}`);
   }
@@ -449,21 +579,21 @@ export async function getCourierQuote(orderNumber: string, input: GetCourierQuot
     throw new CourierQuoteError("Digital-only orders have nothing to deliver.", 400);
   }
 
-  const parcel = storedParcel(order);
-  if (!parcel) {
-    throw new CourierQuoteError("Record the real parcel weight and size for this order before getting a quote.", 400);
+  const parcels = storedParcels(order);
+  if (!parcels) {
+    throw new CourierQuoteError("Record the real weight and size of every parcel for this order before getting a quote.", 400);
   }
 
-  const result = await requestRates(order, parcel, parseDeclaredValue(input.declaredValue));
-  await storeQuote(order.id, result);
   const settings = await getCourierSettings();
+  const result = await quoteForParcels(order, parcels, settings, parseDeclaredValue(input.declaredValue));
+  await storeQuote(order.id, result);
   void recordCourierEvent({
     orderId: order.id,
     type: "QUOTE_REQUESTED",
     source: "ADMIN",
-    message: `Quote requested: ${result.options.length} option(s) returned.`,
+    message: `Quote requested for ${parcels.length} parcel(s)${(result.shipmentGroups?.length ?? 1) > 1 ? ` in ${result.shipmentGroups!.length} separate shipments` : ""}: ${result.options.length} option(s) returned.`,
   });
-  return { ...result, parcel, bookingCostLimit: settings.bookingCostLimit };
+  return { ...result, ...(parcels.length === 1 ? { parcel: parcels[0] } : {}), bookingCostLimit: settings.bookingCostLimit };
 }
 
 // --- Booking rules (pure, unit-tested) --------------------------------------------
@@ -557,6 +687,7 @@ export function bookingBlockReason(state: BookabilityState, now: Date = new Date
 
 function bookabilityStateFor(order: CourierOrder): BookabilityState {
   const s = order.shipping;
+  const parts = order.courierShipmentParts ?? [];
   return {
     orderStatus: order.status,
     paymentStatus: order.paymentStatus,
@@ -565,10 +696,13 @@ function bookabilityStateFor(order: CourierOrder): BookabilityState {
     deliveryMethod: order.deliveryMethod,
     digitalOnly: isDigitalOnlyOrder(order.items),
     hasBooking: Boolean(s && (s.trackingNumber || s.courierShipmentId || s.courierBookedAt)),
-    outcomeUncertain: Boolean(s?.bookingOutcomeUncertain),
+    // A shipment part whose outcome is unknown (or left in flight without
+    // an order claim) blocks everything until staff reconcile it.
+    outcomeUncertain:
+      Boolean(s?.bookingOutcomeUncertain) || parts.some((p) => p.status === "UNCERTAIN" || (p.status === "IN_FLIGHT" && !s?.bookingInFlightAt)),
     inFlightAt: s?.bookingInFlightAt ?? null,
-    parcelRecorded: storedParcel(order) !== null,
-    parcelVerified: Boolean(s?.parcelMeasurementsVerified),
+    parcelRecorded: storedParcels(order) !== null,
+    parcelVerified: parcelsVerified(order),
     packed: Boolean(s?.packedAt),
     lockerChosen: Boolean(order.lockerPickupPointId),
     preorderHoldUntil: order.latestPreorderReleaseAt,
@@ -683,6 +817,22 @@ export interface MappedBookingResponse {
   serviceLevelName: string | null;
   cost: number | null;
   estimatedDeliveryFrom: string | null;
+  // One reference per parcel when Courier Guy returns them (field names
+  // unverified; empty when none are found).
+  parcelReferences: string[];
+}
+
+function parcelReferencesFrom(obj: Record<string, unknown>): string[] {
+  const parcels = Array.isArray(obj.parcels) ? obj.parcels : [];
+  const refs: string[] = [];
+  for (const parcel of parcels.slice(0, 50)) {
+    if (!parcel || typeof parcel !== "object") continue;
+    const raw = pickFirst(parcel as Record<string, unknown>, ["tracking_reference", "parcel_reference", "reference", "waybill_number"]);
+    if (typeof raw !== "string" && typeof raw !== "number") continue;
+    const ref = String(raw).trim();
+    if (ref && ref.length <= 100 && /^[A-Za-z0-9 _./-]+$/.test(ref)) refs.push(ref);
+  }
+  return refs;
 }
 
 // Returns null (never a hollow booking) when neither a shipment id nor a
@@ -722,6 +872,7 @@ export function mapBookingResponse(raw: unknown): MappedBookingResponse | null {
     serviceLevelName: typeof serviceLevelNameRaw === "string" ? truncateServiceField(serviceLevelNameRaw) : null,
     cost: Number.isFinite(rate) ? rate : null,
     estimatedDeliveryFrom: typeof etaFromRaw === "string" ? etaFromRaw : null,
+    parcelReferences: parcelReferencesFrom(obj),
   };
 }
 
@@ -785,9 +936,15 @@ async function queueDispatchEmail(orderNumber: string, orderId: string): Promise
       deliveryMethod: true,
       lockerPickupPointName: true,
       shipping: { select: { courierName: true, trackingNumber: true, trackingUrl: true } },
+      courierShipmentParts: { where: { status: "BOOKED" }, orderBy: { partIndex: "asc" }, select: { trackingNumber: true, trackingUrl: true } },
     },
   });
   if (!order?.shipping) return;
+  // Separate shipments: every tracking number, and no single link.
+  const parts = order.courierShipmentParts ?? [];
+  const several = !order.shipping.trackingNumber && parts.length > 1;
+  const trackingNumber = several ? parts.map((p) => p.trackingNumber).filter(Boolean).join(", ") || null : order.shipping.trackingNumber ?? parts[0]?.trackingNumber ?? null;
+  const trackingUrl = several ? null : order.shipping.trackingUrl ?? parts[0]?.trackingUrl ?? null;
   await notificationEngine.enqueueAndSendNow({
     eventType: "SHIPMENT_DISPATCHED",
     templateName: "shipment-dispatched",
@@ -798,10 +955,11 @@ async function queueDispatchEmail(orderNumber: string, orderId: string): Promise
       orderNumber,
       customerFirstName: order.customerFirstName,
       courierName: order.shipping.courierName ?? "The Courier Guy",
-      trackingNumber: order.shipping.trackingNumber,
-      trackingUrl: order.shipping.trackingUrl,
+      trackingNumber,
+      trackingUrl,
       deliveryMethod: order.deliveryMethod,
       lockerName: order.lockerPickupPointName,
+      ...(several ? { shipmentCount: parts.length } : {}),
     }),
   });
   await recordCourierEvent({ orderId, type: "CUSTOMER_EMAIL_QUEUED", source: "SYSTEM", message: "Dispatch email with tracking details queued for the customer." });
@@ -840,13 +998,22 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
   validateDeliveryContact(order);
   const destination = buildDestination(order, CourierBookingError);
   const selection = parseServiceSelection(input);
-  const parcel = storedParcel(order)!;
+  const parcels = storedParcels(order)!;
+  const groups = shipmentGroupsFor(order, parcels.length, settings.lockerParcelsPerShipment);
+  if (!groupsCoverParcels(groups, parcels.length)) {
+    throw new CourierBookingError("The order's parcels no longer match its booked shipments. Nothing was booked; check the order.", 409, "PARCELS_CHANGED");
+  }
+  // Several shipments (a split locker order), or a split booking already
+  // under way: each shipment is booked and tracked on its own.
+  if (groups.length > 1 || (order.courierShipmentParts ?? []).length > 0) {
+    return bookSeparateShipments({ order, parcels, groups, selection, input, actor, settings, destination });
+  }
 
   // The estimate always comes from a fresh server-side quote, never from
   // a price the browser sends.
   let quote: QuoteResult;
   try {
-    quote = await requestRates(order, parcel);
+    quote = await quoteForParcels(order, parcels, settings);
   } catch (error) {
     const message = error instanceof CourierQuoteError ? error.message : "Could not get a fresh quote.";
     throw new CourierBookingError(`${message} No booking was created.`, 502);
@@ -854,6 +1021,9 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
   const option = findQuotedOption(quote.options, selection);
   if (!option) {
     throw new CourierBookingError("That service is no longer offered for this parcel. Get a new quote and choose again. No booking was created.", 409, "SERVICE_UNAVAILABLE");
+  }
+  if (option.unavailableReason) {
+    throw new CourierBookingError(`${option.unavailableReason} Choose another service. No booking was created.`, 409, "SERVICE_LIMIT");
   }
 
   const decision = costLimitDecision(option.price, settings.bookingCostLimit, input.confirmOverCostLimit === true, actor === null);
@@ -906,7 +1076,7 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
     orderId: order.id,
     type: "BOOKING_APPROVED",
     source: actor ? "ADMIN" : "SYSTEM",
-    message: `${actor ? "Dispatch approved" : "Automatic booking started"}: ${option.serviceName}${option.serviceLevelCode ? ` (${option.serviceLevelCode})` : ""}, quoted ${formatRand(option.price)}.`,
+    message: `${actor ? "Dispatch approved" : "Automatic booking started"}: ${option.serviceName}${option.serviceLevelCode ? ` (${option.serviceLevelCode})` : ""}, ${parcels.length} parcel(s), quoted ${formatRand(option.price)}.`,
     actor,
   });
 
@@ -916,7 +1086,7 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
     collection_contact: buildCollectionContact(),
     ...destination,
     delivery_contact: buildDeliveryContact(order),
-    parcels: buildParcels(parcel),
+    parcels: buildParcels(parcels),
     customer_reference: order.orderNumber,
     customer_reference_name: "Order No",
     mute_notifications: false,
@@ -971,6 +1141,7 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
   };
   if (mapped.trackingNumber) shippingData.trackingNumber = mapped.trackingNumber;
   if (mapped.trackingUrl) shippingData.trackingUrl = mapped.trackingUrl;
+  if (mapped.parcelReferences.length) shippingData.courierParcelReferences = mapped.parcelReferences;
   if (newFulfilmentStatus) shippingData.status = newFulfilmentStatus;
   if (mapped.estimatedDeliveryFrom) {
     const parsedEta = new Date(mapped.estimatedDeliveryFrom);
@@ -1007,7 +1178,7 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
     orderId: order.id,
     type: "BOOKED",
     source: actor ? "ADMIN" : "SYSTEM",
-    message: `Courier booked. Tracking ${mapped.trackingNumber ?? "not returned"}. Cost ${formatRand(actualCost)}.`,
+    message: `Courier booked: ${parcels.length} parcel(s) in one shipment. Tracking ${mapped.trackingNumber ?? "not returned"}${mapped.parcelReferences.length ? ` (parcel references ${mapped.parcelReferences.join(", ")})` : ""}. Cost ${formatRand(actualCost)}.`,
     actor,
   });
   if (mapped.cost !== null && isSignificantCostDifference(option.price, mapped.cost)) {
@@ -1020,6 +1191,308 @@ export async function bookCourierShipment(orderNumber: string, input: BookCourie
   }
   void queueDispatchEmail(order.orderNumber, order.id).catch(() => {});
 
+  return { orderNumber: updatedOrder.orderNumber, fulfilmentStatus: updatedOrder.fulfilmentStatus, shipping: updatedShipping };
+}
+
+// --- Separate shipments (Milestone 206.3) ----------------------------------------------
+
+// Courier Guy has not confirmed that one locker booking can carry several
+// parcels, so a several-parcel locker order is booked as separate
+// shipments, each with its own cost, tracking number and waybill. Safety:
+//   - one order-level claim (as for single bookings) so two approvals can
+//     never run at once;
+//   - each shipment has its own row, claimed atomically before its request,
+//     and a booked shipment is never sent again (retries skip it);
+//   - a rejected shipment stops the run: the shipments already booked stay
+//     booked, the order shows a partial booking, and a retry books only the
+//     rest after a fresh quote;
+//   - an unknown outcome locks the whole order until staff reconcile that
+//     shipment against the Courier Guy portal.
+// The order counts as booked (courierBookedAt) only when every shipment is.
+interface SeparateShipmentsContext {
+  order: CourierOrder;
+  parcels: StoredParcel[];
+  groups: number[][];
+  selection: { code: string | null; id: string | null };
+  input: BookCourierShipmentInput;
+  actor: CourierEventActor | null;
+  settings: CourierSettingsOutput;
+  destination: Record<string, unknown>;
+}
+
+const dec2 = (n: number) => new Prisma.Decimal(n.toFixed(2));
+
+async function bookSeparateShipments(ctx: SeparateShipmentsContext): Promise<BookingResult> {
+  const { order, parcels, groups, selection, input, actor, settings, destination } = ctx;
+  if (actor === null) {
+    throw new CourierBookingError("Orders split into several shipments are never booked automatically. Approve the booking manually.", 409, "SEPARATE_SHIPMENTS");
+  }
+  const total = groups.length;
+  const parts = order.courierShipmentParts ?? [];
+  const bookedParts = parts.filter((p) => p.status === "BOOKED");
+  const bookedIndexes = new Set(bookedParts.map((p) => p.partIndex));
+  const pending = groups.map((group, i) => ({ partIndex: i + 1, parcels: group })).filter((g) => !bookedIndexes.has(g.partIndex));
+  if (pending.length === 0) {
+    // Every shipment is booked already; finish the order record only.
+    return finalizeSeparateShipments(order.id, actor);
+  }
+
+  // Fresh server-side quotes for the shipments still to book.
+  const quoted: { partIndex: number; parcels: number[]; option: QuoteOption }[] = [];
+  for (const g of pending) {
+    const groupParcels = g.parcels.map((i) => parcels[i - 1]!);
+    let result: QuoteResult;
+    try {
+      result = await requestRates(order, groupParcels);
+    } catch (error) {
+      const message = error instanceof CourierQuoteError ? error.message : "Could not get a fresh quote.";
+      throw new CourierBookingError(`${message} No booking was created.`, 502);
+    }
+    const option = findQuotedOption(applyServiceLimits(result.options, groupParcels, settings.serviceParcelLimits), selection);
+    if (!option) {
+      throw new CourierBookingError(
+        `That service is no longer offered for shipment ${g.partIndex} of ${total}. Get a new quote and choose again. No booking was created.`,
+        409,
+        "SERVICE_UNAVAILABLE"
+      );
+    }
+    if (option.unavailableReason) {
+      throw new CourierBookingError(`Shipment ${g.partIndex} of ${total}: ${option.unavailableReason} Choose another service. No booking was created.`, 409, "SERVICE_LIMIT");
+    }
+    quoted.push({ ...g, option });
+  }
+  const alreadySpent = round2(bookedParts.reduce((sum, p) => sum + (p.courierCost?.toNumber() ?? 0), 0));
+  const remaining = round2(quoted.reduce((sum, q) => sum + q.option.price, 0));
+  const orderTotal = round2(alreadySpent + remaining);
+  const serviceName = quoted[0]!.option.serviceName;
+
+  const decision = costLimitDecision(orderTotal, settings.bookingCostLimit, input.confirmOverCostLimit === true, false);
+  if (decision !== "OK") {
+    await recordCourierEvent({
+      orderId: order.id,
+      type: "COST_LIMIT_BLOCKED",
+      source: "ADMIN",
+      message: `Booking held: ${total} shipments quoted ${formatRand(orderTotal)} in total, above the booking cost limit${settings.bookingCostLimit !== null ? ` of ${formatRand(settings.bookingCostLimit)}` : ""}.`,
+      actor,
+    });
+    throw new CourierBookingError(
+      `The ${total} shipments together cost ${formatRand(orderTotal)}, above your booking cost limit of ${formatRand(settings.bookingCostLimit ?? 0)}. Confirm the higher cost to continue.`,
+      409,
+      "COST_LIMIT"
+    );
+  }
+
+  const specialInstructionsCollection =
+    typeof input.specialInstructionsCollection === "string" && input.specialInstructionsCollection.trim() ? input.specialInstructionsCollection.trim().slice(0, 500) : undefined;
+  const specialInstructionsDelivery =
+    typeof input.specialInstructionsDelivery === "string" && input.specialInstructionsDelivery.trim() ? input.specialInstructionsDelivery.trim().slice(0, 500) : undefined;
+
+  // Order-level claim, exactly as for a single booking.
+  const now = new Date();
+  const claim = await prisma.shipping.updateMany({
+    where: { orderId: order.id, courierShipmentId: null, courierBookedAt: null, trackingNumber: null, bookingOutcomeUncertain: false, bookingInFlightAt: null },
+    data: { bookingInFlightAt: now, dispatchApprovedAt: now, dispatchApprovedByAdminUserId: actor.adminUserId, courierEstimatedCost: dec2(orderTotal) },
+  });
+  if (claim.count !== 1) {
+    throw new CourierBookingError("A booking for this order is already in progress or complete.", 409, "IN_PROGRESS");
+  }
+
+  // One row per shipment, created before any request so nothing can be
+  // booked without a record. Rows that never booked take the new parcels.
+  try {
+    for (const q of quoted) {
+      await prisma.courierShipmentPart.upsert({
+        where: { orderId_partIndex: { orderId: order.id, partIndex: q.partIndex } },
+        create: { orderId: order.id, partIndex: q.partIndex, parcelIndexes: q.parcels, status: "PENDING" },
+        update: {},
+      });
+      await prisma.courierShipmentPart.updateMany({
+        where: { orderId: order.id, partIndex: q.partIndex, status: { in: ["PENDING", "FAILED"] } },
+        data: { parcelIndexes: q.parcels },
+      });
+    }
+    await prisma.courierShipmentPart.deleteMany({ where: { orderId: order.id, partIndex: { gt: total }, status: { in: ["PENDING", "FAILED"] } } });
+  } catch (error) {
+    await prisma.shipping.update({ where: { orderId: order.id }, data: { bookingInFlightAt: null } });
+    throw error;
+  }
+
+  await recordCourierEvent({
+    orderId: order.id,
+    type: "BOOKING_APPROVED",
+    source: "ADMIN",
+    message: `Dispatch approved: ${serviceName}, ${parcels.length} parcels as ${total} separate locker shipments${bookedParts.length ? ` (${bookedParts.length} already booked)` : ""}, quoted ${formatRand(orderTotal)} in total.`,
+    actor,
+  });
+
+  let bookedCount = bookedParts.length;
+  for (const q of quoted) {
+    const label = `Shipment ${q.partIndex} of ${total} (parcel${q.parcels.length > 1 ? "s" : ""} ${q.parcels.join(", ")})`;
+    const partClaim = await prisma.courierShipmentPart.updateMany({
+      where: { orderId: order.id, partIndex: q.partIndex, status: { in: ["PENDING", "FAILED"] } },
+      data: {
+        status: "IN_FLIGHT",
+        attemptedAt: new Date(),
+        quotedCost: dec2(q.option.price),
+        serviceLevelCode: q.option.serviceLevelCode,
+        serviceName: q.option.serviceName,
+        error: null,
+      },
+    });
+    if (partClaim.count !== 1) {
+      // Can't happen while the order claim is held; never guess.
+      const message = `${label} was not in a bookable state. Check the Courier Guy portal before doing anything else.`;
+      await prisma.shipping.update({ where: { orderId: order.id }, data: { bookingInFlightAt: null, bookingOutcomeUncertain: true, courierBookingAttemptedAt: new Date(), courierBookingError: message.slice(0, 500) } });
+      await recordCourierEvent({ orderId: order.id, type: "BOOKING_UNCERTAIN", source: "ADMIN", message, actor });
+      throw new CourierBookingError(message, 409, "OUTCOME_UNCERTAIN");
+    }
+
+    const serviceField = q.option.serviceLevelCode ? { service_level_code: q.option.serviceLevelCode } : { service_level_id: q.option.serviceLevelId };
+    const body: Record<string, unknown> = {
+      collection_address: buildCollectionAddress(),
+      collection_contact: buildCollectionContact(),
+      ...destination,
+      delivery_contact: buildDeliveryContact(order),
+      parcels: buildParcels(q.parcels.map((i) => parcels[i - 1]!)),
+      customer_reference: order.orderNumber,
+      customer_reference_name: "Order No",
+      mute_notifications: false,
+      ...serviceField,
+    };
+    if (specialInstructionsCollection) body.special_instructions_collection = specialInstructionsCollection;
+    if (specialInstructionsDelivery) body.special_instructions_delivery = specialInstructionsDelivery;
+
+    const outcome = await postShipment(body);
+
+    if (outcome.kind === "created") {
+      const mapped = outcome.mapped;
+      const cost = mapped.cost ?? q.option.price;
+      await prisma.courierShipmentPart.update({
+        where: { orderId_partIndex: { orderId: order.id, partIndex: q.partIndex } },
+        data: {
+          status: "BOOKED",
+          courierShipmentId: mapped.shipmentId,
+          trackingNumber: mapped.trackingNumber,
+          trackingUrl: mapped.trackingUrl,
+          courierCost: dec2(cost),
+          serviceLevelCode: mapped.serviceLevelCode ?? q.option.serviceLevelCode,
+          serviceName: mapped.serviceLevelName ?? q.option.serviceName,
+          parcelReferences: mapped.parcelReferences.length ? mapped.parcelReferences : Prisma.DbNull,
+          bookedAt: new Date(),
+          error: null,
+        },
+      });
+      bookedCount += 1;
+      await recordCourierEvent({
+        orderId: order.id,
+        type: "BOOKED",
+        source: "ADMIN",
+        message: `${label} booked. Tracking ${mapped.trackingNumber ?? "not returned"}. Cost ${formatRand(cost)}.`,
+        actor,
+      });
+      if (mapped.cost !== null && isSignificantCostDifference(q.option.price, mapped.cost)) {
+        await recordCourierEvent({
+          orderId: order.id,
+          type: "COST_DIFFERENCE",
+          source: "SYSTEM",
+          message: `${label}: actual charge ${formatRand(mapped.cost)} differs from the quote of ${formatRand(q.option.price)}. Check the Courier Guy invoice.`,
+        });
+      }
+      continue;
+    }
+
+    const uncertain = outcome.kind === "uncertain";
+    const partial = bookedCount > 0;
+    const message = uncertain
+      ? `${label}: ${outcome.message}${partial ? ` ${bookedCount} of ${total} shipments are booked.` : ""}`
+      : partial
+        ? `${label} was rejected by Courier Guy. ${bookedCount} of ${total} shipments are booked and stay booked; the rest are not. Approve again to book only the remaining shipments.`
+        : `${label}: ${outcome.message}`;
+    await prisma.courierShipmentPart.update({
+      where: { orderId_partIndex: { orderId: order.id, partIndex: q.partIndex } },
+      data: { status: uncertain ? "UNCERTAIN" : "FAILED", error: outcome.message.slice(0, 500) },
+    });
+    await prisma.shipping.update({
+      where: { orderId: order.id },
+      data: { bookingInFlightAt: null, bookingOutcomeUncertain: uncertain, courierBookingAttemptedAt: new Date(), courierBookingError: message.slice(0, 500) },
+    });
+    await recordCourierEvent({ orderId: order.id, type: uncertain ? "BOOKING_UNCERTAIN" : partial ? "BOOKING_PARTIAL" : "BOOKING_FAILED", source: "ADMIN", message, actor });
+    throw new CourierBookingError(
+      uncertain ? `${message} Check the Courier Guy portal before doing anything else, then reconcile on this page.` : message,
+      502,
+      uncertain ? "OUTCOME_UNCERTAIN" : partial ? "PARTIAL_BOOKING" : "REJECTED"
+    );
+  }
+
+  return finalizeSeparateShipments(order.id, actor);
+}
+
+const bookingResultShippingSelect = {
+  status: true,
+  courierName: true,
+  courierProvider: true,
+  courierShipmentId: true,
+  courierServiceCode: true,
+  courierServiceName: true,
+  courierCost: true,
+  courierEstimatedCost: true,
+  courierBookedAt: true,
+  trackingNumber: true,
+  trackingUrl: true,
+  estimatedDelivery: true,
+} as const;
+
+// When every shipment of a split order is booked: the order counts as
+// booked, its courier cost is the sum, and the customer gets one email
+// listing every tracking number. The order-level shipment id and tracking
+// number stay empty on purpose: each shipment keeps its own, and status
+// updates for one shipment can never mark the whole order delivered.
+export async function finalizeSeparateShipments(orderId: string, actor: CourierEventActor | null): Promise<BookingResult> {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    select: {
+      orderNumber: true,
+      fulfilmentStatus: true,
+      courierShipmentParts: { orderBy: { partIndex: "asc" }, select: { partIndex: true, status: true, trackingNumber: true, courierCost: true, serviceLevelCode: true, serviceName: true } },
+    },
+  });
+  if (!order) throw new CourierBookingError("Order not found.", 404);
+  const parts = order.courierShipmentParts;
+  if (parts.length === 0 || parts.some((p) => p.status !== "BOOKED")) {
+    throw new CourierBookingError("Not every shipment of this order is booked yet.", 409, "PARTIAL_BOOKING");
+  }
+  const totalCost = round2(parts.reduce((sum, p) => sum + (p.courierCost?.toNumber() ?? 0), 0));
+  const newFulfilmentStatus = order.fulfilmentStatus === FulfilmentStatus.NOT_STARTED || order.fulfilmentStatus === FulfilmentStatus.PACKING ? FulfilmentStatus.READY : undefined;
+  const claimed = await prisma.shipping.updateMany({
+    where: { orderId, courierBookedAt: null },
+    data: {
+      courierName: "The Courier Guy",
+      courierProvider: "courier-guy",
+      courierServiceCode: parts[0]!.serviceLevelCode,
+      courierServiceName: parts[0]!.serviceName,
+      courierCost: dec2(totalCost),
+      courierBookedAt: new Date(),
+      bookingInFlightAt: null,
+      bookingOutcomeUncertain: false,
+      courierBookingAttemptedAt: null,
+      courierBookingError: null,
+      ...(newFulfilmentStatus ? { status: newFulfilmentStatus } : {}),
+    },
+  });
+  const [updatedOrder, updatedShipping] = await prisma.$transaction([
+    prisma.order.update({ where: { id: orderId }, data: newFulfilmentStatus && claimed.count === 1 ? { fulfilmentStatus: newFulfilmentStatus } : {}, select: { orderNumber: true, fulfilmentStatus: true } }),
+    prisma.shipping.findUniqueOrThrow({ where: { orderId }, select: bookingResultShippingSelect }),
+  ]);
+  if (claimed.count === 1) {
+    await recordCourierEvent({
+      orderId,
+      type: "BOOKED",
+      source: actor ? "ADMIN" : "SYSTEM",
+      message: `All ${parts.length} shipments booked. Tracking ${parts.map((p) => p.trackingNumber ?? "not returned").join(", ")}. Total courier cost ${formatRand(totalCost)}.`,
+      actor,
+    });
+    void queueDispatchEmail(order.orderNumber, orderId).catch(() => {});
+  }
   return { orderNumber: updatedOrder.orderNumber, fulfilmentStatus: updatedOrder.fulfilmentStatus, shipping: updatedShipping };
 }
 
@@ -1050,13 +1523,35 @@ export function parseWaybillResponse(contentType: string, body: Buffer): Waybill
   }
 }
 
-export async function getCourierWaybill(orderNumber: string, actor: CourierEventActor): Promise<WaybillResult> {
+// One waybill per courier shipment. A door order (even with several
+// parcels) is one shipment; a split locker order has one per shipment,
+// chosen with `part` (1, 2, ...).
+export async function getCourierWaybill(orderNumber: string, actor: CourierEventActor, part?: unknown): Promise<WaybillResult> {
   if (!courierGuyConfig.enabled || !courierGuyConfig.apiKey) {
     throw new CourierBookingError("Courier Guy is not connected yet.", 503);
   }
-  const order = await prisma.order.findUnique({ where: { orderNumber }, select: { id: true, shipping: { select: { courierShipmentId: true } } } });
+  const order = await prisma.order.findUnique({
+    where: { orderNumber },
+    select: {
+      id: true,
+      shipping: { select: { courierShipmentId: true } },
+      courierShipmentParts: { where: { status: "BOOKED" }, orderBy: { partIndex: "asc" }, select: { partIndex: true, courierShipmentId: true } },
+    },
+  });
   if (!order) throw new CourierBookingError(`Order not found: ${orderNumber}`, 404);
-  const shipmentId = order.shipping?.courierShipmentId;
+  const bookedParts = order.courierShipmentParts ?? [];
+  let shipmentId: string | null | undefined = order.shipping?.courierShipmentId;
+  let label = "";
+  if (part !== undefined && part !== null && part !== "") {
+    const partIndex = Number(part);
+    if (!Number.isInteger(partIndex) || partIndex < 1) throw new CourierBookingError("Choose a shipment number.", 400);
+    const found = bookedParts.find((p) => p.partIndex === partIndex);
+    if (!found?.courierShipmentId) throw new CourierBookingError(`Shipment ${partIndex} of this order is not booked, so there is no waybill for it.`, 400);
+    shipmentId = found.courierShipmentId;
+    label = ` (shipment ${partIndex} of ${bookedParts.length})`;
+  } else if (!shipmentId && bookedParts.length > 0) {
+    throw new CourierBookingError("This order was sent as separate shipments. Open the waybill of each shipment.", 400);
+  }
   if (!shipmentId) throw new CourierBookingError("This order has no Courier Guy shipment yet, so there is no waybill.", 400);
 
   const controller = new AbortController();
@@ -1081,7 +1576,7 @@ export async function getCourierWaybill(orderNumber: string, actor: CourierEvent
   if (!result) {
     throw new CourierBookingError("Courier Guy returned a waybill response this site doesn't recognise. Print it from the Courier Guy portal instead.", 502);
   }
-  await recordCourierEvent({ orderId: order.id, type: "WAYBILL_DOWNLOADED", source: "ADMIN", message: "Waybill opened.", actor });
+  await recordCourierEvent({ orderId: order.id, type: "WAYBILL_DOWNLOADED", source: "ADMIN", message: `Waybill opened${label}.`, actor });
   return result;
 }
 
@@ -1180,7 +1675,7 @@ export async function searchCourierLockers(rawQuery: unknown): Promise<LockerOpt
 export function selectApprovedServiceOption(options: QuoteOption[], approvedCodes: readonly string[]): QuoteOption | null {
   for (const rawApprovedCode of approvedCodes) {
     const approvedCode = rawApprovedCode.trim().toUpperCase();
-    const matches = options.filter((option) => option.serviceLevelCode?.trim().toUpperCase() === approvedCode);
+    const matches = options.filter((option) => !option.unavailableReason && option.serviceLevelCode?.trim().toUpperCase() === approvedCode);
     if (matches.length === 0) continue;
     return [...matches].sort((a, b) => a.price - b.price)[0] ?? null;
   }
@@ -1210,9 +1705,17 @@ export async function autoBookAfterPacking(orderNumber: string): Promise<void> {
     return;
   }
 
+  const settings = await getCourierSettings();
+  const parcels = storedParcels(order)!;
+  const groups = shipmentGroupsFor(order, parcels.length, settings.lockerParcelsPerShipment);
+  if (groups.length > 1 || (order.courierShipmentParts ?? []).length > 0) {
+    await recordAutoBookingSkip(order.id, orderNumber, `This order needs ${groups.length} separate courier shipments. Approve the booking manually.`);
+    return;
+  }
+
   let quote: QuoteResult;
   try {
-    quote = await requestRates(order, storedParcel(order)!);
+    quote = await quoteForParcels(order, parcels, settings);
   } catch {
     await recordAutoBookingSkip(order.id, orderNumber, "Automatic booking could not get a courier quote. Approve the booking manually.");
     return;

@@ -69,8 +69,34 @@ function order(overrides = {}) {
   };
 }
 
-async function openOrder(page, orderData, { profiles = [] } = {}) {
-  const calls = { parcel: [], quote: 0, book: [], reconcile: [], ready: 0, locker: [] };
+// Milestone 206.3: one flyer of a multi-parcel plan.
+function flyer(index, contents, overrides = {}) {
+  return {
+    index,
+    profileId: "courier-guy-a4-flyer",
+    profileName: "Courier Guy A4 Flyer",
+    packagingType: "FLEXIBLE",
+    weightKg: null,
+    lengthCm: 35,
+    widthCm: 25,
+    heightCm: null,
+    contentsWeightGrams: null,
+    packagingWeightKg: null,
+    heightAllowanceCm: null,
+    contents,
+    verified: false,
+    issues: [],
+    ...overrides,
+  };
+}
+
+const DEFAULT_QUOTE_OPTIONS = [
+  { serviceName: "Economy", serviceLevelCode: "ECO", serviceLevelId: "7", price: 95 },
+  { serviceName: "Overnight", serviceLevelCode: "OVN", serviceLevelId: "8", price: 160 },
+];
+
+async function openOrder(page, orderData, { profiles = [], quoteOptions = DEFAULT_QUOTE_OPTIONS } = {}) {
+  const calls = { parcel: [], quote: 0, book: [], reconcile: [], ready: 0, locker: [], allocation: [], waybill: [] };
   await mockAdminAuth(page);
   await page.route(`**/api/admin/orders/${orderData.orderNumber}`, (route) => route.fulfill({ status: 200, contentType: "application/json", body: envelope(orderData) }));
   await page.route(`**/api/admin/orders/${orderData.orderNumber}/status-history`, (route) => route.fulfill({ status: 200, contentType: "application/json", body: envelope({ statusHistory: [] }) }));
@@ -84,7 +110,7 @@ async function openOrder(page, orderData, { profiles = [] } = {}) {
     return route.fulfill({
       status: 200,
       contentType: "application/json",
-      body: envelope({ options: [{ serviceName: "Economy", serviceLevelCode: "ECO", serviceLevelId: "7", price: 95 }, { serviceName: "Overnight", serviceLevelCode: "OVN", serviceLevelId: "8", price: 160 }], bookingCostLimit: 120 }),
+      body: envelope({ options: quoteOptions, bookingCostLimit: 120 }),
     });
   });
   await page.route(`**/api/admin/orders/${orderData.orderNumber}/courier/book`, (route) => {
@@ -106,6 +132,14 @@ async function openOrder(page, orderData, { profiles = [] } = {}) {
   await page.route(`**/api/admin/orders/${orderData.orderNumber}/courier/locker`, (route) => {
     calls.locker.push(route.request().postDataJSON());
     return route.fulfill({ status: 200, contentType: "application/json", body: envelope({}) });
+  });
+  await page.route(`**/api/admin/orders/${orderData.orderNumber}/fulfilment/parcel-allocation`, (route) => {
+    calls.allocation.push(route.request().postDataJSON());
+    return route.fulfill({ status: 200, contentType: "application/json", body: envelope({}, "Parcels saved.") });
+  });
+  await page.route(`**/api/admin/orders/${orderData.orderNumber}/courier/waybill*`, (route) => {
+    calls.waybill.push(route.request().url());
+    return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ url: "about:blank" }) });
   });
   await page.goto(`/admin/orders/${orderData.orderNumber}`);
   await expect(page.locator(".admin-fulfilment")).toBeVisible();
@@ -391,6 +425,284 @@ test.describe("Admin fulfilment panel", () => {
     await expect(page.locator("[data-fulfilment-parcel-form]")).toHaveCount(0);
   });
 
+  test("Milestone 206.3: an order split over two flyers lists each parcel's contents, weight and size, and packs in one click", async ({ page }) => {
+    const calls = await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: false,
+          packagingProfileName: "Courier Guy A4 Flyer",
+          contentsWeightGrams: 2148,
+          autoPackagingNote: "Standard packaging: 2 x Courier Guy A4 Flyer for 12 item(s).",
+          parcels: [
+            flyer(1, [{ key: "i1", label: "ABC Colouring Book", quantity: 9 }], { contentsWeightGrams: 972, issues: ["ABC Colouring Book: thickness unknown", "Courier Guy A4 Flyer: empty weight unknown"] }),
+            flyer(2, [{ key: "i1", label: "ABC Colouring Book", quantity: 1 }, { key: "i2:p9:-", label: "12 Colour Rotating Wax Crayons", partOf: "ABC and Crayons Bundle", quantity: 1 }], { contentsWeightGrams: 108, issues: ["12 Colour Rotating Wax Crayons: too light for the scale (it read 0.00), weigh it on a more precise scale"] }),
+          ],
+          shipmentGroups: [[1, 2]],
+          shipments: [],
+          allocation: { available: true, reason: null, items: [{ key: "i1", label: "ABC Colouring Book", partOf: null, quantity: 10 }, { key: "i2:p9:-", label: "12 Colour Rotating Wax Crayons", partOf: "ABC and Crayons Bundle", quantity: 1 }] },
+          quoteCheck: { cheapestTotal: null, exceedsDeliveryFee: false },
+        }),
+      })
+    );
+    const parcels = page.locator("[data-fulfilment-parcels]");
+    await expect(page.locator(".admin-fulfilment__parcel")).toContainText("Chosen automatically (standard packaging)");
+    await expect(page.locator("[data-fulfilment-parcel-total]")).toHaveText("2 x Courier Guy A4 Flyer");
+    await expect(parcels.locator("tbody tr")).toHaveCount(2);
+    await expect(parcels.locator('[data-fulfilment-parcel-row="1"]')).toContainText("9 x ABC Colouring Book");
+    await expect(parcels.locator('[data-fulfilment-parcel-row="1"]')).toContainText("35 cm × 25 cm × Unknown");
+    await expect(parcels.locator('[data-fulfilment-parcel-row="2"]')).toContainText("in ABC and Crayons Bundle");
+    await expect(parcels.locator('[data-fulfilment-parcel-row="2"]')).toContainText("read 0.00");
+    await expect(parcels.locator('[data-fulfilment-parcel-row="2"]')).toContainText("Not verified");
+    await expect(page.locator("[data-fulfilment-shipment-plan]")).toHaveCount(0);
+    await expect(page.locator(".admin-fulfilment__step").first()).toContainText("Pack the items into 2 flyers as listed");
+    await expect(page.locator("#fulfilmentWeight")).toBeHidden();
+    await page.locator('[data-action="fulfilment-confirm-packed"]').click();
+    await expect.poll(() => calls.parcel.length).toBe(1);
+    expect(calls.parcel[0]).toEqual({ confirmPacked: true });
+  });
+
+  test("Milestone 206.3: staff choose which items go in each flyer; every item must be placed exactly once", async ({ page }) => {
+    const items = [
+      { key: "i1", label: "ABC Colouring Book", partOf: null, quantity: 4 },
+      { key: "i2", label: "Animal Colouring Book", partOf: null, quantity: 2 },
+    ];
+    const calls = await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          parcelSource: "STAFF_ALLOCATION",
+          packagingProfileName: "Courier Guy A4 Flyer",
+          parcels: [flyer(1, [{ key: "i1", label: "ABC Colouring Book", quantity: 4 }]), flyer(2, [{ key: "i2", label: "Animal Colouring Book", quantity: 2 }])],
+          shipmentGroups: [[1, 2]],
+          shipments: [],
+          allocation: { available: true, reason: null, items },
+          quoteCheck: { cheapestTotal: null, exceedsDeliveryFee: false },
+        }),
+      })
+    );
+    await expect(page.locator(".admin-fulfilment__parcel")).toContainText("Parcels chosen by staff");
+    await page.locator("[data-fulfilment-allocation] summary").click();
+    const form = page.locator("[data-fulfilment-allocation-form]");
+    // Prefilled from the current plan, with one spare parcel column.
+    await expect(form.locator('[data-allocation-item="i1"] [data-allocation-parcel="1"]')).toHaveValue("4");
+    await expect(form.locator('[data-allocation-item="i2"] [data-allocation-parcel="2"]')).toHaveValue("2");
+    await expect(form.locator('[data-allocation-item="i1"] [data-allocation-parcel="3"]')).toHaveCount(1);
+
+    // One book left out: refused before anything is sent.
+    await form.locator('[data-allocation-item="i1"] [data-allocation-parcel="1"]').fill("3");
+    await form.locator("button[type=submit]").click();
+    await expect(form.locator("[data-fulfilment-allocation-error]")).toContainText("ABC Colouring Book: 3 of 4 placed.");
+    expect(calls.allocation).toHaveLength(0);
+
+    await form.locator('[data-allocation-item="i1"] [data-allocation-parcel="3"]').fill("1");
+    await form.locator("button[type=submit]").click();
+    await expect.poll(() => calls.allocation.length).toBe(1);
+    expect(calls.allocation[0]).toEqual({
+      allocation: [
+        { key: "i1", parcel: 1, quantity: 3 },
+        { key: "i1", parcel: 3, quantity: 1 },
+        { key: "i2", parcel: 2, quantity: 2 },
+      ],
+    });
+
+    await page.locator('[data-action="fulfilment-allocation-reset"]').click();
+    await expect.poll(() => calls.allocation.length).toBe(2);
+    expect(calls.allocation[1]).toEqual({ reset: true });
+  });
+
+  test("Milestone 206.3: a hand-measured order with several parcels sends every parcel; one parcel keeps the single payload", async ({ page }) => {
+    const calls = await openOrder(page, order({ fulfilment: fulfilment({ packagingNeedsStaff: true, autoPackagingNote: "Does not fit one Courier Guy A4 Flyer." }) }));
+    await expect(page.locator('[data-fulfilment-manual-parcel="2"]')).toBeHidden();
+    await page.locator("#fulfilmentParcelCount").selectOption("2");
+    await expect(page.locator('[data-fulfilment-manual-parcel="2"]')).toBeVisible();
+    await expect(page.locator('[data-fulfilment-manual-parcel="3"]')).toBeHidden();
+    await page.locator("#fulfilmentWeight").fill("1.9");
+    await page.locator("#fulfilmentLength").fill("35");
+    await page.locator("#fulfilmentWidth").fill("25");
+    await page.locator("#fulfilmentHeight").fill("6");
+    await page.locator("#fulfilmentP2weightKg").fill("0.4");
+    await page.locator("#fulfilmentP2lengthCm").fill("35");
+    await page.locator("#fulfilmentP2widthCm").fill("25");
+    await page.locator("#fulfilmentP2heightCm").fill("2");
+    await page.getByLabel("This order is packed, and these are the final weight and size").check();
+    await page.locator("[data-fulfilment-parcel-form] button[type=submit]").click();
+    await expect.poll(() => calls.parcel.length).toBe(1);
+    expect(calls.parcel[0]).toEqual({
+      parcels: [
+        { weightKg: "1.9", lengthCm: "35", widthCm: "25", heightCm: "6" },
+        { weightKg: "0.4", lengthCm: "35", widthCm: "25", heightCm: "2" },
+      ],
+      confirmPacked: true,
+    });
+  });
+
+  test("Milestone 206.3: a split locker order quotes every shipment, can't choose a service over its weight limit, and flags a cost above the delivery fee", async ({ page }) => {
+    const verifiedFlyer = (index, label) => flyer(index, [{ key: `i${index}`, label, quantity: 1 }], { weightKg: 1.2, heightCm: 4, verified: true });
+    const calls = await openOrder(
+      page,
+      order({
+        deliveryMethod: "COURIER_LOCKER",
+        deliveryAddress: { streetAddress: "", suburb: "", city: "Pretoria", province: "Gauteng", postalCode: "", country: "South Africa", deliveryNotes: null },
+        fulfilment: fulfilment({
+          packedAt: "2026-12-13T09:00:00.000Z",
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          packagingProfileName: "Courier Guy A4 Flyer",
+          locker: { id: "LKR-01", name: "Menlyn Maine Locker" },
+          parcels: [verifiedFlyer(1, "ABC Colouring Book"), verifiedFlyer(2, "Animal Colouring Book")],
+          shipmentGroups: [[1], [2]],
+          shipments: [],
+          allocation: { available: true, reason: null, items: [] },
+          quoteCheck: { cheapestTotal: null, exceedsDeliveryFee: false },
+        }),
+      }),
+      {
+        quoteOptions: [
+          { serviceName: "Locker to locker", serviceLevelCode: "LOX", serviceLevelId: "11", price: 118, shipments: [{ parcels: [1], price: 59 }, { parcels: [2], price: 59 }] },
+          { serviceName: "Locker small", serviceLevelCode: "LXS", serviceLevelId: "12", price: 100, shipments: [{ parcels: [1], price: 50 }, { parcels: [2], price: 50 }], unavailableReason: "Parcel 1 weighs 1.2 kg, more than this service's 1 kg limit." },
+        ],
+      }
+    );
+    await expect(page.locator("[data-fulfilment-shipment-plan]")).toContainText("2 separate shipments");
+    await expect(page.locator("[data-fulfilment-approve]")).toContainText("all 2 parcels as 2 separate shipments");
+    await page.locator('[data-action="fulfilment-quote"]').click();
+    await expect.poll(() => calls.quote).toBe(1);
+    const lox = page.locator(".admin-courier-quote-option").filter({ hasText: "Locker to locker" });
+    await expect(lox).toContainText("R118.00 total");
+    await expect(lox.locator("[data-fulfilment-quote-shipments]")).toContainText("Shipment 1 (parcel 1): R59.00; Shipment 2 (parcel 2): R59.00");
+    await expect(lox.locator("[data-fulfilment-over-fee]")).toContainText("Costs more than the R90.00 delivery fee");
+    const small = page.locator(".admin-courier-quote-option").filter({ hasText: "Locker small" });
+    await expect(small.locator('input[name="fulfilmentService"]')).toBeDisabled();
+    await expect(small.locator("[data-fulfilment-quote-unavailable]")).toContainText("1 kg limit");
+    await lox.locator('input[name="fulfilmentService"]').check();
+    await expect(page.locator("[data-fulfilment-book-summary]")).toContainText("2 real Courier Guy bookings, one per shipment");
+    await expect(page.locator("[data-fulfilment-book-summary]")).toContainText("R118.00 in total");
+  });
+
+  test("Milestone 206.3: a partly booked split order shows each shipment and offers to book only the rest", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        deliveryMethod: "COURIER_LOCKER",
+        fulfilment: fulfilment({
+          packedAt: "2026-12-13T09:00:00.000Z",
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          locker: { id: "LKR-01", name: "Menlyn Maine Locker" },
+          parcels: [flyer(1, [], { weightKg: 1, heightCm: 3, verified: true }), flyer(2, [], { weightKg: 1, heightCm: 3, verified: true })],
+          shipmentGroups: [[1], [2]],
+          shipments: [
+            { partIndex: 1, parcels: [1], status: "BOOKED", serviceName: "Locker to locker", quotedCost: 59, courierCost: 59, trackingNumber: "TCG901", trackingUrl: null, parcelReferences: [], bookedAt: "2026-12-13T10:00:00.000Z", error: null },
+            { partIndex: 2, parcels: [2], status: "FAILED", serviceName: "Locker to locker", quotedCost: 59, courierCost: null, trackingNumber: null, trackingUrl: null, parcelReferences: [], bookedAt: null, error: "Courier Guy did not accept this booking." },
+          ],
+          allocation: { available: false, reason: "Part of this order is already booked.", items: [] },
+          quoteCheck: { cheapestTotal: null, exceedsDeliveryFee: false },
+        }),
+      })
+    );
+    await expect(page.locator(".admin-fulfilment__stage")).toContainText("Partly booked");
+    await expect(page.locator(".admin-fulfilment__stage")).toContainText("1 of 2 shipments are booked");
+    const shipments = page.locator("[data-fulfilment-shipments]");
+    await expect(shipments.locator('[data-fulfilment-shipment="1"]')).toContainText("TCG901");
+    await expect(shipments.locator('[data-fulfilment-shipment="2"]')).toContainText("Not booked");
+    await expect(shipments).toContainText("1 of 2, R59.00");
+    await expect(page.locator("[data-fulfilment-allocation-form]")).toHaveCount(0);
+    await expect(page.locator("[data-fulfilment-parcel-form]")).toHaveCount(0);
+    await expect(page.locator('[data-action="fulfilment-quote"]')).toBeVisible();
+  });
+
+  test("Milestone 206.3: a booked split order has one tracking number and waybill per shipment", async ({ page }) => {
+    const calls = await openOrder(
+      page,
+      order({
+        deliveryMethod: "COURIER_LOCKER",
+        shipping: { status: "READY", courierName: "The Courier Guy", trackingNumber: null, trackingUrl: null, courierShipmentId: null, courierBookedAt: "2026-12-13T10:05:00.000Z" },
+        fulfilment: fulfilment({
+          packedAt: "2026-12-13T09:00:00.000Z",
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          locker: { id: "LKR-01", name: "Menlyn Maine Locker" },
+          parcels: [flyer(1, [], { weightKg: 1, heightCm: 3, verified: true }), flyer(2, [], { weightKg: 1, heightCm: 3, verified: true })],
+          shipmentGroups: [[1], [2]],
+          shipments: [
+            { partIndex: 1, parcels: [1], status: "BOOKED", serviceName: "Locker to locker", quotedCost: 59, courierCost: 59, trackingNumber: "TCG901", trackingUrl: null, parcelReferences: [], bookedAt: "2026-12-13T10:00:00.000Z", error: null },
+            { partIndex: 2, parcels: [2], status: "BOOKED", serviceName: "Locker to locker", quotedCost: 59, courierCost: 61, trackingNumber: "TCG902", trackingUrl: null, parcelReferences: ["PCL-2"], bookedAt: "2026-12-13T10:05:00.000Z", error: null },
+          ],
+          allocation: { available: false, reason: null, items: [] },
+          quoteCheck: { cheapestTotal: null, exceedsDeliveryFee: false },
+        }),
+      })
+    );
+    await expect(page.locator(".admin-fulfilment__stage")).toContainText("Print every waybill");
+    const shipments = page.locator("[data-fulfilment-shipments]");
+    await expect(shipments).toContainText("Courier booked: 2 separate shipments");
+    await expect(shipments).toContainText("TCG902");
+    await expect(shipments).toContainText("PCL-2");
+    await expect(shipments).toContainText("2 of 2, R120.00");
+    await expect(page.locator('[data-action="fulfilment-waybill"]')).toHaveCount(2);
+    await expect(page.locator('[data-action="fulfilment-book"]')).toHaveCount(0);
+    const popup = page.waitForEvent("popup").catch(() => null);
+    await page.locator('[data-action="fulfilment-waybill"][data-part="2"]').click();
+    await expect.poll(() => calls.waybill.length).toBe(1);
+    expect(calls.waybill[0]).toContain("/courier/waybill?part=2");
+    await popup;
+  });
+
+  test("Milestone 206.3: an uncertain shipment of a split order names the shipment to check", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        deliveryMethod: "COURIER_LOCKER",
+        fulfilment: fulfilment({
+          packedAt: "2026-12-13T09:00:00.000Z",
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          bookingOutcomeUncertain: true,
+          locker: { id: "LKR-01", name: "Menlyn Maine Locker" },
+          parcels: [flyer(1, [], { weightKg: 1, heightCm: 3, verified: true }), flyer(2, [], { weightKg: 1, heightCm: 3, verified: true })],
+          shipmentGroups: [[1], [2]],
+          shipments: [
+            { partIndex: 1, parcels: [1], status: "BOOKED", serviceName: "Locker to locker", quotedCost: 59, courierCost: 59, trackingNumber: "TCG901", trackingUrl: null, parcelReferences: [], bookedAt: "2026-12-13T10:00:00.000Z", error: null },
+            { partIndex: 2, parcels: [2], status: "UNCERTAIN", serviceName: "Locker to locker", quotedCost: 59, courierCost: null, trackingNumber: null, trackingUrl: null, parcelReferences: [], bookedAt: null, error: "No clear answer from Courier Guy." },
+          ],
+          allocation: { available: false, reason: null, items: [] },
+          quoteCheck: { cheapestTotal: null, exceedsDeliveryFee: false },
+        }),
+      })
+    );
+    await expect(page.locator(".admin-fulfilment__stage")).toContainText("Booking needs checking");
+    await expect(page.locator("[data-fulfilment-unresolved-part]")).toContainText("Shipment 2 of 2");
+    await expect(page.locator('[data-action="fulfilment-quote"]')).toHaveCount(0);
+  });
+
+  test("Milestone 206.3: the parcel table, allocation editor and shipments fit a 375px screen", async ({ page }) => {
+    await page.setViewportSize({ width: 375, height: 800 });
+    const items = [{ key: "i1", label: "ABC Colouring Book", partOf: null, quantity: 6 }, { key: "i2", label: "12 Colour Rotating Wax Crayons", partOf: "ABC and Crayons Bundle", quantity: 1 }];
+    await openOrder(
+      page,
+      order({
+        deliveryMethod: "COURIER_LOCKER",
+        fulfilment: fulfilment({
+          parcelSource: "AUTO_STANDARD",
+          packagingProfileName: "Courier Guy A4 Flyer",
+          locker: { id: "LKR-01", name: "Menlyn Maine Locker" },
+          parcels: [flyer(1, [{ key: "i1", label: "ABC Colouring Book", quantity: 5 }], { issues: ["ABC Colouring Book: thickness unknown"] }), flyer(2, [{ key: "i1", label: "ABC Colouring Book", quantity: 1 }, { key: "i2", label: "12 Colour Rotating Wax Crayons", partOf: "ABC and Crayons Bundle", quantity: 1 }])],
+          shipmentGroups: [[1], [2]],
+          shipments: [],
+          allocation: { available: true, reason: null, items },
+          quoteCheck: { cheapestTotal: 140, exceedsDeliveryFee: true },
+        }),
+      })
+    );
+    await page.locator("[data-fulfilment-allocation] summary").click();
+    const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+    expect(overflow).toBeLessThanOrEqual(0);
+    await expect(page.locator("[data-fulfilment-quote-over-fee]")).toContainText("more than the R90.00 delivery fee");
+    await page.locator(".admin-fulfilment").screenshot({ path: "test-results/m206-3-multi-parcel-mobile.png" });
+  });
+
   test("admin order page at 375px has no horizontal scroll", async ({ page }) => {
     await page.setViewportSize({ width: 375, height: 800 });
     await openOrder(page, order({ fulfilment: fulfilment({ packedAt: "2026-12-13T09:00:00.000Z", parcelSource: "MANUAL", parcelMeasurementsVerified: true, parcel: { weightKg: 0.75, lengthCm: 32, widthCm: 24, heightCm: 4 } }) }));
@@ -493,7 +805,7 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
     await page.locator("#courierCostLimit").fill("120");
     await page.locator("[data-admin-courier-settings-form] button[type=submit]").click();
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0]).toEqual({ defaultPackagingProfileId: null, bookingCostLimit: "120", trackingEmailsEnabled: true, staffMayApproveDispatch: false });
+    expect(saved[0]).toEqual({ defaultPackagingProfileId: null, bookingCostLimit: "120", trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: "1", serviceParcelLimits: [] });
   });
 
   test("Milestone 206.2: Courier Settings shows the A4 flyer as a bag, the store standard, and saves unknown values as empty", async ({ page }) => {
@@ -585,6 +897,89 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
     const variant = page.locator("[data-admin-measurement-form]").filter({ hasText: "24 Colours" });
     await expect(variant.locator('[name="defaultPackagingProfileId"] option').first()).toHaveText("Same as the product (Courier Guy A4 Flyer)");
     await expect(variant).toContainText("Size not verified");
+  });
+
+  test("Milestone 206.3: Courier Settings saves parcels per locker shipment, service weight limits and the flyer's max packed weight", async ({ page }) => {
+    await mockAdminAuth(page);
+    const saved = { settings: [], profiles: [] };
+    const flyerProfile = { id: "courier-guy-a4-flyer", name: "Courier Guy A4 Flyer", packagingType: "FLEXIBLE", packagingWeightKg: null, lengthCm: 35, widthCm: 25, heightCm: null, heightAllowanceCm: null, packagingCost: null, innerLengthCm: null, innerWidthCm: null, innerHeightCm: null, maxContentsWeightKg: null, maxPackedWeightKg: 2, isActive: true, isVerified: false };
+    await page.route("**/api/admin/courier/settings", (route) => {
+      if (route.request().method() === "PUT") {
+        saved.settings.push(route.request().postDataJSON());
+        return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ settings: {} }) });
+      }
+      return route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: envelope({
+          settings: { defaultPackagingProfileId: "courier-guy-a4-flyer", bookingCostLimit: null, trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: 1, serviceParcelLimits: [{ code: "LOX", maxWeightKg: 2 }], updatedAt: null },
+          packagingProfiles: [flyerProfile],
+          status: {
+            connected: false,
+            apiKeyConfigured: false,
+            mode: "production",
+            baseUrlHost: null,
+            flags: { quotes: false, booking: false, autoBooking: false, statusSync: false, lockerPicker: false },
+            dispatchAddress: { company: null, streetAddress: null, localArea: null, city: null, zone: null, code: null },
+            dispatchContactConfigured: false,
+            approvedServiceCodes: [],
+            webhook: { secretConfigured: false, url: "https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event", lastEventAt: null },
+            recentErrors: [],
+          },
+        }),
+      });
+    });
+    await page.route("**/api/admin/courier/packaging-profiles/*", (route) => {
+      saved.profiles.push(route.request().postDataJSON());
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ profile: flyerProfile }) });
+    });
+    await page.goto("/admin/courier-settings");
+    await expect(page.locator("#courierLockerParcels")).toHaveValue("1");
+    await expect(page.locator("#courierServiceLimits")).toHaveValue("LOX: 2");
+    await page.locator("#courierServiceLimits").fill("LOX: 2\neco = 1,5 kg");
+    await page.locator("[data-admin-courier-settings-form] button[type=submit]").click();
+    await expect.poll(() => saved.settings.length).toBe(1);
+    expect(saved.settings[0]).toMatchObject({ lockerParcelsPerShipment: "1", serviceParcelLimits: [{ code: "LOX", maxWeightKg: 2 }, { code: "ECO", maxWeightKg: 1.5 }] });
+
+    // Saving the flyer keeps its 2 kg packed limit (an update writes every field).
+    const form = page.locator('[data-admin-packaging-profile-form][data-profile-id="courier-guy-a4-flyer"]');
+    await expect(form.locator('[name="maxPackedWeightKg"]')).toHaveValue("2");
+    await form.locator("button[type=submit]").click();
+    await expect.poll(() => saved.profiles.length).toBe(1);
+    expect(saved.profiles[0]).toMatchObject({ maxPackedWeightKg: "2", packagingWeightKg: null, isVerified: false });
+  });
+
+  test("Milestone 206.3: a product that read 0.00 on the scale is flagged and saved without a weight", async ({ page }) => {
+    await mockAdminAuth(page);
+    await page.route("**/api/admin/courier/packaging-profiles", (route) => route.fulfill({ status: 200, contentType: "application/json", body: envelope({ profiles: [] }) }));
+    const saved = [];
+    await page.route("**/api/admin/courier/product-measurements/**", (route) => {
+      saved.push(route.request().postDataJSON());
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({}) });
+    });
+    const m = (overrides) => ({ defaultPackagingProfileId: null, shippingWeightGrams: null, shippingWeightVerified: false, shippingWeightBelowScaleResolution: false, shippingLengthCm: null, shippingWidthCm: null, shippingHeightCm: null, shippingDimensionsVerified: false, ...overrides });
+    await page.route("**/api/admin/courier/product-measurements", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: envelope({
+          products: [
+            { id: "p2", slug: "rotating-wax-crayons-12-colours", name: "12 Colour Rotating Wax Crayons", status: "ACTIVE", ...m({ shippingWeightBelowScaleResolution: true }), variants: [], bundle: null },
+            { id: "p4", slug: "markers", name: "Dual Tip Markers", status: "ACTIVE", ...m({}), variants: [], bundle: null },
+          ],
+        }),
+      })
+    );
+    await page.goto("/admin/courier-products");
+    const crayons = page.locator("[data-admin-measurement-form]").filter({ hasText: "12 Colour Rotating Wax Crayons" });
+    await expect(crayons).toContainText("Too light for the scale (read 0.00)");
+    await expect(crayons.locator('[name="shippingWeightBelowScaleResolution"]')).toBeChecked();
+    await expect(crayons.locator('[name="shippingWeightGrams"]')).toHaveValue("");
+    await crayons.locator("button[type=submit]").click();
+    await expect.poll(() => saved.length).toBe(1);
+    expect(saved[0]).toMatchObject({ shippingWeightGrams: null, shippingWeightBelowScaleResolution: true });
+    const markers = page.locator("[data-admin-measurement-form]").filter({ hasText: "Dual Tip Markers" });
+    await expect(markers).toContainText("Weight not measured");
   });
 
   test("Courier Costs shows totals and flags loss-making orders", async ({ page }) => {

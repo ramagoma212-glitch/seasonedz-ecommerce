@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { CourierSettingsError, parsePackagingProfileMeasurements } from "./courierSettings.service.js";
+import { CourierSettingsError, parsePackagingProfileMeasurements, parseServiceParcelLimits, readServiceParcelLimits } from "./courierSettings.service.js";
 
 test("a flexible bag needs no fixed height, and unknown weight stays unknown", () => {
   const out = parsePackagingProfileMeasurements({ packagingType: "FLEXIBLE", lengthCm: 35, widthCm: 25, heightCm: 9 });
@@ -32,4 +32,18 @@ test("packaging can't be marked verified before its empty weight is known", () =
 test("out-of-range values are refused", () => {
   assert.throws(() => parsePackagingProfileMeasurements({ packagingType: "FLEXIBLE", lengthCm: 35, widthCm: 25, heightAllowanceCm: 50 }), CourierSettingsError);
   assert.throws(() => parsePackagingProfileMeasurements({ packagingType: "FLEXIBLE", lengthCm: 0, widthCm: 25 }), CourierSettingsError);
+});
+
+// --- Milestone 206.3 ---------------------------------------------------------------------
+
+test("service weight limits: codes are cleaned, duplicates and nonsense refused", () => {
+  assert.deepEqual(parseServiceParcelLimits([{ code: " lox ", maxWeightKg: "1.5" }]).serviceParcelLimits, [{ code: "LOX", maxWeightKg: 1.5 }]);
+  assert.deepEqual(parseServiceParcelLimits(null).serviceParcelLimits, []);
+  assert.deepEqual(parseServiceParcelLimits(undefined), {});
+  assert.throws(() => parseServiceParcelLimits([{ code: "LOX", maxWeightKg: 1 }, { code: "lox", maxWeightKg: 2 }]), /listed twice/);
+  assert.throws(() => parseServiceParcelLimits([{ code: "LOX", maxWeightKg: 0 }]), CourierSettingsError);
+  assert.throws(() => parseServiceParcelLimits([{ code: "<script>", maxWeightKg: 1 }]), CourierSettingsError);
+  // Stored values are read defensively.
+  assert.deepEqual(readServiceParcelLimits([{ code: "eco", maxWeightKg: 5 }, { code: 3 }, "x", null]), [{ code: "ECO", maxWeightKg: 5 }]);
+  assert.deepEqual(readServiceParcelLimits(null), []);
 });

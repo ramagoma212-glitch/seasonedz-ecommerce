@@ -24,12 +24,35 @@ function renderLatestCourierStatus(s) {
 }
 
 function isAutomatic(f) {
-  return f.parcelSource === "AUTO_STANDARD" || f.parcelSource === "AUTO_CAPACITY";
+  return f.parcelSource === "AUTO_STANDARD" || f.parcelSource === "AUTO_CAPACITY" || f.parcelSource === "STAFF_ALLOCATION";
 }
 
 function isBooked(order) {
   const s = order.shipping || {};
   return Boolean(s.courierShipmentId || s.trackingNumber || s.courierBookedAt);
+}
+
+// Milestone 206.3: every parcel of the order. Older responses (and
+// single-parcel orders saved before 206.3) only have f.parcel.
+function parcelsOf(f) {
+  return Array.isArray(f.parcels) ? f.parcels : [];
+}
+
+const parcelComplete = (p) => [p.weightKg, p.lengthCm, p.widthCm, p.heightCm].every((v) => v !== null && v !== undefined);
+
+function isVerifiedPlan(f) {
+  const parcels = parcelsOf(f);
+  if (!f.parcelMeasurementsVerified) return false;
+  if (parcels.length === 0) return Boolean(f.parcel);
+  return parcels.every((p) => p.verified && parcelComplete(p));
+}
+
+function bookedShipments(f) {
+  return (f.shipments || []).filter((p) => p.status === "BOOKED");
+}
+
+function shipmentGroups(f) {
+  return Array.isArray(f.shipmentGroups) ? f.shipmentGroups : [];
 }
 
 function isUnresolved(f) {
@@ -53,8 +76,14 @@ export function fulfilmentStage(order) {
   if (s.status === "RETURNED") return { label: "Delivery exception", hint: "The parcel was returned. Contact the customer." };
   if (s.status === "SHIPPED") return { label: "In transit", hint: "The courier has the parcel." };
   if (isUnresolved(f)) return { label: "Booking needs checking", hint: "A booking attempt has an unknown outcome. Check the Courier Guy portal, then reconcile below." };
-  if (isBooked(order)) return { label: "Courier booked", hint: "Print the waybill, attach it, and hand the parcel to the courier." };
-  const verified = Boolean(f.parcel && f.parcelMeasurementsVerified);
+  if (isBooked(order)) {
+    const many = (f.shipments || []).length > 1 || parcelsOf(f).length > 1;
+    return { label: "Courier booked", hint: many ? "Print every waybill, attach each to its parcel, and hand the parcels to the courier." : "Print the waybill, attach it, and hand the parcel to the courier." };
+  }
+  if (bookedShipments(f).length > 0) {
+    return { label: "Partly booked", hint: `${bookedShipments(f).length} of ${(f.shipments || []).length} shipments are booked. Approve again to book only the rest; booked shipments are never sent twice.` };
+  }
+  const verified = isVerifiedPlan(f);
   const automatic = isAutomatic(f);
   if (f.packedAt && verified) return { label: "Ready for dispatch", hint: `Check the quote, then approve and book the courier.${paidNote}` };
   if (f.packedAt) return { label: "Packed, measurements not verified", hint: `Booking stays blocked until the packaging and product measurements are verified, or the measured parcel is entered below.${paidNote}` };
@@ -158,13 +187,34 @@ function renderContents(contents) {
 const SOURCE_LABELS = {
   AUTO_STANDARD: "Chosen automatically (standard packaging)",
   AUTO_CAPACITY: "Chosen automatically (smallest verified packaging that fits)",
+  STAFF_ALLOCATION: "Parcels chosen by staff, measured automatically",
   MANUAL: "Measured by staff",
 };
+
+const MAX_MANUAL_PARCELS = 10;
+
+// Parcels 2 and up of a hand-measured order. Hidden until "Number of
+// parcels" asks for them; hidden parcels are never sent.
+function renderExtraParcelFields(n, values, hidden) {
+  const v = values || {};
+  const field = (name, label, attrs) =>
+    `<div class="form-field"><label class="form-field__label" for="fulfilmentP${n}${name}">${label}</label><input type="number" id="fulfilmentP${n}${name}" name="p${n}_${name}" class="form-field__input" ${attrs} inputmode="decimal" value="${numberValue(v[name])}" /></div>`;
+  return `
+    <div class="form-grid" data-fulfilment-manual-parcel="${n}" ${hidden ? "hidden" : ""}>
+      <p class="form-field form-field--full"><strong>Parcel ${n}</strong></p>
+      ${field("weightKg", "Packed weight (kg)", 'min="0.01" max="50" step="0.001"')}
+      ${field("lengthCm", "Outside length (cm)", 'min="1" max="200" step="0.1"')}
+      ${field("widthCm", "Outside width (cm)", 'min="1" max="200" step="0.1"')}
+      ${field("heightCm", "Outside height (cm)", 'min="1" max="200" step="0.1"')}
+    </div>`;
+}
 
 function renderManualForm(f, profiles, { open }) {
   // Only staff-confirmed or verified values are prefilled, so an estimate
   // can't be saved as a measured parcel by accident.
-  const parcel = (f.parcelMeasurementsVerified && f.parcel) || {};
+  const measuredParcels = f.parcelMeasurementsVerified && f.parcelSource === "MANUAL" ? parcelsOf(f) : [];
+  const manualCount = Math.min(MAX_MANUAL_PARCELS, Math.max(1, measuredParcels.length));
+  const parcel = measuredParcels[0] || (f.parcelMeasurementsVerified && f.parcel) || {};
   const contentsGrams = f.contents?.contentsWeightGrams ?? null;
   const describe = (p) => {
     const weight = p.packagingWeightKg === null || p.packagingWeightKg === undefined ? "empty weight unknown" : `empty ${p.packagingWeightKg} kg`;
@@ -193,12 +243,20 @@ function renderManualForm(f, profiles, { open }) {
             ? `<p><button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-use-estimate">Use estimate (products + packaging)</button> <span class="admin-fulfilment__muted" data-fulfilment-estimate-note></span></p>`
             : ""
         }
-        <div class="form-grid">
+        <div class="form-field">
+          <label class="form-field__label" for="fulfilmentParcelCount">Number of parcels</label>
+          <select id="fulfilmentParcelCount" name="parcelCount" class="form-field__input" data-fulfilment-parcel-count>
+            ${Array.from({ length: MAX_MANUAL_PARCELS }, (_, i) => `<option value="${i + 1}" ${i + 1 === manualCount ? "selected" : ""}>${i + 1}</option>`).join("")}
+          </select>
+        </div>
+        <div class="form-grid" data-fulfilment-manual-parcel="1">
+          <p class="form-field form-field--full" data-fulfilment-parcel-heading ${manualCount > 1 ? "" : "hidden"}><strong>Parcel 1</strong></p>
           <div class="form-field"><label class="form-field__label" for="fulfilmentWeight">Packed weight (kg) <span class="form-field__required" aria-hidden="true">*</span></label><input type="number" id="fulfilmentWeight" name="weightKg" class="form-field__input" min="0.01" max="50" step="0.001" inputmode="decimal" value="${numberValue(parcel.weightKg)}" required /></div>
           <div class="form-field"><label class="form-field__label" for="fulfilmentLength">Outside length (cm) <span class="form-field__required" aria-hidden="true">*</span></label><input type="number" id="fulfilmentLength" name="lengthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${numberValue(parcel.lengthCm)}" required /></div>
           <div class="form-field"><label class="form-field__label" for="fulfilmentWidth">Outside width (cm) <span class="form-field__required" aria-hidden="true">*</span></label><input type="number" id="fulfilmentWidth" name="widthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${numberValue(parcel.widthCm)}" required /></div>
           <div class="form-field"><label class="form-field__label" for="fulfilmentHeight">Outside height (cm) <span class="form-field__required" aria-hidden="true">*</span></label><input type="number" id="fulfilmentHeight" name="heightCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${numberValue(parcel.heightCm)}" required /></div>
         </div>
+        ${Array.from({ length: MAX_MANUAL_PARCELS - 1 }, (_, i) => renderExtraParcelFields(i + 2, measuredParcels[i + 1], i + 2 > manualCount)).join("")}
         <label class="admin-fulfilment__check"><input type="checkbox" name="confirmPacked" ${f.packedAt ? "checked" : ""} /> This order is packed, and these are the final weight and size</label>
         <p class="admin-fulfilment__muted">Measured values replace the automatic ones for this order only. Booking stays blocked until final values are saved.</p>
         <button type="submit" class="btn btn--primary btn--sm">Save parcel details</button>
@@ -206,9 +264,59 @@ function renderManualForm(f, profiles, { open }) {
   return open ? form : `<details class="admin-fulfilment__override"><summary>Packed differently? Change the measurements</summary>${form}</details>`;
 }
 
+const known = (value, unit) => (value === null || value === undefined ? "Unknown" : `${value} ${unit}`);
+
+function describeContents(p) {
+  if (!p.contents || p.contents.length === 0) return `<span class="admin-fulfilment__muted">Not recorded (measured by hand)</span>`;
+  return p.contents
+    .map((c) => `${c.quantity} x ${escapeHtml(c.label)}${c.partOf ? ` <span class="admin-fulfilment__muted">(in ${escapeHtml(c.partOf)})</span>` : ""}`)
+    .join("<br>");
+}
+
+// Milestone 206.3: one row per flyer with what goes in it.
+function renderParcelTable(f) {
+  const groups = shipmentGroups(f);
+  const rows = parcelsOf(f)
+    .map(
+      (p) => `
+      <tr data-fulfilment-parcel-row="${p.index}">
+        <td>${p.index}${p.profileName ? `<br><span class="admin-fulfilment__muted">${escapeHtml(p.profileName)}</span>` : ""}</td>
+        <td>${describeContents(p)}</td>
+        <td>${known(p.weightKg, "kg")}${p.contentsWeightGrams !== null && p.contentsWeightGrams !== undefined ? `<br><span class="admin-fulfilment__muted">products ${p.contentsWeightGrams} g${p.packagingWeightKg !== null && p.packagingWeightKg !== undefined ? ` + flyer ${p.packagingWeightKg} kg` : ""}</span>` : ""}</td>
+        <td>${known(p.lengthCm, "cm")} × ${known(p.widthCm, "cm")} × ${known(p.heightCm, "cm")}${p.heightAllowanceCm ? `<br><span class="admin-fulfilment__muted">includes ${p.heightAllowanceCm} cm packing allowance</span>` : ""}</td>
+        <td>${p.verified ? STATUS_BADGES.verified : `<span class="admin-badge admin-badge--warning">Not verified</span>`}${p.issues && p.issues.length ? `<br><span class="admin-fulfilment__muted">${p.issues.map((i) => escapeHtml(i)).join("<br>")}</span>` : ""}</td>
+      </tr>`
+    )
+    .join("");
+  return `
+    <div class="admin-table-wrap">
+      <table class="admin-table" data-fulfilment-parcels>
+        <thead><tr><th>Parcel</th><th>Contents</th><th>Packed weight</th><th>Size (L × W × H)</th><th>Status</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+    ${
+      groups.length > 1
+        ? `<p class="admin-fulfilment__muted" data-fulfilment-shipment-plan>Locker delivery: Courier Guy has not confirmed that one locker booking can hold several parcels, so this order goes as ${groups.length} separate shipments (${groups.map((g, i) => `shipment ${i + 1}: parcel ${g.join(", ")}`).join("; ")}), each with its own cost, tracking number and waybill.</p>`
+        : ""
+    }
+  `;
+}
+
 function renderParcelSummary(f) {
+  const parcels = parcelsOf(f);
+  if (parcels.length > 1) {
+    const verifiedBadge = isVerifiedPlan(f) ? STATUS_BADGES.verified : `<span class="admin-badge admin-badge--warning">Estimate, not verified</span>`;
+    return `
+      <div class="admin-fulfilment__parcel">
+        <p><strong>${escapeHtml(SOURCE_LABELS[f.parcelSource] || "Parcels")}</strong> ${verifiedBadge}</p>
+        <div class="order-confirmation__row"><span>Parcels</span><span data-fulfilment-parcel-total>${parcels.length}${f.packagingProfileName ? ` x ${escapeHtml(f.packagingProfileName)}` : ""}</span></div>
+        ${f.contentsWeightGrams !== null && f.contentsWeightGrams !== undefined ? `<div class="order-confirmation__row"><span>Products</span><span>${f.contentsWeightGrams} g in total</span></div>` : ""}
+        ${renderParcelTable(f)}
+      </div>
+    `;
+  }
   const p = f.parcel || f.parcelEstimate || {};
-  const known = (value, unit) => (value === null || value === undefined ? "Unknown" : `${value} ${unit}`);
   const badge = f.parcelMeasurementsVerified && f.parcel
     ? `<span class="admin-badge admin-badge--success">Verified</span>`
     : `<span class="admin-badge admin-badge--warning">Estimate, not verified</span>`;
@@ -224,12 +332,53 @@ function renderParcelSummary(f) {
   `;
 }
 
+// Milestone 206.3: for unusual orders staff decide which items go in
+// which flyer. Every item must be placed exactly once (checked here and
+// again on the server); each flyer is then measured automatically.
+function renderAllocationEditor(f) {
+  const allocation = f.allocation;
+  if (!allocation || !allocation.available || !allocation.items.length) return "";
+  const totalUnits = allocation.items.reduce((sum, item) => sum + item.quantity, 0);
+  if (totalUnits < 2) return "";
+  const parcels = parcelsOf(f);
+  const columns = Math.min(20, totalUnits, Math.max(2, parcels.length + 1));
+  const placed = (key, index) => parcels[index - 1]?.contents?.find((c) => c.key === key)?.quantity || 0;
+  const rows = allocation.items
+    .map(
+      (item) => `
+      <tr data-allocation-item="${escapeHtml(item.key)}" data-allocation-quantity="${item.quantity}" data-allocation-label="${escapeHtml(item.label)}">
+        <td>${escapeHtml(item.label)}${item.partOf ? `<br><span class="admin-fulfilment__muted">in ${escapeHtml(item.partOf)}</span>` : ""}</td>
+        <td>${item.quantity}</td>
+        ${Array.from({ length: columns }, (_, i) => `<td><input type="number" class="form-field__input admin-fulfilment__allocation-input" min="0" max="${item.quantity}" step="1" inputmode="numeric" aria-label="${escapeHtml(item.label)} in parcel ${i + 1}" data-allocation-parcel="${i + 1}" value="${placed(item.key, i + 1) || ""}" /></td>`).join("")}
+      </tr>`
+    )
+    .join("");
+  return `
+    <details class="admin-fulfilment__override" data-fulfilment-allocation>
+      <summary>Unusual order? Choose which items go in each flyer</summary>
+      <form data-fulfilment-allocation-form novalidate>
+        <p class="admin-fulfilment__muted">Put every item in exactly one parcel. Leave unused parcels empty. Each flyer is checked and measured with the same rules as the automatic plan.</p>
+        <div class="admin-table-wrap">
+          <table class="admin-table">
+            <thead><tr><th>Item</th><th>Qty</th>${Array.from({ length: columns }, (_, i) => `<th>Parcel ${i + 1}</th>`).join("")}</tr></thead>
+            <tbody>${rows}</tbody>
+          </table>
+        </div>
+        <p class="admin-fulfilment__warning" data-fulfilment-allocation-error hidden></p>
+        <button type="submit" class="btn btn--primary btn--sm">Save parcels</button>
+      </form>
+    </details>
+  `;
+}
+
 function renderParcelStep(order, f, profiles) {
-  if (isBooked(order)) {
-    return f.parcel ? `<div class="admin-fulfilment__step"><h4>Parcel</h4>${renderParcelSummary(f)}</div>` : "";
+  if (isBooked(order) || bookedShipments(f).length > 0) {
+    const many = parcelsOf(f).length > 1;
+    return f.parcel || many ? `<div class="admin-fulfilment__step"><h4>${many ? "Parcels" : "Parcel"}</h4>${renderParcelSummary(f)}</div>` : "";
   }
-  const ready = f.parcel && f.parcelMeasurementsVerified;
+  const ready = isVerifiedPlan(f);
   const automatic = isAutomatic(f);
+  const parcelCount = parcelsOf(f).length;
   const contents = f.contents && f.contents.lines.length ? `<details class="admin-fulfilment__override"${ready || automatic ? "" : " open"}><summary>What's in this parcel</summary>${renderContents(f.contents)}</details>` : "";
 
   if (ready || automatic) {
@@ -246,11 +395,13 @@ function renderParcelStep(order, f, profiles) {
         ${
           f.packedAt
             ? `<p class="admin-fulfilment__done">Packed ${formatDateTime(f.packedAt)}.</p>`
-            : `<p>Pack the items in this packaging, then confirm. Nothing needs typing.</p>
+            : `<p>${parcelCount > 1 ? `Pack the items into ${parcelCount} flyers as listed, write the parcel number on each, then confirm.` : "Pack the items in this packaging, then confirm."} Nothing needs typing.</p>
                <button type="button" class="btn btn--primary btn--sm" data-action="fulfilment-confirm-packed">Confirm packed</button>`
         }
         ${!ready ? `<p class="admin-fulfilment__muted"><button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-recalculate">Choose packaging again</button></p>` : ""}
+        ${f.parcelSource === "STAFF_ALLOCATION" ? `<p class="admin-fulfilment__muted">Staff chose these parcels. <button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-allocation-reset">Back to the automatic plan</button></p>` : ""}
         ${contents}
+        ${renderAllocationEditor(f)}
         ${renderManualForm(f, profiles, { open: false })}
       </div>
     `;
@@ -268,22 +419,34 @@ function renderParcelStep(order, f, profiles) {
   `;
 }
 
-function renderStoredQuote(f) {
-  if (!f.quote || !f.quote.options.length) return "";
+// Shared with js/adminFulfilment.js (fresh quotes). Each price is the
+// total for the whole order; split locker orders also list every
+// shipment's price. A service that can't carry a parcel is shown but
+// can't be chosen. Options costing more than the delivery fee the
+// customer paid (packaging included) are flagged.
+export function renderQuoteOptionList(options, { deliveryFee = null, packagingCost = null } = {}) {
+  if (!options.length) return `<p class="admin-empty">No courier options came back for this parcel.</p>`;
+  const fee = deliveryFee === null || deliveryFee === undefined || deliveryFee === "" ? null : Number(deliveryFee);
+  const packaging = Number(packagingCost) || 0;
   return `
-    <p class="admin-fulfilment__muted">Quote fetched ${formatDateTime(f.quote.quotedAt)}. Prices are checked again when you approve.</p>
     <ul class="admin-courier-quote-options">
-      ${f.quote.options
+      ${options
         .map((option, index) => {
           const price = Number(option.price);
+          const shipments = Array.isArray(option.shipments) ? option.shipments : [];
+          const unavailable = option.unavailableReason ? String(option.unavailableReason) : "";
+          const overFee = Number.isFinite(price) && fee !== null && Number.isFinite(fee) && price + packaging > fee;
           return `
           <li class="admin-courier-quote-option">
             <label class="admin-courier-quote-option__label">
-              <input type="radio" name="fulfilmentService" value="${index}" data-code="${escapeHtml(option.serviceLevelCode || "")}" data-id="${escapeHtml(option.serviceLevelId || "")}" data-name="${escapeHtml(option.serviceName)}" data-price="${Number.isFinite(price) ? price : ""}" />
+              <input type="radio" name="fulfilmentService" value="${index}" data-code="${escapeHtml(option.serviceLevelCode || "")}" data-id="${escapeHtml(option.serviceLevelId || "")}" data-name="${escapeHtml(option.serviceName)}" data-price="${Number.isFinite(price) ? price : ""}" data-shipments="${shipments.length || 1}" ${unavailable ? "disabled" : ""} />
               <span class="admin-courier-quote-option__name">${escapeHtml(option.serviceName)}</span>
               ${option.serviceLevelCode ? `<span class="admin-courier-quote-option__code">${escapeHtml(option.serviceLevelCode)}</span>` : ""}
-              <span class="admin-courier-quote-option__price">${Number.isFinite(price) ? `R${price.toFixed(2)}` : "N/A"}</span>
+              <span class="admin-courier-quote-option__price">${Number.isFinite(price) ? `R${price.toFixed(2)}` : "N/A"}${shipments.length > 1 ? " total" : ""}</span>
             </label>
+            ${shipments.length > 1 ? `<p class="admin-fulfilment__muted" data-fulfilment-quote-shipments>${shipments.map((sh, i) => `Shipment ${i + 1} (parcel ${(sh.parcels || []).join(", ")}): R${Number(sh.price).toFixed(2)}`).join("; ")}</p>` : ""}
+            ${unavailable ? `<p class="admin-fulfilment__warning" data-fulfilment-quote-unavailable>${escapeHtml(unavailable)}</p>` : ""}
+            ${overFee && !unavailable ? `<p class="admin-fulfilment__warning" data-fulfilment-over-fee>Costs more than the ${formatCurrency(fee)} delivery fee the customer paid${packaging ? " (packaging included)" : ""}.</p>` : ""}
           </li>`;
         })
         .join("")}
@@ -291,10 +454,22 @@ function renderStoredQuote(f) {
   `;
 }
 
+function renderStoredQuote(f) {
+  if (!f.quote || !f.quote.options.length) return "";
+  return `
+    <p class="admin-fulfilment__muted">Quote fetched ${formatDateTime(f.quote.quotedAt)}. Prices are checked again when you approve.</p>
+    ${renderQuoteOptionList(f.quote.options, { deliveryFee: f.costs?.deliveryCharged, packagingCost: f.costs?.packagingCost })}
+  `;
+}
+
 function renderApproveStep(order, f) {
   if (isBooked(order) || isUnresolved(f) || !f.packedAt || order.paymentStatus !== "PAID") return "";
   if (order.deliveryMethod === "COURIER_LOCKER" && !f.locker) return "";
   const limit = f.courier.bookingCostLimit;
+  const parcelCount = parcelsOf(f).length || 1;
+  const groupCount = shipmentGroups(f).length || 1;
+  const covers =
+    parcelCount > 1 ? `The quote covers all ${parcelCount} parcels${groupCount > 1 ? ` as ${groupCount} separate shipments` : " in one shipment"}.` : "The quote uses the parcel saved above.";
   const approveNote = !f.canApproveDispatch
     ? `<p class="admin-fulfilment__warning">Only an admin can approve a courier booking. Ask an admin to approve this one.</p>`
     : !f.courier.bookingEnabled
@@ -303,11 +478,11 @@ function renderApproveStep(order, f) {
   return `
     <div class="admin-fulfilment__step" data-fulfilment-approve>
       <h4>2. Review the quote and approve dispatch</h4>
-      <p class="admin-fulfilment__muted">The quote uses the parcel saved above.${limit !== null ? ` Your booking cost limit is ${formatCurrency(limit)}; anything above it needs an extra confirmation.` : " No booking cost limit is set (Courier Settings)."}</p>
+      <p class="admin-fulfilment__muted">${covers}${limit !== null ? ` Your booking cost limit is ${formatCurrency(limit)} for the whole order; anything above it needs an extra confirmation.` : " No booking cost limit is set (Courier Settings)."}</p>
       <button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-quote" ${f.courier.connected ? "" : "disabled"}>${f.quote ? "Refresh quote" : "Get courier quote"}</button>
-      <div data-fulfilment-quote-results>${renderStoredQuote(f)}</div>
+      <div data-fulfilment-quote-results data-delivery-fee="${numberValue(f.costs?.deliveryCharged)}" data-packaging-cost="${numberValue(f.costs?.packagingCost)}">${renderStoredQuote(f)}</div>
       ${approveNote}
-      ${f.parcel && f.parcelMeasurementsVerified ? "" : `<p class="admin-fulfilment__warning">The parcel measurements are not verified yet, so this order can't be booked. A quote on the estimate is for guidance only.</p>`}
+      ${isVerifiedPlan(f) ? "" : `<p class="admin-fulfilment__warning">The parcel measurements are not verified yet, so this order can't be booked. A quote on the estimate is for guidance only.</p>`}
       <div class="admin-fulfilment__confirm" data-fulfilment-book-area hidden>
         <p class="admin-fulfilment__warning" data-fulfilment-book-summary></p>
         <label class="admin-fulfilment__check" data-fulfilment-over-limit hidden><input type="checkbox" name="confirmOverCostLimit" /> I accept this cost above our booking limit</label>
@@ -319,10 +494,12 @@ function renderApproveStep(order, f) {
 
 function renderReconcileStep(f) {
   if (!isUnresolved(f)) return "";
+  const unresolvedPart = (f.shipments || []).find((p) => p.status === "UNCERTAIN" || p.status === "IN_FLIGHT");
   return `
     <div class="admin-fulfilment__step admin-fulfilment__step--alert">
       <h4>Booking outcome unknown</h4>
       <p>The last booking attempt didn't give a clear answer, so a courier booking may already exist. To avoid paying twice, booking is locked.</p>
+      ${unresolvedPart ? `<p data-fulfilment-unresolved-part><strong>Shipment ${unresolvedPart.partIndex} of ${(f.shipments || []).length}</strong> (parcel ${unresolvedPart.parcels.join(", ")}) is the one to check. Shipments already booked are not affected.</p>` : ""}
       <ol class="admin-fulfilment__list">
         <li>Log in to the Courier Guy portal and search for this order number.</li>
         <li>Tell this page what you found.</li>
@@ -342,7 +519,50 @@ function renderReconcileStep(f) {
   `;
 }
 
+const SHIPMENT_STATUS = {
+  BOOKED: `<span class="admin-badge admin-badge--success">Booked</span>`,
+  FAILED: `<span class="admin-badge admin-badge--danger">Not booked</span>`,
+  UNCERTAIN: `<span class="admin-badge admin-badge--danger">Check portal</span>`,
+  IN_FLIGHT: `<span class="admin-badge admin-badge--warning">Booking</span>`,
+  PENDING: `<span class="admin-badge admin-badge--neutral">Waiting</span>`,
+};
+
+// Milestone 206.3: a split locker order lists every shipment with its own
+// tracking number, cost and waybill.
+function renderShipmentsStep(order, f) {
+  const shipments = f.shipments || [];
+  const booked = isBooked(order);
+  const total = bookedShipments(f).reduce((sum, p) => sum + (Number(p.courierCost) || 0), 0);
+  const rows = shipments
+    .map(
+      (p) => `
+      <tr data-fulfilment-shipment="${p.partIndex}">
+        <td>${p.partIndex}</td>
+        <td>${p.parcels.join(", ")}</td>
+        <td>${SHIPMENT_STATUS[p.status] || escapeHtml(p.status)}${p.error && p.status !== "BOOKED" ? `<br><span class="admin-fulfilment__muted">${escapeHtml(p.error)}</span>` : ""}</td>
+        <td>${p.trackingNumber ? escapeHtml(p.trackingNumber) : ""}${p.trackingUrl ? `<br><a href="${escapeHtml(p.trackingUrl)}" target="_blank" rel="noopener noreferrer">Track</a>` : ""}${p.parcelReferences && p.parcelReferences.length ? `<br><span class="admin-fulfilment__muted">${p.parcelReferences.map((r) => escapeHtml(r)).join(", ")}</span>` : ""}</td>
+        <td>${p.courierCost !== null && p.courierCost !== undefined ? formatCurrency(p.courierCost) : p.quotedCost !== null && p.quotedCost !== undefined ? `${formatCurrency(p.quotedCost)} quoted` : ""}</td>
+        <td>${p.status === "BOOKED" ? `<button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-waybill" data-part="${p.partIndex}" ${f.courier.connected ? "" : "disabled"}>Waybill ${p.partIndex}</button>` : ""}</td>
+      </tr>`
+    )
+    .join("");
+  return `
+    <div class="admin-fulfilment__step" data-fulfilment-shipments>
+      <h4>${booked ? "Courier booked" : "Shipments"}: ${shipments.length} separate shipments</h4>
+      <div class="admin-table-wrap">
+        <table class="admin-table">
+          <thead><tr><th>Shipment</th><th>Parcels</th><th>Status</th><th>Tracking</th><th>Cost</th><th>Waybill</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+      <div class="order-confirmation__row"><span>Booked so far</span><span>${bookedShipments(f).length} of ${shipments.length}, ${formatCurrency(total)}</span></div>
+      ${booked ? `<p class="admin-fulfilment__muted">Follow each shipment in the Courier Guy portal. Automatic status updates don't change split orders, so mark this order shipped and delivered yourself.</p>` : ""}
+    </div>
+  `;
+}
+
 function renderBookedStep(order, f) {
+  if ((f.shipments || []).length > 0) return renderShipmentsStep(order, f);
   if (!isBooked(order)) return "";
   const s = order.shipping;
   return `
@@ -350,6 +570,7 @@ function renderBookedStep(order, f) {
       <h4>Courier booked</h4>
       <div class="order-confirmation__row"><span>Service</span><span>${escapeHtml(s.courierServiceName || "The Courier Guy")}${s.courierServiceCode ? ` (${escapeHtml(s.courierServiceCode)})` : ""}</span></div>
       ${s.trackingNumber ? `<div class="order-confirmation__row"><span>Tracking number</span><span>${escapeHtml(s.trackingNumber)}</span></div>` : ""}
+      ${parcelsOf(f).length > 1 ? `<div class="order-confirmation__row"><span>Parcels</span><span>${parcelsOf(f).length} in this shipment${(f.courierParcelReferences || []).length ? ` (${f.courierParcelReferences.map((r) => escapeHtml(r)).join(", ")})` : ""}</span></div>` : ""}
       ${s.trackingUrl ? `<div class="order-confirmation__row"><span>Tracking link</span><a href="${escapeHtml(s.trackingUrl)}" target="_blank" rel="noopener noreferrer">Track shipment</a></div>` : ""}
       ${s.courierBookedAt ? `<div class="order-confirmation__row"><span>Booked</span><span>${formatDateTime(s.courierBookedAt)}</span></div>` : ""}
       ${renderLatestCourierStatus(s)}
@@ -370,6 +591,7 @@ function renderCosts(f) {
       <div class="order-confirmation__row"><span>Packaging</span><span>${money(c.packagingCost)}</span></div>
       <div class="order-confirmation__row"><span>Delivery profit or loss</span><span class="${c.profitOrLoss !== null && c.profitOrLoss < 0 ? "admin-fulfilment__loss" : ""}">${money(c.profitOrLoss)}</span></div>
       ${c.costExceedsCharge ? `<p class="admin-fulfilment__warning">Delivery costs more than the customer paid for delivery on this order.</p>` : ""}
+      ${!c.costExceedsCharge && f.quoteCheck?.exceedsDeliveryFee ? `<p class="admin-fulfilment__warning" data-fulfilment-quote-over-fee>The cheapest courier quote (${formatCurrency(f.quoteCheck.cheapestTotal)}${c.packagingCost ? " plus packaging" : ""}) is more than the ${formatCurrency(c.deliveryCharged)} delivery fee the customer paid.</p>` : ""}
     </div>
   `;
 }

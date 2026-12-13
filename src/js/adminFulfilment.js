@@ -7,6 +7,7 @@ import { ApiError } from "./apiClient.js";
 import { isUnauthenticated, redirectToAdminLogin, setPendingAdminMessage } from "./adminGuard.js";
 import { rerenderCurrentRoute } from "./router.js";
 import { escapeHtml } from "./search.js";
+import { renderQuoteOptionList } from "../components/adminFulfilmentPanel.js";
 
 function panelFor(element) {
   return element.closest("[data-fulfilment-order]");
@@ -55,26 +56,49 @@ function errorCode(error) {
   return error instanceof ApiError ? error.errors?.find?.((e) => e.field === "code")?.message : undefined;
 }
 
-function renderQuoteOptions(options) {
-  if (!options.length) return `<p class="admin-empty">No courier options came back for this parcel.</p>`;
-  return `
-    <ul class="admin-courier-quote-options">
-      ${options
-        .map((option, index) => {
-          const price = Number(option.price);
-          return `
-          <li class="admin-courier-quote-option">
-            <label class="admin-courier-quote-option__label">
-              <input type="radio" name="fulfilmentService" value="${index}" data-code="${escapeHtml(option.serviceLevelCode || "")}" data-id="${escapeHtml(option.serviceLevelId || "")}" data-name="${escapeHtml(option.serviceName)}" data-price="${Number.isFinite(price) ? price : ""}" />
-              <span class="admin-courier-quote-option__name">${escapeHtml(option.serviceName)}</span>
-              ${option.serviceLevelCode ? `<span class="admin-courier-quote-option__code">${escapeHtml(option.serviceLevelCode)}</span>` : ""}
-              <span class="admin-courier-quote-option__price">${Number.isFinite(price) ? `R${price.toFixed(2)}` : "N/A"}</span>
-            </label>
-          </li>`;
-        })
-        .join("")}
-    </ul>
-  `;
+// Milestone 206.3: the parcels of a hand-measured order. One parcel keeps
+// the original single-parcel payload; several are sent as parcels[].
+function manualParcelPayload(form, data) {
+  const count = Number(data.get("parcelCount") || 1);
+  if (!Number.isInteger(count) || count <= 1) {
+    return { weightKg: data.get("weightKg"), lengthCm: data.get("lengthCm"), widthCm: data.get("widthCm"), heightCm: data.get("heightCm") };
+  }
+  const parcels = [{ weightKg: data.get("weightKg"), lengthCm: data.get("lengthCm"), widthCm: data.get("widthCm"), heightCm: data.get("heightCm") }];
+  for (let n = 2; n <= count; n += 1) {
+    parcels.push({
+      weightKg: data.get(`p${n}_weightKg`),
+      lengthCm: data.get(`p${n}_lengthCm`),
+      widthCm: data.get(`p${n}_widthCm`),
+      heightCm: data.get(`p${n}_heightCm`),
+    });
+  }
+  return { parcels };
+}
+
+// Reads the allocation table and checks every item is placed exactly
+// once. The server checks again; this only gives a quicker message.
+function readAllocation(form) {
+  const entries = [];
+  const problems = [];
+  form.querySelectorAll("[data-allocation-item]").forEach((row) => {
+    const key = row.dataset.allocationItem;
+    const quantity = Number(row.dataset.allocationQuantity);
+    let placed = 0;
+    row.querySelectorAll("[data-allocation-parcel]").forEach((input) => {
+      const raw = String(input.value || "").trim();
+      if (raw === "") return;
+      const value = Number(raw);
+      if (!Number.isInteger(value) || value < 0) {
+        problems.push(`${row.dataset.allocationLabel}: use whole numbers.`);
+        return;
+      }
+      if (value === 0) return;
+      placed += value;
+      entries.push({ key, parcel: Number(input.dataset.allocationParcel), quantity: value });
+    });
+    if (placed !== quantity) problems.push(`${row.dataset.allocationLabel}: ${placed} of ${quantity} placed.`);
+  });
+  return { entries, problems };
 }
 
 function renderLockerResults(lockers) {
@@ -98,6 +122,20 @@ function showFormError(form, selector, error) {
     banner.textContent = error instanceof ApiError && error.message ? error.message : "Something went wrong. Please try again shortly.";
     banner.hidden = false;
   }
+}
+
+// "CODE: kg" per line, e.g. "ECO: 2". The server validates the codes and
+// weights; a line that can't be read is sent as-is so its error shows.
+function parseServiceLimitLines(text) {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => {
+      const match = line.match(/^([^:=\s]+)\s*[:=]?\s*([\d.,]+)\s*(kg)?$/i);
+      if (!match) return { code: line, maxWeightKg: null };
+      return { code: match[1].toUpperCase(), maxWeightKg: Number(match[2].replace(",", ".")) };
+    });
 }
 
 async function submitSettingsForm(form, selector, work) {
@@ -126,6 +164,8 @@ function setupCourierSettingsForms() {
           bookingCostLimit: data.get("bookingCostLimit") || null,
           trackingEmailsEnabled: data.get("trackingEmailsEnabled") === "on",
           staffMayApproveDispatch: data.get("staffMayApproveDispatch") === "on",
+          ...(form.querySelector('[name="lockerParcelsPerShipment"]') ? { lockerParcelsPerShipment: data.get("lockerParcelsPerShipment") || 1 } : {}),
+          ...(form.querySelector('[name="serviceParcelLimits"]') ? { serviceParcelLimits: parseServiceLimitLines(String(data.get("serviceParcelLimits") || "")) } : {}),
         });
         done("Booking rules saved.");
       });
@@ -142,6 +182,7 @@ function setupCourierSettingsForms() {
         shippingWeightVerified: data.get("shippingWeightVerified") === "on",
         shippingDimensionsVerified: data.get("shippingDimensionsVerified") === "on",
         defaultPackagingProfileId: data.get("defaultPackagingProfileId") || null,
+        ...(form.querySelector('[name="shippingWeightBelowScaleResolution"]') ? { shippingWeightBelowScaleResolution: data.get("shippingWeightBelowScaleResolution") === "on" } : {}),
       };
       submitSettingsForm(form, "[data-admin-measurement-banner]", async () => {
         await api.updateProductMeasurements(form.dataset.kind, form.dataset.id, payload);
@@ -166,6 +207,7 @@ function setupCourierSettingsForms() {
         innerWidthCm: data.get("innerWidthCm") || null,
         innerHeightCm: data.get("innerHeightCm") || null,
         maxContentsWeightKg: data.get("maxContentsWeightKg") || null,
+        maxPackedWeightKg: data.get("maxPackedWeightKg") || null,
         isVerified: data.get("isVerified") === "on",
         isActive: data.get("isActive") === "on",
       };
@@ -191,6 +233,19 @@ export function setupAdminFulfilment() {
       form?.querySelectorAll("[data-packaging-flexible-only]").forEach((el) => (el.hidden = !flexible));
       return;
     }
+    const countSelect = event.target.closest("[data-fulfilment-parcel-count]");
+    if (countSelect) {
+      // Show the measurement fields for the chosen number of parcels.
+      const form = countSelect.closest("form");
+      const count = Number(countSelect.value) || 1;
+      form?.querySelectorAll("[data-fulfilment-manual-parcel]").forEach((group) => {
+        const n = Number(group.dataset.fulfilmentManualParcel);
+        if (n > 1) group.hidden = n > count;
+      });
+      const heading = form?.querySelector("[data-fulfilment-parcel-heading]");
+      if (heading) heading.hidden = count <= 1;
+      return;
+    }
     const select = event.target.closest("[data-packaging-profile]");
     if (select) {
       const option = select.selectedOptions[0];
@@ -211,7 +266,9 @@ export function setupAdminFulfilment() {
       const summary = panel?.querySelector("[data-fulfilment-book-summary]");
       if (!area || !summary) return;
       const price = Number(event.target.dataset.price);
-      summary.textContent = `This creates a real Courier Guy booking (${event.target.dataset.name}${Number.isFinite(price) ? `, about R${price.toFixed(2)}` : ""}) that Seasonedz Group pays for. Check the parcel and address first.`;
+      const shipments = Number(event.target.dataset.shipments) || 1;
+      const what = shipments > 1 ? `${shipments} real Courier Guy bookings, one per shipment` : "a real Courier Guy booking";
+      summary.textContent = `This creates ${what} (${event.target.dataset.name}${Number.isFinite(price) ? `, about R${price.toFixed(2)}${shipments > 1 ? " in total" : ""}` : ""}) that Seasonedz Group pays for. Check the parcels and address first.`;
       area.hidden = false;
     }
   });
@@ -227,15 +284,31 @@ export function setupAdminFulfilment() {
       const data = new FormData(form);
       const payload = {
         packagingProfileId: data.get("packagingProfileId") || undefined,
-        weightKg: data.get("weightKg"),
-        lengthCm: data.get("lengthCm"),
-        widthCm: data.get("widthCm"),
-        heightCm: data.get("heightCm"),
+        ...manualParcelPayload(form, data),
         confirmPacked: data.get("confirmPacked") === "on",
       };
       run(form.querySelector('button[type="submit"]'), panel, async () => {
         const response = await api.recordParcel(orderNumber, payload);
         done(response.message || "Parcel details saved.");
+      });
+      return;
+    }
+
+    if (form.matches("[data-fulfilment-allocation-form]")) {
+      event.preventDefault();
+      const { entries, problems } = readAllocation(form);
+      const errorBox = form.querySelector("[data-fulfilment-allocation-error]");
+      if (problems.length) {
+        if (errorBox) {
+          errorBox.textContent = `Every item must be in exactly one parcel. ${problems.join(" ")}`;
+          errorBox.hidden = false;
+        }
+        return;
+      }
+      if (errorBox) errorBox.hidden = true;
+      run(form.querySelector('button[type="submit"]'), panel, async () => {
+        const response = await api.saveParcelAllocation(orderNumber, entries);
+        done(response.message || "Parcels saved.");
       });
       return;
     }
@@ -324,7 +397,12 @@ export function setupAdminFulfilment() {
       if (area) area.hidden = true;
       run(button, panel, async () => {
         const response = await api.getCourierQuote(orderNumber);
-        if (results) results.innerHTML = renderQuoteOptions(response.data.options || []);
+        if (results) {
+          results.innerHTML = renderQuoteOptionList(response.data.options || [], {
+            deliveryFee: results.dataset.deliveryFee,
+            packagingCost: results.dataset.packagingCost,
+          });
+        }
       });
       return;
     }
@@ -354,8 +432,16 @@ export function setupAdminFulfilment() {
 
     if (action === "fulfilment-waybill") {
       run(button, panel, async () => {
-        const waybill = await api.openWaybill(orderNumber);
+        const waybill = await api.openWaybill(orderNumber, button.dataset.part || undefined);
         if (waybill.url) window.open(waybill.url, "_blank", "noopener");
+      });
+      return;
+    }
+
+    if (action === "fulfilment-allocation-reset") {
+      run(button, panel, async () => {
+        const response = await api.resetParcelAllocation(orderNumber);
+        done(response.message || "Back to the automatic parcel plan.");
       });
       return;
     }

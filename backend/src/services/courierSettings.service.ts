@@ -17,11 +17,24 @@ export class CourierSettingsError extends Error {
 
 export const COURIER_SETTINGS_ID = "default";
 
+// Milestone 206.3: a Courier Guy service may carry less per parcel than
+// the packaging allows. Quotes mark such services unavailable and booking
+// refuses them.
+export interface ServiceParcelLimit {
+  code: string;
+  maxWeightKg: number;
+}
+
 export interface CourierSettingsOutput {
   defaultPackagingProfileId: string | null;
   bookingCostLimit: number | null;
   trackingEmailsEnabled: boolean;
   staffMayApproveDispatch: boolean;
+  // How many parcels one locker shipment may carry. 1 until Courier Guy
+  // confirms more, so a several-parcel locker order becomes several
+  // shipments, each with its own cost and tracking number.
+  lockerParcelsPerShipment: number;
+  serviceParcelLimits: ServiceParcelLimit[];
   updatedAt: Date | null;
 }
 
@@ -30,8 +43,24 @@ const DEFAULT_SETTINGS: CourierSettingsOutput = {
   bookingCostLimit: null,
   trackingEmailsEnabled: true,
   staffMayApproveDispatch: false,
+  lockerParcelsPerShipment: 1,
+  serviceParcelLimits: [],
   updatedAt: null,
 };
+
+// Reads the stored list defensively: anything malformed is dropped.
+export function readServiceParcelLimits(raw: unknown): ServiceParcelLimit[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ServiceParcelLimit[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const code = (entry as Record<string, unknown>).code;
+    const max = Number((entry as Record<string, unknown>).maxWeightKg);
+    if (typeof code !== "string" || !code.trim() || !Number.isFinite(max) || max <= 0) continue;
+    out.push({ code: code.trim().toUpperCase(), maxWeightKg: max });
+  }
+  return out;
+}
 
 // Reads never create a row: until an admin saves, the safe defaults above
 // apply (no cost limit means every booking needs an explicit approval
@@ -44,6 +73,8 @@ export async function getCourierSettings(): Promise<CourierSettingsOutput> {
     bookingCostLimit: row.bookingCostLimit ? row.bookingCostLimit.toNumber() : null,
     trackingEmailsEnabled: row.trackingEmailsEnabled,
     staffMayApproveDispatch: row.staffMayApproveDispatch,
+    lockerParcelsPerShipment: row.lockerParcelsPerShipment >= 1 ? row.lockerParcelsPerShipment : 1,
+    serviceParcelLimits: readServiceParcelLimits(row.serviceParcelLimits),
     updatedAt: row.updatedAt,
   };
 }
@@ -53,6 +84,39 @@ export interface CourierSettingsInput {
   bookingCostLimit?: unknown;
   trackingEmailsEnabled?: unknown;
   staffMayApproveDispatch?: unknown;
+  lockerParcelsPerShipment?: unknown;
+  serviceParcelLimits?: unknown;
+}
+
+function parseLockerParcelsPerShipment(raw: unknown): { lockerParcelsPerShipment?: number } {
+  if (raw === undefined) return {};
+  const value = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isInteger(value) || value < 1 || value > 20) {
+    throw new CourierSettingsError("Parcels per locker shipment must be a whole number from 1 to 20.");
+  }
+  return { lockerParcelsPerShipment: value };
+}
+
+// A list of { code, maxWeightKg }: one row per Courier Guy service code.
+export function parseServiceParcelLimits(raw: unknown): { serviceParcelLimits?: Prisma.InputJsonValue } {
+  if (raw === undefined) return {};
+  if (raw === null || raw === "") return { serviceParcelLimits: [] };
+  if (!Array.isArray(raw) || raw.length > 30) throw new CourierSettingsError("Service limits must be a list of at most 30 services.");
+  const seen = new Set<string>();
+  const out: ServiceParcelLimit[] = [];
+  for (const entry of raw) {
+    const row = (entry ?? {}) as Record<string, unknown>;
+    const code = typeof row.code === "string" ? row.code.trim().toUpperCase() : "";
+    if (!/^[A-Z0-9_-]{1,40}$/.test(code)) throw new CourierSettingsError("Each service limit needs a Courier Guy service code (letters, numbers, - or _).");
+    if (seen.has(code)) throw new CourierSettingsError(`Service ${code} is listed twice.`);
+    const max = typeof row.maxWeightKg === "number" ? row.maxWeightKg : Number(row.maxWeightKg);
+    if (!Number.isFinite(max) || max < 0.1 || max > PARCEL_LIMITS.maxWeightKg) {
+      throw new CourierSettingsError(`The weight limit for ${code} must be between 0.1 and ${PARCEL_LIMITS.maxWeightKg} kg.`);
+    }
+    seen.add(code);
+    out.push({ code, maxWeightKg: Math.round(max * 1000) / 1000 });
+  }
+  return { serviceParcelLimits: out as unknown as Prisma.InputJsonValue };
 }
 
 function parseOptionalMoney(raw: unknown, label: string): Prisma.Decimal | null {
@@ -84,6 +148,8 @@ export async function updateCourierSettings(input: CourierSettingsInput, adminUs
     trackingEmailsEnabled: parseBoolean(input.trackingEmailsEnabled, "Tracking emails"),
     staffMayApproveDispatch: parseBoolean(input.staffMayApproveDispatch, "Staff dispatch approval"),
     ...(await parseStoreDefault(input.defaultPackagingProfileId)),
+    ...parseLockerParcelsPerShipment(input.lockerParcelsPerShipment),
+    ...parseServiceParcelLimits(input.serviceParcelLimits),
     updatedByAdminUserId: adminUserId,
   };
   await prisma.courierSettings.upsert({
@@ -121,6 +187,8 @@ export interface PackagingProfileOutput {
   innerWidthCm: number | null;
   innerHeightCm: number | null;
   maxContentsWeightKg: number | null;
+  // Most one packed parcel (contents and packaging) may weigh.
+  maxPackedWeightKg: number | null;
 }
 
 function toProfileOutput(row: {
@@ -139,6 +207,7 @@ function toProfileOutput(row: {
   innerWidthCm: Prisma.Decimal | null;
   innerHeightCm: Prisma.Decimal | null;
   maxContentsWeightKg: Prisma.Decimal | null;
+  maxPackedWeightKg?: Prisma.Decimal | null;
 }): PackagingProfileOutput {
   return {
     id: row.id,
@@ -156,6 +225,7 @@ function toProfileOutput(row: {
     innerWidthCm: row.innerWidthCm ? row.innerWidthCm.toNumber() : null,
     innerHeightCm: row.innerHeightCm ? row.innerHeightCm.toNumber() : null,
     maxContentsWeightKg: row.maxContentsWeightKg ? row.maxContentsWeightKg.toNumber() : null,
+    maxPackedWeightKg: row.maxPackedWeightKg ? row.maxPackedWeightKg.toNumber() : null,
   };
 }
 
@@ -254,6 +324,7 @@ function parseCapacity(input: Record<string, unknown>, packagingType: string = "
     innerWidthCm: flexible ? null : inner[1],
     innerHeightCm: flexible ? null : inner[2],
     maxContentsWeightKg: read("maxContentsWeightKg", "Maximum contents weight (kg)", 0.01, 50),
+    maxPackedWeightKg: read("maxPackedWeightKg", "Maximum packed weight (kg)", 0.05, 50),
     isVerified: input.isVerified === true,
   };
 }
@@ -319,6 +390,8 @@ export type CourierEventType =
   | "QUOTE_SKIPPED"
   | "PACKAGING_ASSIGNED"
   | "PACKAGING_NEEDS_STAFF"
+  | "PARCELS_ALLOCATED"
+  | "BOOKING_PARTIAL"
   | "BOOKING_APPROVED"
   | "BOOKED"
   | "BOOKING_FAILED"

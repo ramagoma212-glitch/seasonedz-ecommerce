@@ -311,3 +311,81 @@ test("a malformed locker is rejected, and lockers are ignored for other methods"
   assert.equal(collection.isValid, true);
   assert.equal(collection.value?.lockerPickupPoint, null);
 });
+
+// --- Milestone 206.3: several parcels ------------------------------------------------------
+
+test("staff can enter several measured parcels; the plan holds them all and single columns stay empty", async () => {
+  const db = fakeDb(order());
+  stub(prisma.courierShipmentPart, "deleteMany", async () => {
+    throw new Error("no shipment rows exist, so none may be deleted");
+  });
+  const result = await recordParcelAndPacking(
+    "SG-2026-TEST",
+    { parcels: [{ weightKg: 1.2, lengthCm: 35, widthCm: 25, heightCm: 5 }, { weightKg: "0.4", lengthCm: 35, widthCm: 25, heightCm: 2 }], confirmPacked: true },
+    STAFF
+  );
+  assert.equal(result.parcels?.length, 2);
+  const u = db.shippingUpdates[0]!;
+  const plan = u.parcelPlan as { source: string; parcels: { weightKg: number; verified: boolean }[] };
+  assert.equal(plan.source, "MANUAL");
+  assert.deepEqual(plan.parcels.map((p) => [p.weightKg, p.verified]), [[1.2, true], [0.4, true]]);
+  assert.equal(u.parcelWeightKg, null);
+  assert.equal(u.parcelSource, "MANUAL");
+  assert.equal(u.parcelMeasurementsVerified, true);
+  assert.deepEqual(db.events, ["PARCEL_RECORDED", "PACKED"]);
+});
+
+test("every measured parcel needs all four values; the faulty parcel is named", async () => {
+  fakeDb(order());
+  await assert.rejects(
+    recordParcelAndPacking("SG-2026-TEST", { parcels: [{ weightKg: 1, lengthCm: 35, widthCm: 25, heightCm: 5 }, { weightKg: 1, lengthCm: 35, widthCm: 25 }] }, STAFF),
+    (e: unknown) => e instanceof FulfilmentError && /^Parcel 2: Height \(cm\) is required/.test(e.message)
+  );
+  await assert.rejects(recordParcelAndPacking("SG-2026-TEST", { parcels: [] }, STAFF), FulfilmentError);
+});
+
+test("one-click packing works for an automatic several-flyer plan", async () => {
+  const plan = {
+    version: 1,
+    source: "AUTO_STANDARD",
+    parcels: [1, 2].map((index) => ({ index, weightKg: 0.5, lengthCm: 35, widthCm: 25, heightCm: 3, contents: [{ key: "a", label: "Book", quantity: 3 }], verified: true, issues: [] })),
+  };
+  const db = fakeDb(order({}, { parcelSource: "AUTO_STANDARD", parcelPlan: plan, parcelMeasurementsVerified: true }));
+  const result = await recordParcelAndPacking("SG-2026-TEST", { confirmPacked: true }, STAFF);
+  assert.equal(result.packed, true);
+  assert.ok(db.shippingUpdates[0]!.packedAt instanceof Date);
+  assert.deepEqual(db.events, ["PACKED"]);
+});
+
+test("parcels can't change once a shipment of a split order is booked", async () => {
+  fakeDb(order({ courierShipmentParts: [{ id: "p1", partIndex: 1, status: "BOOKED" }] }));
+  await assert.rejects(
+    recordParcelAndPacking("SG-2026-TEST", { weightKg: 1, lengthCm: 35, widthCm: 25, heightCm: 5 }, STAFF),
+    (e: unknown) => e instanceof FulfilmentError && e.statusCode === 409
+  );
+});
+
+test("reconciling one shipment of a split order: NOT_CREATED allows a retry, CREATED completes the order", async () => {
+  const parts = [
+    { id: "p1", partIndex: 1, status: "BOOKED", trackingNumber: "L901", courierCost: new Prisma.Decimal(95), serviceLevelCode: "ECO", serviceName: "Economy" },
+    { id: "p2", partIndex: 2, status: "UNCERTAIN", trackingNumber: null as string | null, courierCost: null as Prisma.Decimal | null, serviceLevelCode: "ECO", serviceName: "Economy" },
+  ];
+  const row = order({ deliveryMethod: "COURIER_LOCKER", courierShipmentParts: parts }, { bookingOutcomeUncertain: true });
+  const db = fakeDb(row);
+  stub(prisma.courierShipmentPart, "update", async ({ where, data }: { where: { id: string }; data: Record<string, unknown> }) => Object.assign(parts.find((p) => p.id === where.id)!, data));
+  stub(prisma.courierShipmentPart, "findMany", async () => parts);
+  stub(prisma.shipping, "findUniqueOrThrow", async () => ({ status: "READY", courierBookedAt: new Date() }));
+
+  await reconcileUncertainBooking("SG-2026-TEST", { outcome: "NOT_CREATED" }, ADMIN);
+  assert.equal(parts[1]!.status, "FAILED");
+  assert.equal(db.shippingUpdates.at(-1)!.bookingOutcomeUncertain, false);
+
+  parts[1]!.status = "UNCERTAIN";
+  await reconcileUncertainBooking("SG-2026-TEST", { outcome: "CREATED", trackingNumber: "L902", courierCost: "96" }, ADMIN);
+  assert.equal(parts[1]!.status, "BOOKED");
+  assert.equal(parts[1]!.trackingNumber, "L902");
+  // finalize ran: the order-level claim moved courierBookedAt.
+  const finalizeCall = (prisma.shipping.updateMany as unknown as { mock: { calls: { arguments: { data: Record<string, unknown> }[] }[] } }).mock.calls.at(-1)!;
+  assert.equal(String(finalizeCall.arguments[0]!.data.courierCost), "191");
+  assert.ok(finalizeCall.arguments[0]!.data.courierBookedAt instanceof Date);
+});

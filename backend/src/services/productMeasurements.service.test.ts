@@ -73,3 +73,24 @@ test("measurement input: verified needs a value; book size without thickness can
   assert.equal(ok.shippingHeightCm, null);
   assert.equal(ok.shippingDimensionsVerified, false);
 });
+
+// --- Milestone 206.3: "the scale read 0.00" --------------------------------------------
+
+test("scale read 0.00: the weight stays unknown (never zero) and can't be verified", () => {
+  const out = parseMeasurementInput({ shippingWeightBelowScaleResolution: true });
+  assert.equal(out.shippingWeightGrams, null);
+  assert.equal(out.shippingWeightVerified, false);
+  assert.equal(out.shippingWeightBelowScaleResolution, true);
+  assert.throws(() => parseMeasurementInput({ shippingWeightBelowScaleResolution: true, shippingWeightGrams: 1 }), ProductMeasurementError);
+  assert.throws(() => parseMeasurementInput({ shippingWeightGrams: 0 }), ProductMeasurementError);
+  // Entering a real weight later clears the flag; leaving the field out keeps it.
+  assert.equal(parseMeasurementInput({ shippingWeightGrams: 45 }).shippingWeightBelowScaleResolution, false);
+  assert.equal("shippingWeightBelowScaleResolution" in parseMeasurementInput({}), false);
+});
+
+test("scale read 0.00: the contents estimate marks the item as below the scale, still missing", () => {
+  const estimate = computeContentsEstimate([{ quantity: 1, unit: { label: "Crayons", weightGrams: null, weightVerified: false, weightBelowScaleResolution: true } }]);
+  assert.equal(estimate.lines[0]!.status, "missing");
+  assert.equal(estimate.lines[0]!.belowScaleResolution, true);
+  assert.equal(estimate.contentsWeightGrams, null);
+});

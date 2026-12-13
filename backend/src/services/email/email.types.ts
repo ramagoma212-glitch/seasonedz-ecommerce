@@ -156,6 +156,8 @@ export interface ShipmentDispatchedEmailData {
   trackingUrl: string | null;
   deliveryMethod: string;
   lockerName: string | null;
+  // Milestone 206.3: more than 1 when the order travels as separate shipments.
+  shipmentCount?: number;
 }
 
 export interface CollectionReadyEmailData {

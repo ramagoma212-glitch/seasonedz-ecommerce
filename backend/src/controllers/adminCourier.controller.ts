@@ -16,6 +16,7 @@ import {
 } from "../services/courierGuy.service.js";
 import {
   FulfilmentError,
+  allocateParcels,
   getCourierCostReport,
   getCourierIntegrationStatus,
   markReadyForCollection,
@@ -174,13 +175,15 @@ export const adminLockerSearchHandler = handler(async (req, res) => {
 export const courierWaybillHandler = handler(async (req, res, actor) => {
   const orderNumber = orderNumberFrom(req, res);
   if (!orderNumber) return;
-  const waybill = await getCourierWaybill(orderNumber, actor);
+  // Milestone 206.3: ?part=2 opens the waybill of shipment 2 of a split order.
+  const part = typeof req.query.part === "string" && /^\d{1,2}$/.test(req.query.part) ? req.query.part : undefined;
+  const waybill = await getCourierWaybill(orderNumber, actor, part);
   if (waybill.kind === "url") {
     sendSuccess(res, { message: "Waybill link retrieved", data: { url: waybill.url } });
     return;
   }
   res.setHeader("Content-Type", "application/pdf");
-  res.setHeader("Content-Disposition", `inline; filename="waybill-${orderNumber}.pdf"`);
+  res.setHeader("Content-Disposition", `inline; filename="waybill-${orderNumber}${part ? `-shipment-${part}` : ""}.pdf"`);
   res.setHeader("Cache-Control", "no-store");
   res.send(waybill.data);
 });
@@ -256,6 +259,16 @@ export const updateVariantMeasurementsHandler = handler(async (req, res, actor) 
   const measurements = await updateVariantMeasurements(id, body(req));
   refreshOpenOrdersInBackground();
   sendSuccess(res, { message: "Variant measurements saved.", data: { measurements } });
+});
+
+// Milestone 206.3: staff choose which items go in which parcel, or go
+// back to the automatic plan ({ reset: true }). Never books anything.
+export const parcelAllocationHandler = handler(async (req, res, actor) => {
+  const orderNumber = orderNumberFrom(req, res);
+  if (!orderNumber) return;
+  const input = body(req);
+  const result = await allocateParcels(orderNumber, { allocation: input.allocation, reset: input.reset }, actor);
+  sendSuccess(res, { message: result.reset ? "Back on the automatic parcel plan." : "Parcels saved.", data: result });
 });
 
 export const recalculatePackagingHandler = handler(async (req, res, actor) => {

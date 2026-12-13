@@ -93,8 +93,18 @@ function renderSettingsForm(settings, profiles) {
         <div class="form-field">
           <label class="form-field__label" for="courierCostLimit">Booking cost limit (R) <span class="form-field__optional">(optional)</span></label>
           <input type="number" id="courierCostLimit" name="bookingCostLimit" class="form-field__input" min="1" max="10000" step="0.01" inputmode="decimal" value="${settings.bookingCostLimit ?? ""}" />
-          <p class="admin-product-form__hint">A booking quoted above this needs an extra confirmation. Automatic booking never runs without a limit and never goes over it.</p>
+          <p class="admin-product-form__hint">A booking quoted above this needs an extra confirmation. Automatic booking never runs without a limit and never goes over it. For orders with several parcels the limit applies to the whole order.</p>
         </div>
+        <div class="form-field">
+          <label class="form-field__label" for="courierLockerParcels">Parcels per locker shipment</label>
+          <input type="number" id="courierLockerParcels" name="lockerParcelsPerShipment" class="form-field__input" min="1" max="20" step="1" inputmode="numeric" value="${settings.lockerParcelsPerShipment ?? 1}" />
+          <p class="admin-product-form__hint">Keep this at 1 until Courier Guy confirms one locker booking can hold more parcels. Locker orders with more parcels are sent as separate shipments, each with its own cost and tracking number.</p>
+        </div>
+      </div>
+      <div class="form-field">
+        <label class="form-field__label" for="courierServiceLimits">Service weight limits per parcel <span class="form-field__optional">(optional)</span></label>
+        <textarea id="courierServiceLimits" name="serviceParcelLimits" class="form-field__input" rows="3" placeholder="ECO: 2">${escapeHtml((settings.serviceParcelLimits || []).map((l) => `${l.code}: ${l.maxWeightKg}`).join("\n"))}</textarea>
+        <p class="admin-product-form__hint">One Courier Guy service code per line with its heaviest allowed parcel in kg, for example "LOX: 2". A service is shown but can't be booked when any parcel is heavier. Leave empty when no stricter limits apply.</p>
       </div>
       <label class="admin-fulfilment__check"><input type="checkbox" name="trackingEmailsEnabled" ${settings.trackingEmailsEnabled ? "checked" : ""} /> Email customers their tracking number when a courier is booked</label>
       <label class="admin-fulfilment__check"><input type="checkbox" name="staffMayApproveDispatch" ${settings.staffMayApproveDispatch ? "checked" : ""} /> Allow staff (not only admins) to approve courier bookings</label>
@@ -130,12 +140,13 @@ function renderProfileRow(profile) {
         <div class="form-field"><label class="form-field__label">Packaging cost (R) <span class="form-field__optional">(optional)</span></label><input type="number" name="packagingCost" class="form-field__input" min="0" max="1000" step="0.01" inputmode="decimal" value="${profile?.packagingCost ?? ""}" /></div>
       </div>
       <p class="admin-product-form__hint" data-packaging-flexible-only ${flexible ? "" : "hidden"}>A bag's packed height is worked out from the items inside (their stacked thickness plus the allowance). An item fits when its length plus the stack thickness fits the bag's length, and its width plus the stack thickness fits the bag's width. Measure the usable flat size, without the seal flap.</p>
-      <p class="admin-product-form__hint">${flexible ? "Optional limit on how heavy the contents may be:" : "For orders with several items, also give the inside size and the most it can safely hold:"}</p>
+      <p class="admin-product-form__hint">${flexible ? "How heavy one bag may get. Orders that are heavier go into more bags automatically:" : "For orders with several items, also give the inside size and the most it can safely hold:"}</p>
       <div class="admin-packaging-profile__fields">
         <div class="form-field" data-packaging-rigid-only ${flexible ? "hidden" : ""}><label class="form-field__label">Inside length (cm)</label><input type="number" name="innerLengthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerLengthCm ?? ""}" /></div>
         <div class="form-field" data-packaging-rigid-only ${flexible ? "hidden" : ""}><label class="form-field__label">Inside width (cm)</label><input type="number" name="innerWidthCm" class="form-field__input" min="1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerWidthCm ?? ""}" /></div>
         <div class="form-field" data-packaging-rigid-only ${flexible ? "hidden" : ""}><label class="form-field__label">Inside height (cm)</label><input type="number" name="innerHeightCm" class="form-field__input" min="0.1" max="200" step="0.1" inputmode="decimal" value="${profile?.innerHeightCm ?? ""}" /></div>
         <div class="form-field"><label class="form-field__label">Max contents weight (kg)</label><input type="number" name="maxContentsWeightKg" class="form-field__input" min="0.01" max="50" step="0.01" inputmode="decimal" value="${profile?.maxContentsWeightKg ?? ""}" /></div>
+        <div class="form-field"><label class="form-field__label">Max packed weight (kg) <span class="form-field__optional">(products + packaging)</span></label><input type="number" name="maxPackedWeightKg" class="form-field__input" min="0.05" max="50" step="0.01" inputmode="decimal" value="${profile?.maxPackedWeightKg ?? ""}" /></div>
       </div>
       <label class="admin-fulfilment__check"><input type="checkbox" name="isVerified" ${profile?.isVerified ? "checked" : ""} /> Verified: I weighed the empty packaging and measured the real thing. Until then its parcels are estimates and can't be booked.</label>
       <label class="admin-fulfilment__check"><input type="checkbox" name="isActive" ${profile === null || profile.isActive ? "checked" : ""} /> Active</label>

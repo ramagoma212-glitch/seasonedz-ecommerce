@@ -49,6 +49,7 @@ import {
   updatePackagingProfileHandler,
   listProductMeasurementsHandler,
   recalculatePackagingHandler,
+  parcelAllocationHandler,
   updateProductMeasurementsHandler,
   updateVariantMeasurementsHandler,
 } from "../controllers/adminCourier.controller.js";
@@ -118,6 +119,7 @@ router.post("/orders/:orderNumber/courier/book", bookCourierShipmentHandler);
 // Milestone 206: fulfilment workflow around the courier integration.
 router.post("/orders/:orderNumber/fulfilment/parcel", recordParcelHandler);
 router.post("/orders/:orderNumber/fulfilment/auto-packaging", recalculatePackagingHandler);
+router.post("/orders/:orderNumber/fulfilment/parcel-allocation", parcelAllocationHandler);
 router.post("/orders/:orderNumber/fulfilment/ready-for-collection", markReadyForCollectionHandler);
 router.post("/orders/:orderNumber/courier/reconcile", reconcileBookingHandler);
 router.post("/orders/:orderNumber/courier/locker", setOrderLockerHandler);

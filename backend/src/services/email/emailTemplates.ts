@@ -654,10 +654,10 @@ Seasonedz Group`;
 // Milestone 206: tracking details for courier emails. The Courier Guy
 // link is only shown when the booking returned one; our own Track Order
 // page always works with the order number.
-function trackingLines(orderNumber: string, trackingNumber: string | null | undefined, trackingUrl: string | null | undefined): string {
+function trackingLines(orderNumber: string, trackingNumber: string | null | undefined, trackingUrl: string | null | undefined, several = false): string {
   if (!trackingNumber) return "";
   const courierLink = trackingUrl ? `\nTrack with The Courier Guy: ${trackingUrl}` : "";
-  return `\n\nTracking number: ${trackingNumber}${courierLink}\nTrack on our site: ${SITE_TRACK_ORDER_URL}?order=${encodeURIComponent(orderNumber)}`;
+  return `\n\n${several ? "Tracking numbers" : "Tracking number"}: ${trackingNumber}${courierLink}\nTrack on our site: ${SITE_TRACK_ORDER_URL}?order=${encodeURIComponent(orderNumber)}`;
 }
 
 const SITE_TRACK_ORDER_URL = "https://www.seasonedzgroup.co.za/track-order";
@@ -668,9 +668,11 @@ export function renderShipmentDispatchedEmail(data: ShipmentDispatchedEmailData)
     data.deliveryMethod === "COURIER_LOCKER"
       ? `It will be delivered to the Courier Guy locker you chose${data.lockerName ? `: ${data.lockerName}` : ""}. You'll get a message from The Courier Guy with your collection code when it arrives.`
       : "It will be delivered to the address you gave at checkout.";
+  // Milestone 206.3: a large locker order may travel as separate shipments.
+  const shipments = data.shipmentCount && data.shipmentCount > 1 ? ` Your order travels as ${data.shipmentCount} separate parcels, each with its own tracking number${data.deliveryMethod === "COURIER_LOCKER" ? " and collection code" : ""}.` : "";
   const body = `Hi ${data.customerFirstName},
 
-Good news: your Seasonedz Group order ${data.orderNumber} is packed and booked with ${data.courierName}. ${destination}${trackingLines(data.orderNumber, data.trackingNumber, data.trackingUrl)}
+Good news: your Seasonedz Group order ${data.orderNumber} is packed and booked with ${data.courierName}. ${destination}${shipments}${trackingLines(data.orderNumber, data.trackingNumber, data.trackingUrl, Boolean(shipments))}
 
 ${CONTACT_LINE}
 

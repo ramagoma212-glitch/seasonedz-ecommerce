@@ -19,6 +19,9 @@ function value(v) {
 }
 
 function flag(row) {
+  // Milestone 206.3: a 0.00 reading is below the scale's resolution, not a
+  // weight of zero. Still blocks booking until weighed more precisely.
+  if (row.shippingWeightGrams === null && row.shippingWeightBelowScaleResolution) return `<span class="admin-badge admin-badge--warning">Too light for the scale (read 0.00)</span>`;
   if (row.shippingWeightGrams === null) return `<span class="admin-badge admin-badge--danger">Weight not measured</span>`;
   if (!row.shippingWeightVerified) return `<span class="admin-badge admin-badge--neutral">Weight not verified</span>`;
   return `<span class="admin-badge admin-badge--success">Weight verified</span>`;
@@ -76,6 +79,7 @@ function renderForm(kind, id, label, row, inheritFromProductId) {
       </div>
       ${renderPackagingSelect(row, packagingProfilesForPage, inheritFromProductId)}
       <label class="admin-fulfilment__check"><input type="checkbox" name="shippingWeightVerified" ${row.shippingWeightVerified ? "checked" : ""} /> Weight measured on a scale</label>
+      <label class="admin-fulfilment__check"><input type="checkbox" name="shippingWeightBelowScaleResolution" ${row.shippingWeightBelowScaleResolution ? "checked" : ""} /> The scale read 0.00 (too light to weigh). Leave the weight empty; orders with this item stay blocked from booking until it is weighed on a more precise scale.</label>
       <label class="admin-fulfilment__check"><input type="checkbox" name="shippingDimensionsVerified" ${row.shippingDimensionsVerified ? "checked" : ""} /> Length, width and height measured</label>
       <div class="form-banner form-banner--error" data-admin-measurement-banner hidden></div>
       <button type="submit" class="btn btn--secondary btn--sm">Save</button>
