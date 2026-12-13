@@ -2009,10 +2009,16 @@ function formatLockerAddress(raw: unknown): string {
   if (typeof raw === "string") return cleanText(raw, 200) ?? "";
   if (raw && typeof raw === "object") {
     const a = raw as Record<string, unknown>;
-    return ["street_address", "local_area", "city", "code"]
+    // Milestone 206.10: some live street lines already end with the suburb,
+    // town and postal code (". 1270 Stanza Bopape Street, Colbyn,
+    // Pretoria, 1183"), which printed them twice. A part already in the
+    // street line is left out, and stray leading punctuation is dropped.
+    const street = (cleanText(a.street_address, 80) ?? "").replace(/^[\s.,;-]+/, "");
+    const streetWords = ` ${normaliseForMatch(street)} `;
+    const rest = ["local_area", "city", "code"]
       .map((key) => cleanText(a[key], 80))
-      .filter(Boolean)
-      .join(", ");
+      .filter((part): part is string => Boolean(part) && !streetWords.includes(` ${normaliseForMatch(part)} `));
+    return [street, ...rest].filter(Boolean).join(", ");
   }
   return "";
 }

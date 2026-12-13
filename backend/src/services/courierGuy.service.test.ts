@@ -675,3 +675,14 @@ test("206.10 locker relevance: name, suburb, postal code and town beat a street 
   assert.equal(lockerRelevance(point, "Waterval"), 10);
   assert.equal(lockerRelevance(point, "Polokwane"), 0);
 });
+
+test("206.10 a locker address never repeats the suburb, town or postal code its street line already has", () => {
+  const [repeated, plain] = mapLockerResponse({
+    pickup_points: [
+      { pickup_point_id: "RVM00323", name: "Hatfield Corner", address: { street_address: ". 1270 Stanza Bopape Street & Gordon Road, Colbyn, Pretoria, 1183", local_area: "Colbyn", city: "Pretoria", code: "1183" } },
+      { pickup_point_id: "CG90", name: "Sasol Hatfield", address: { street_address: "570 Jan Shoba Street", local_area: "Hatfield", city: "Pretoria", code: "0083" } },
+    ],
+  });
+  assert.equal(repeated!.address, "1270 Stanza Bopape Street & Gordon Road, Colbyn, Pretoria, 1183");
+  assert.equal(plain!.address, "570 Jan Shoba Street, Hatfield, Pretoria, 0083");
+});
