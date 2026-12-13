@@ -383,6 +383,11 @@ model ProductVariant {
   // limitation Part K anticipates.
   sku String? @unique
 
+  // Milestone 206.7: internal cost of one unit of this option, admin-only
+  // (never returned by the public API). Empty means the product's own
+  // costPrice applies.
+  costPrice Decimal? @db.Decimal(10, 2)
+
   // Server-authoritative — checkout always re-reads this from the
   // database, never a client-supplied value (Part I/AA).
   price Decimal @db.Decimal(10, 2)
@@ -989,6 +994,11 @@ model OrderItem {
   // purchase, for fulfilment/reference purposes.
   variantIsbnSnapshot String?
   variantGtinSnapshot String?
+
+  // Milestone 206.7: internal cost of one unit at the moment of purchase
+  // (variant cost, else product cost), for profit reports. Null when no
+  // cost was recorded. Admin-only, never shown to customers.
+  unitCostPrice Decimal? @db.Decimal(10, 2)
 
   createdAt DateTime @default(now())
 

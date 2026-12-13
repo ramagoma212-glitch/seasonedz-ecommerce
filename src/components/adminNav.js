@@ -43,6 +43,9 @@ const NAV_LINKS = [
   { key: "delivery", href: "/admin/delivery-settings", label: "Delivery" },
   // Milestone 206: Courier Guy connection, booking rules, packaging, costs.
   { key: "courier", href: "/admin/courier-settings", label: "Courier" },
+  // Milestone 206.7: internal product costs and profit. ADMIN only
+  // (backend-enforced); a STAFF account sees the "no permission" page.
+  { key: "profit", href: "/admin/profit", label: "Profit" },
   // Milestone 198: B2B outreach contact/campaign management —
   // Contacts/Campaigns/Suppression List/Sending History live under this
   // one flat link, with their own local sub-navigation

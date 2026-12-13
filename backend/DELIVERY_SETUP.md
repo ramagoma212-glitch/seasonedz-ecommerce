@@ -749,3 +749,34 @@ correct. Just before the test booking:
    not show in Admin. The real check is the test booking: its order page
    should show a "Latest Courier Guy status" by itself, and Admin, then
    Courier shows "Last courier update received".
+
+### Milestone 206.7: product costs and profit
+
+The owner kept every customer price: collection free, locker R60, door
+R90, free delivery from R350. Nothing in this milestone changes a price,
+a delivery fee or the threshold, and there is no dynamic delivery pricing.
+
+- **Admin, then Profit** (ADMIN accounts only; staff see "no permission").
+  - **Product costs** (`/admin/product-costs`): what one unit of each
+    product costs. Products with options take a product cost that every
+    option uses unless the option has its own. A bundle with no cost of
+    its own uses the sum of its parts' costs. The standard flyer's cost is
+    entered under Courier, Packaging.
+  - **Profit report** (`/admin/profit`, by month or all time): paid orders
+    only. Profit = what the customer paid, less cost of goods, courier
+    cost and packaging. Not included yet: PayFast fees, gift wrap
+    materials and referral commissions. Orders missing a cost are listed
+    but left out of the profit total.
+  - **Delivery against courier cost**: delivery charged compared with the
+    courier cost of each courier order (actual booked cost, else the
+    recorded estimate, else the proposed preferred service of the quote
+    saved on the order), plus how many orders cost more to send than the
+    customer paid. Free-delivery orders show the whole courier cost as a
+    loss, by design.
+- **Costs are snapshotted.** From this milestone each new order line
+  records its unit cost at the moment of purchase
+  (`OrderItem.unitCostPrice`), so later cost changes never rewrite past
+  profit. Older orders use today's costs and are marked as such.
+- Costs are never returned by any public endpoint or shown to customers.
+- Migration `20261216000000_product_costs_m206_7` (additive: two nullable
+  columns) was applied to production before the code was deployed.

@@ -2426,3 +2426,76 @@
     grid-template-columns: 1fr;
   }
 }
+
+/* Milestone 206.7: product costs and profit. Cost rows sit in a compact
+   grid; report tables stack into labelled cards on phones. */
+.admin-cost-row__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-sm) var(--space-md);
+  align-items: end;
+}
+
+.admin-cost-row__value {
+  display: block;
+  padding: var(--space-xs) 0;
+  font-weight: 600;
+}
+
+.admin-cost-row__save {
+  align-self: end;
+}
+
+.admin-table--stack {
+  white-space: normal;
+}
+
+.admin-table--stack td small {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+}
+
+@media (max-width: 720px) {
+  .admin-table--stack thead {
+    display: none;
+  }
+
+  .admin-table--stack,
+  .admin-table--stack tbody,
+  .admin-table--stack tr,
+  .admin-table--stack td {
+    display: block;
+    width: 100%;
+  }
+
+  .admin-table--stack tr {
+    padding: var(--space-sm) 0;
+    border-bottom: 1px solid var(--color-border);
+  }
+
+  .admin-table--stack td {
+    display: flex;
+    justify-content: space-between;
+    gap: var(--space-md);
+    padding: 2px var(--space-md);
+    border-bottom: 0;
+    text-align: right;
+  }
+
+  .admin-table--stack td::before {
+    content: attr(data-label);
+    color: var(--color-text-muted);
+    text-align: left;
+    flex-shrink: 0;
+  }
+
+  .admin-table--stack td:first-child {
+    display: block;
+    text-align: left;
+    font-weight: 600;
+  }
+
+  .admin-table--stack td:first-child::before {
+    content: none;
+  }
+}

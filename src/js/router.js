@@ -487,6 +487,9 @@ const routeDefs = [
   { pattern: "/admin/referrals/settings", render: lazyPage(() => import("../pages/adminReferralSettings.js"), (m) => m.renderAdminReferralSettings), title: "Referral Programme Settings", noindex: true },
   { pattern: "/admin/delivery-settings", render: lazyPage(() => import("../pages/adminDeliverySettings.js"), (m) => m.renderAdminDeliverySettings), title: "Delivery Settings", noindex: true },
   { pattern: "/admin/courier-settings", render: lazyPage(() => import("../pages/adminCourierSettings.js"), (m) => m.renderAdminCourierSettings), title: "Courier Settings", noindex: true },
+  // Milestone 206.7: internal product costs and profit (ADMIN role only).
+  { pattern: "/admin/profit", render: lazyPage(() => import("../pages/adminProfit.js"), (m) => m.renderAdminProfit), title: "Profit", noindex: true },
+  { pattern: "/admin/product-costs", render: lazyPage(() => import("../pages/adminProfit.js"), (m) => m.renderAdminProductCosts), title: "Product Costs", noindex: true },
   { pattern: "/admin/courier-products", render: lazyPage(() => import("../pages/adminCourierProducts.js"), (m) => m.renderAdminCourierProducts), title: "Product Measurements", noindex: true },
   { pattern: "/admin/courier-test-quote", render: lazyPage(() => import("../pages/adminCourierTestQuote.js"), (m) => m.renderAdminCourierTestQuote), title: "Courier Test Quote", noindex: true },
   { pattern: "/admin/courier-costs", render: lazyPage(() => import("../pages/adminCourierCosts.js"), (m) => m.renderAdminCourierCosts), title: "Courier Costs", noindex: true },

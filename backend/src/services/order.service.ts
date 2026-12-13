@@ -38,6 +38,9 @@ interface VerifiedItem {
   quantity: number;
   unitPrice: Prisma.Decimal;
   lineTotal: Prisma.Decimal;
+  // Milestone 206.7: internal unit cost snapshot (variant cost, else
+  // product cost, else null). Never affects any price the customer pays.
+  unitCostPrice: Prisma.Decimal | null;
   // Version 7, Milestone 152: secure digital downloads — see this
   // file's own createOrder() comment on why these are snapshotted onto
   // OrderItem rather than looked up live at download time.
@@ -156,7 +159,7 @@ async function verifyItems(items: ValidatedOrderInput["items"]): Promise<Verifie
 
   const lineGroups = groupItemsByLine(items);
   const productCache = new Map<string, Product & { digitalAsset: { id: string; isActive: boolean } | null }>();
-  const variantCache = new Map<string, { id: string; productId: string; optionValues: Prisma.JsonValue; sku: string | null; price: Prisma.Decimal; stockQuantity: number; isActive: boolean; isbn: string | null; gtin: string | null }>();
+  const variantCache = new Map<string, { id: string; productId: string; optionValues: Prisma.JsonValue; sku: string | null; price: Prisma.Decimal; costPrice: Prisma.Decimal | null; stockQuantity: number; isActive: boolean; isbn: string | null; gtin: string | null }>();
   const verified: VerifiedItem[] = [];
 
   for (const [, group] of lineGroups) {
@@ -190,7 +193,7 @@ async function verifyItems(items: ValidatedOrderInput["items"]): Promise<Verifie
       throw new OrderError(`Product does not have variations: ${product.name}`);
     }
 
-    let variant: { id: string; productId: string; optionValues: Prisma.JsonValue; sku: string | null; price: Prisma.Decimal; stockQuantity: number; isActive: boolean; isbn: string | null; gtin: string | null } | null = null;
+    let variant: { id: string; productId: string; optionValues: Prisma.JsonValue; sku: string | null; price: Prisma.Decimal; costPrice: Prisma.Decimal | null; stockQuantity: number; isActive: boolean; isbn: string | null; gtin: string | null } | null = null;
     if (group.variantId) {
       variant = variantCache.get(group.variantId) ?? null;
       if (!variant) {
@@ -285,6 +288,7 @@ async function verifyItems(items: ValidatedOrderInput["items"]): Promise<Verifie
       quantity: group.quantity,
       unitPrice,
       lineTotal: unitPrice.times(group.quantity),
+      unitCostPrice: (variant ? variant.costPrice : null) ?? product.costPrice ?? null,
       productType: product.productType,
       digitalAssetId: product.productType === ProductType.DIGITAL ? product.digitalAsset!.id : null,
       isGiftWrapped,
@@ -1026,6 +1030,7 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
             quantity: item.quantity,
             unitPrice: item.unitPrice,
             lineTotal: item.lineTotal,
+            unitCostPrice: item.unitCostPrice,
             productType: item.productType,
             digitalAssetId: item.digitalAssetId,
             isGiftWrapped: item.isGiftWrapped,

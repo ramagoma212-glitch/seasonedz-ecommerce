@@ -96,7 +96,7 @@ export function computeContentsEstimate(input: EstimateInputLine[]): ContentsEst
 
 const measurementSelect = { shippingWeightGrams: true, shippingWeightVerified: true, shippingWeightBelowScaleResolution: true } as const;
 
-function variantLabel(optionValues: Prisma.JsonValue | null): string {
+export function variantLabel(optionValues: Prisma.JsonValue | null): string {
   if (!optionValues || typeof optionValues !== "object" || Array.isArray(optionValues)) return "";
   return Object.values(optionValues as Record<string, unknown>)
     .filter((v) => typeof v === "string")

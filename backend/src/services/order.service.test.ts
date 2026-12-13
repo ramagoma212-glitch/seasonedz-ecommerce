@@ -2175,3 +2175,55 @@ test("ZERO TOTAL D: a normal non-zero PayFast order is completely unaffected by 
   updateMany.restore();
   orderCreate.restore();
 });
+
+// Milestone 206.7: internal unit cost snapshot. Never changes a price.
+function stubVariantOrderCapture(productOverrides: Record<string, unknown>, variantOverrides: Record<string, unknown>) {
+  const findUnique = stub(prisma.product, "findUnique", async () => ({ ...VARIABLE_PRODUCT_BASE, ...productOverrides }));
+  const variantFindUnique = stub(prisma.productVariant, "findUnique", async () => ({ ...VARIANT_ROW, ...variantOverrides }));
+  const transactionStub = stub(prisma, "$transaction", async (callback: (tx: typeof prisma) => unknown) => callback(prisma));
+  const variantUpdateMany = stub(prisma.productVariant, "updateMany", async () => ({ count: 1 }));
+  let captured: Record<string, unknown>[] = [];
+  const orderCreate = stub(prisma.order, "create", async ({ data }: { data: Record<string, unknown> }) => {
+    captured = (data.items as { create: Record<string, unknown>[] }).create;
+    return fakeOrderRow({ subtotal: data.subtotal, total: data.total, items: captured.map((item) => fakeOrderItemRow(item)) });
+  });
+  return {
+    items: () => captured,
+    restore: () => {
+      findUnique.restore();
+      variantFindUnique.restore();
+      transactionStub.restore();
+      variantUpdateMany.restore();
+      orderCreate.restore();
+    },
+  };
+}
+
+test("206.7: an order line snapshots the option's own cost, and the price charged is unchanged", async () => {
+  const h = stubVariantOrderCapture({ costPrice: new Prisma.Decimal("40.00") }, { costPrice: new Prisma.Decimal("55.50") });
+  try {
+    const order = await createOrder(baseInput({ items: [variantItem()] }));
+    assert.equal(String(h.items()[0]!.unitCostPrice), "55.5");
+    assert.equal(order.items[0]!.unitPrice, 150);
+    assert.equal("unitCostPrice" in order.items[0]!, false, "the order output must never carry the internal cost");
+  } finally {
+    h.restore();
+  }
+});
+
+test("206.7: an option with no cost of its own falls back to the product's cost; no cost at all stays null", async () => {
+  const withProductCost = stubVariantOrderCapture({ costPrice: new Prisma.Decimal("40.00") }, { costPrice: null });
+  try {
+    await createOrder(baseInput({ items: [variantItem()] }));
+    assert.equal(String(withProductCost.items()[0]!.unitCostPrice), "40");
+  } finally {
+    withProductCost.restore();
+  }
+  const noCost = stubVariantOrderCapture({ costPrice: null }, { costPrice: null });
+  try {
+    await createOrder(baseInput({ items: [variantItem()] }));
+    assert.equal(noCost.items()[0]!.unitCostPrice, null);
+  } finally {
+    noCost.restore();
+  }
+});

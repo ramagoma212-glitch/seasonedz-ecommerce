@@ -23,6 +23,7 @@
 import { Router } from "express";
 import { requireAdminAuth } from "../middleware/requireAdminAuth.middleware.js";
 import { courierTestQuoteRateLimiter } from "../middleware/rateLimit.middleware.js";
+import { listProductCostsHandler, profitReportHandler, updateProductCostHandler, updateVariantCostHandler } from "../controllers/adminProfitability.controller.js";
 import {
   getDashboardHandler,
   getLowStockProductsHandler,
@@ -135,6 +136,12 @@ router.get("/courier/packaging-profiles", listPackagingProfilesHandler);
 router.post("/courier/packaging-profiles", createPackagingProfileHandler);
 router.put("/courier/packaging-profiles/:id", updatePackagingProfileHandler);
 router.get("/courier/costs", courierCostReportHandler);
+// Milestone 206.7: internal product costs and profit (ADMIN role only,
+// checked in the controller). Customer prices are never changed here.
+router.get("/profitability/costs", listProductCostsHandler);
+router.put("/profitability/costs/products/:id", updateProductCostHandler);
+router.put("/profitability/costs/variants/:id", updateVariantCostHandler);
+router.get("/profitability/report", profitReportHandler);
 router.get("/courier/product-measurements", listProductMeasurementsHandler);
 router.put("/courier/product-measurements/products/:id", updateProductMeasurementsHandler);
 router.put("/courier/product-measurements/variants/:id", updateVariantMeasurementsHandler);

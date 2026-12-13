@@ -3,6 +3,7 @@
 // keep working across re-renders. Every action is re-checked server-side.
 
 import * as api from "./api/adminCourierApi.js";
+import { updateProductCost } from "./api/adminProfitApi.js";
 import { ApiError } from "./apiClient.js";
 import { isUnauthenticated, redirectToAdminLogin, setPendingAdminMessage } from "./adminGuard.js";
 import { rerenderCurrentRoute } from "./router.js";
@@ -188,6 +189,17 @@ function setupCourierSettingsForms() {
       submitSettingsForm(form, "[data-admin-measurement-banner]", async () => {
         await api.updateProductMeasurements(form.dataset.kind, form.dataset.id, payload);
         done("Measurements saved.");
+      });
+      return;
+    }
+    // Milestone 206.7: internal unit cost of a product or option. Never
+    // changes a selling price.
+    if (form.matches("[data-admin-cost-form]")) {
+      event.preventDefault();
+      const raw = String(new FormData(form).get("costPrice") ?? "").trim();
+      submitSettingsForm(form, "[data-admin-cost-banner]", async () => {
+        await updateProductCost(form.dataset.kind, form.dataset.id, raw === "" ? null : raw);
+        done("Cost saved. Customer prices are unchanged.");
       });
       return;
     }
