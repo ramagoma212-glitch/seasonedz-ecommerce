@@ -26,6 +26,7 @@ const LOCKER_RESULT = {
   ok: true,
   message: null,
   returnedCount: 3,
+  readableCount: 2,
   lockers: [
     { id: "CG341", provider: "tcg-locker", name: "Sandton City Locker", address: "83 Rivonia Road, Sandhurst, Sandton, 2196" },
     { id: "CG342", provider: "tcg-locker", name: "Rosebank Locker", address: "50 Bath Ave, Rosebank" },
@@ -47,7 +48,7 @@ const LOCKER_QUOTE = {
   quotedAt: "2026-12-13T12:00:00.000Z",
 };
 
-async function openChecks(page, { role = "ADMIN", observeOnly = true, receipts = [], trackingReply, waybillReply } = {}) {
+async function openChecks(page, { role = "ADMIN", observeOnly = true, receipts = [], trackingReply, waybillReply, lockerResult = LOCKER_RESULT } = {}) {
   const calls = { quotes: [], admin: [], modes: [] };
   await page.route("**/api/admin/**", (route) => {
     const req = route.request();
@@ -58,7 +59,7 @@ async function openChecks(page, { role = "ADMIN", observeOnly = true, receipts =
       return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ success: false, message: "Only an admin can run courier checks." }) });
     }
     if (url.pathname.endsWith("/admin/courier/checks")) return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ status: STATUS, trackingSyncObserveOnly: observeOnly, receipts }) });
-    if (url.pathname.endsWith("/admin/courier/checks/pickup-points")) return route.fulfill({ status: 200, contentType: "application/json", body: envelope(LOCKER_RESULT) });
+    if (url.pathname.endsWith("/admin/courier/checks/pickup-points")) return route.fulfill({ status: 200, contentType: "application/json", body: envelope(lockerResult) });
     if (url.pathname.endsWith("/admin/courier/test-quote")) {
       calls.quotes.push(req.postDataJSON());
       return route.fulfill({ status: 200, contentType: "application/json", body: envelope(LOCKER_QUOTE) });
@@ -90,6 +91,14 @@ test.describe("Admin courier checks (Milestone 206.8)", () => {
     await page.locator("[data-courier-check-locker-raw] summary").click();
     await expect(page.locator("[data-courier-check-locker-raw]")).toContainText("address.city");
     expect(calls.admin.some((c) => c.includes("/admin/courier/checks/pickup-points?search=Sandton&type=locker"))).toBe(true);
+  });
+
+  test("a long locker list says how many are shown, and does not call the rest unreadable", async ({ page }) => {
+    await openChecks(page, { lockerResult: { ...LOCKER_RESULT, returnedCount: 46, readableCount: 46 } });
+    await page.locator("[data-courier-check-lockers-form] button[type=submit]").click();
+    await expect(page.locator("[data-courier-check-locker-status]")).toHaveText("HTTP 200, 46 returned");
+    await expect(page.locator("[data-courier-check-locker-shown]")).toHaveText("Showing the first 2 of 46. Search a suburb or postal code to narrow the list.");
+    await expect(page.locator("[data-courier-check-locker-unread]")).toHaveCount(0);
   });
 
   test("pricing a locker sends the locker id and provider (no address), and compares with the R60 locker fee", async ({ page }) => {

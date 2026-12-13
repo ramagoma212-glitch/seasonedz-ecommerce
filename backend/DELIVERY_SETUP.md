@@ -822,3 +822,13 @@ checkout locker picker all stay off.
 - Migration `20261217000000_courier_checks_m206_8` (additive: one column
   with a safe default and one new table, RLS on, no public grants) was
   applied to production before the code was deployed.
+
+### Live results of the courier checks (13 December 2026)
+
+Run on the live site with the owner signed in. Nothing was booked or saved, and courier charges stayed at R0.
+
+- Locker search works with the account's production key. Courier Guy answers `GET /pickup-points` with `pickup_points` and `count`. Each point has `pickup_point_id` (for example CG10), `pickup_point_provider` (`tcg-locker`), `name`, `type`, `lat`, `lng`, a nested `address` (street_address, local_area, city, code, zone), trading hours, `available_compartment_sizes` (V4-XS, V4-S, V4-M, V4-L, V4-XL) and `status`. These are the field names the site already reads.
+- Searches returned 46 lockers for Sandton, 183 for Pretoria and 9 for postal code 0183.
+- A locker price for one test flyer (0.5 kg, 35 x 25 x 3 cm) to Erasmia Crossing (CG1079) came back as three Door to Locker services, priced by compartment size: D2LS - ECO R97.01, D2LM - ECO R129.71, D2LL - ECO R191.84 (incl. VAT, with a locker fuel surcharge). Against the R60 locker fee the cheapest is a R37.01 shortfall.
+- The locker service codes are `D2LS - ECO`, `D2LM - ECO` and `D2LL - ECO`, not LPF or ECO. Before locker booking is ever switched on, the owner must confirm which compartment size the flyer uses (the flyer size has not been checked against Courier Guy's compartment sizes) and the preferred locker code must be set to match.
+- Waybill and tracking remain unproven: they need a shipment booked by the owner in the Courier Guy portal.

@@ -1954,7 +1954,7 @@ function formatLockerAddress(raw: unknown): string {
   return "";
 }
 
-export function mapLockerResponse(raw: unknown): LockerOption[] {
+export function mapLockerResponse(raw: unknown, max: number = LOCKER_RESULTS_MAX): LockerOption[] {
   const entries = findArray(raw, ["pickup_points", "data", "results"]) ?? [];
   const lockers: LockerOption[] = [];
   for (const entry of entries) {
@@ -1971,7 +1971,7 @@ export function mapLockerResponse(raw: unknown): LockerOption[] {
       name,
       address: formatLockerAddress(pickFirst(obj, ["address", "location.address"])),
     });
-    if (lockers.length >= LOCKER_RESULTS_MAX) break;
+    if (lockers.length >= max) break;
   }
   return lockers;
 }

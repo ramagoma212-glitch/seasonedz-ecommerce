@@ -90,12 +90,17 @@ function failureText(result: GetResult): string {
 
 // --- Locker search ---------------------------------------------------------------------
 
+export const LOCKER_CHECK_SHOWN = 20;
+
 export interface PickupPointCheck {
   sent: { path: string; search: string; type: "locker" | "all" };
   status: number | null;
   ok: boolean;
   message: string | null;
   returnedCount: number;
+  // Points this site could read (id and name). Only the first
+  // LOCKER_CHECK_SHOWN are listed, so this can be larger than lockers.length.
+  readableCount: number;
   lockers: LockerOption[];
   topLevelFields: string[];
   firstEntryValues: FlatValues;
@@ -116,13 +121,15 @@ export async function checkPickupPoints(input: Record<string, unknown>): Promise
   const ok = result.status !== null && result.status >= 200 && result.status < 300;
   const json = ok ? parseJson(result.body) : undefined;
   const entries = json === undefined ? [] : (findArray(json, ["pickup_points", "data", "results"]) ?? []);
+  const readable = json === undefined ? [] : mapLockerResponse(json, Number.POSITIVE_INFINITY);
   return {
     sent: { path: "/pickup-points", search, type },
     status: result.status,
     ok: ok && json !== undefined,
     message: ok ? (json === undefined ? "Courier Guy answered, but not with JSON." : null) : failureText(result),
     returnedCount: entries.length,
-    lockers: json === undefined ? [] : mapLockerResponse(json),
+    readableCount: readable.length,
+    lockers: readable.slice(0, LOCKER_CHECK_SHOWN),
     topLevelFields: json && typeof json === "object" && !Array.isArray(json) ? Object.keys(json as object).slice(0, 30) : [],
     firstEntryValues: entries.length ? flatten(entries[0]) : {},
   };

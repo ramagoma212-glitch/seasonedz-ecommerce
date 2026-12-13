@@ -66,10 +66,23 @@ test("locker search: one GET /pickup-points with search and type=locker; lockers
   assert.equal(calls[0]!.auth, `Bearer ${API_KEY}`);
   assert.equal(result.ok, true);
   assert.equal(result.returnedCount, 2);
+  assert.equal(result.readableCount, 2);
   assert.deepEqual(result.lockers[0], { id: "CG341", provider: "tcg-locker", name: "Sandton City Locker", address: "83 Rivonia Road, Sandhurst, Sandton, 2196" });
   assert.equal(result.firstEntryValues["address.city"], "Sandton");
   assert.doesNotMatch(JSON.stringify(result), new RegExp(API_KEY));
   assert.deepEqual(result.topLevelFields, ["pickup_points"]);
+});
+
+test("locker search: lists the first 20 but counts every readable point, so hidden points are not called unreadable", async () => {
+  enable();
+  const points = Array.from({ length: 46 }, (_, i) => ({ pickup_point_id: `CG${i + 1}`, pickup_point_provider: "tcg-locker", name: `Locker ${i + 1}` }));
+  points.push({ pickup_point_provider: "tcg-locker", name: "No id here" } as never);
+  mockFetch(() => ({ status: 200, json: { pickup_points: points, count: points.length } }));
+  const result = await checkPickupPoints({ search: "Sandton", type: "locker" });
+  assert.equal(result.returnedCount, 47);
+  assert.equal(result.readableCount, 46);
+  assert.equal(result.lockers.length, 20);
+  assert.equal(result.lockers[19]!.id, "CG20");
 });
 
 test("locker search: works while the checkout locker picker is still off; 'all' leaves out the type filter", async () => {

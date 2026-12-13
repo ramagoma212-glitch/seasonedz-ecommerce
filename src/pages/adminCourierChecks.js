@@ -44,6 +44,8 @@ function httpText(status) {
 export function renderLockerCheck(result) {
   const sent = result.sent || {};
   const lockers = result.lockers || [];
+  // Older answers have no readableCount; treat every listed point as readable.
+  const readable = Number.isFinite(result.readableCount) ? result.readableCount : lockers.length;
   return `
     <div class="order-confirmation__card" data-courier-check-locker-result>
       <p class="admin-fulfilment__note">Read-only search. Nothing was booked or saved.</p>
@@ -69,8 +71,13 @@ export function renderLockerCheck(result) {
             : ""
       }
       ${
-        result.ok && result.returnedCount > lockers.length
-          ? `<p class="admin-fulfilment__warning" data-courier-check-locker-unread>${result.returnedCount - lockers.length} returned point(s) could not be read with the field names this site expects. See the raw fields below.</p>`
+        result.ok && readable > lockers.length
+          ? `<p class="admin-fulfilment__note" data-courier-check-locker-shown>Showing the first ${lockers.length} of ${readable}. Search a suburb or postal code to narrow the list.</p>`
+          : ""
+      }
+      ${
+        result.ok && result.returnedCount > readable
+          ? `<p class="admin-fulfilment__warning" data-courier-check-locker-unread>${result.returnedCount - readable} returned point(s) could not be read with the field names this site expects. See the raw fields below.</p>`
           : ""
       }
       ${
