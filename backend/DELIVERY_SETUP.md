@@ -906,6 +906,7 @@ This section is the owner's runbook for finishing the Courier Guy setup. Nothing
 - **Orders sent as several shipments now track properly.** Before this milestone, a message for one shipment of a split locker order matched nothing. Now each shipment keeps its own Courier Guy status, and the order moves on only when every shipment has reached that stage. An order is marked delivered only when all its shipments are delivered, and never while one of them is not booked or was returned.
 - **Several parcels in one shipment:** if Courier Guy reports parcels one at a time, a "delivered" message naming some of the parcels is recorded and the order waits; it is marked delivered once every parcel has been reported, or when a message covers the whole shipment.
 - **Customer pages and emails:** Track Order shows the chosen locker instead of a blank ", "; the account order page shows the locker and one tracking number per shipment; "on its way" and "out for delivery" emails list every tracking number of a split order. A Courier Guy tracking link is shown only when Courier Guy returns one at booking.
+- **Owner-signed-in live check (14 December 2026, read only):** Admin, Courier checks reported the production key connected to `api.portal.thecourierguy.co.za`, a webhook secret set, dispatch address and contact complete, auto-booking codes `LPF,ECO`, locker codes `D2LS - ECO, D2LM - ECO, D2LL - ECO`, and flags: quotes on, booking **on**, auto-booking off, status sync **off**, locker picker on. A waybill lookup for a made-up shipment number reached Courier Guy, which answered "could not find shipment" (so the key and the label address are accepted, but a real label has not been seen). A tracking lookup for a made-up number got 404 for `tracking_reference` and "Invalid or incomplete input" for `waybill`, which suggests `tracking_reference` is the right field; a real waybill number will confirm it.
 - **Database:** migration `20261218000000_split_tracking_m206_11` (additive, nullable columns only) was applied before the code was deployed. Row counts were identical before and after.
 
 Not proven yet, and not claimed: the real webhook payload, the real label (waybill) response and the real tracking response. Courier Guy's API documentation refuses automated readers (HTTP 403), and no shipment has been booked. The first owner-authorised shipment will prove or correct them.
@@ -914,11 +915,11 @@ Not proven yet, and not claimed: the real webhook payload, the real label (waybi
 
 | Setting | Should be | Why |
 | --- | --- | --- |
-| `COURIER_GUY_BOOKING_ENABLED` | `false` until you book the authorised shipment | Was `true` at the 206.9 check. While `false`, Admin cannot book anything. Set it `true` only for the authorised booking (see below). |
+| `COURIER_GUY_BOOKING_ENABLED` | `false` until you book the authorised shipment | Still `true` at the 206.11 live check (14 December 2026). Change it now. While `false`, Admin cannot book anything. Set it `true` only for the authorised booking (see below). |
 | `COURIER_GUY_AUTO_BOOKING_ENABLED` | `false` | Automatic chargeable booking stays off. |
-| `COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` | `LPF,ECO` (or delete it) | Render still had `LOF,ECO`; Courier Guy renamed LOF to LPF. |
-| `COURIER_GUY_STATUS_SYNC_ENABLED` | `true` | Turns the webhook on (observe only first). |
-| `COURIER_GUY_WEBHOOK_SECRET` | a new random value, 32 or more characters | Must match the portal's Auth key exactly. The server refuses to start if sync is on without it. |
+| `COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` | `LPF,ECO` (or delete it) | Already `LPF,ECO` at the 206.11 live check. No change needed. |
+| `COURIER_GUY_STATUS_SYNC_ENABLED` | `true` | Still `false` at the 206.11 live check, which is why the webhook answers 404. Turns the webhook on (observe only first). |
+| `COURIER_GUY_WEBHOOK_SECRET` | a random value, 32 or more characters | Already set at the 206.11 live check. Keep it, or replace it if you no longer have a copy for the portal. Must match the portal's Auth key exactly. The server refuses to start if sync is on without it. |
 | `COURIER_GUY_LOCKER_PICKER_ENABLED` | `true` | Already live for customers. |
 
 Changing Render settings restarts the backend. Never paste the secret anywhere except Render and the portal.
