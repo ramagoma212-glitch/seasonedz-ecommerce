@@ -679,10 +679,13 @@ returns different service codes from the July checks:
 | Gauteng (Pretoria to Sandton) | LPF Local Priority Flyer, LPP Local Priority Parcel, LSP Local Same Day Parcel, LSF Local Same Day Flyer, SDX Same Day Express | LPF |
 | Other provinces (Pretoria to Cape Town) | ECO Economy, PRI Priority, SDX Same Day Express | ECO |
 
-`LOF` and `OVN` no longer appear. The default for
-`COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` is now `LPF,ECO`. If Render sets
-this variable itself, change it there to `LPF,ECO`; Admin, then Courier
-shows the list in use under "Services allowed for automatic booking".
+`LOF` and `OVN` no longer appear. Courier Guy's own answer lists
+`legacy_code: LOF` under LPF, so LPF is the renamed LOF. The default for
+`COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` is now `LPF,ECO`. Production
+Render still sets this variable to `LOF,ECO` (the live Test quote page
+said "None of LOF, ECO was offered" for Sandton), so change it there to
+`LPF,ECO`, or delete it so the default applies. Admin, then Courier shows
+the list in use under "Services allowed for automatic booking".
 Automatic booking stays off. Before it is ever switched on, ask Courier
 Guy to confirm for this account: LPF's maximum weight and size per flyer
 and per shipment, whether LPF may carry more than one flyer, and ECO's
@@ -693,14 +696,18 @@ over its limit is never chosen.
 The Test quote page marks the proposed preferred service ("Proposed
 preferred") using the same rule automatic booking would use.
 
-**Two flyers costing the same as one (Sandton, R128.86).** The request
-code sends every parcel (covered by tests). To see what Courier Guy did
-with them, open "What was sent and Courier Guy's breakdown" under a test
-quote: it lists every parcel sent and Courier Guy's own values for each
-service (for example the weight it charged). Cape Town's price did rise
-with the second flyer, so Courier Guy is counting both parcels there.
-Ask Courier Guy whether LPF is a flat rate per shipment up to a weight
-band, and compare the first real two-flyer booking with the invoice.
+**Two flyers costing the same as one (Sandton, R128.86). Resolved.**
+Checked live on 13 December 2026 with "What was sent and Courier Guy's
+breakdown". Both parcels reach Courier Guy, and Courier Guy counts both:
+the two-flyer quote shows a charged weight of 3 kg (1.8 + 0.9 kg, rounded
+up) against 1 kg for one flyer. The price is per shipment, not per
+parcel. LPF's base charge is R109.20 (VAT included) at both 1 kg and
+3 kg, plus an 18% fuel surcharge (R19.66), so R128.86. A single 2.7 kg
+flyer also costs R128.86. ECO to Cape Town is a flat rate that rises with
+weight: R109.20 at 1 kg, R119.60 at 3 kg, plus the 18% fuel surcharge
+(R128.86 and R141.13). Still to confirm with Courier Guy: the weight at
+which LPF's price steps up, and whether LPF may carry more than one flyer
+per shipment.
 
 **Locker API (still off).** Checkout's locker picker and locker quotes use
 `GET /pickup-points?search=` and the booking fields
