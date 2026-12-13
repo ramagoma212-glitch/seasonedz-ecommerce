@@ -116,3 +116,15 @@ test("estimate from a saved quote: proposed preferred service first, else the ch
   assert.equal(estimateFromSavedQuote(null, ["LPF"]), null);
   assert.equal(estimateFromSavedQuote([{ serviceLevelCode: "LPF", price: "x" }], ["LPF"]), null);
 });
+
+test("206.9 locker orders are estimated on the smallest locker compartment offered, door orders on the door services", async () => {
+  const { estimateCodesFor } = await import("./profitability.service.js");
+  const saved = [
+    { serviceLevelCode: "D2LL - ECO", price: 191.84 },
+    { serviceLevelCode: "D2LM - ECO", price: 129.71 },
+    { serviceLevelCode: "D2LS - ECO", price: 97.01, unavailableReason: "too big" },
+  ];
+  assert.equal(estimateFromSavedQuote(saved, ["D2LS - ECO", "D2LM - ECO", "D2LL - ECO"]), 129.71);
+  assert.deepEqual([...estimateCodesFor("COURIER_LOCKER")].slice(0, 1), ["D2LS - ECO"]);
+  assert.ok(!estimateCodesFor("COURIER_DOOR").includes("D2LS - ECO"));
+});

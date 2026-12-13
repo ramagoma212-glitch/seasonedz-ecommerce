@@ -37,13 +37,27 @@ test("out-of-range values are refused", () => {
 // --- Milestone 206.3 ---------------------------------------------------------------------
 
 test("service weight limits: codes are cleaned, duplicates and nonsense refused", () => {
-  assert.deepEqual(parseServiceParcelLimits([{ code: " lox ", maxWeightKg: "1.5" }]).serviceParcelLimits, [{ code: "LOX", maxWeightKg: 1.5 }]);
+  assert.deepEqual(parseServiceParcelLimits([{ code: " lox ", maxWeightKg: "1.5" }]).serviceParcelLimits, [{ code: "LOX", maxWeightKg: 1.5, maxSizeCm: null }]);
   assert.deepEqual(parseServiceParcelLimits(null).serviceParcelLimits, []);
   assert.deepEqual(parseServiceParcelLimits(undefined), {});
   assert.throws(() => parseServiceParcelLimits([{ code: "LOX", maxWeightKg: 1 }, { code: "lox", maxWeightKg: 2 }]), /listed twice/);
   assert.throws(() => parseServiceParcelLimits([{ code: "LOX", maxWeightKg: 0 }]), CourierSettingsError);
   assert.throws(() => parseServiceParcelLimits([{ code: "<script>", maxWeightKg: 1 }]), CourierSettingsError);
   // Stored values are read defensively.
-  assert.deepEqual(readServiceParcelLimits([{ code: "eco", maxWeightKg: 5 }, { code: 3 }, "x", null]), [{ code: "ECO", maxWeightKg: 5 }]);
+  assert.deepEqual(readServiceParcelLimits([{ code: "eco", maxWeightKg: 5 }, { code: 3 }, "x", null]), [{ code: "ECO", maxWeightKg: 5, maxSizeCm: null }]);
   assert.deepEqual(readServiceParcelLimits(null), []);
+});
+
+// --- Milestone 206.9 ---------------------------------------------------------------------
+
+test("206.9 locker service limits: codes with spaces, size as length x width x height, weight optional", () => {
+  assert.deepEqual(parseServiceParcelLimits([{ code: " d2ls  -  eco ", maxSizeCm: ["60", 41, 8] }]).serviceParcelLimits, [{ code: "D2LS - ECO", maxWeightKg: null, maxSizeCm: [60, 41, 8] }]);
+  assert.deepEqual(parseServiceParcelLimits([{ code: "D2LM - ECO", maxWeightKg: 10, maxSizeCm: [60, 41, 19] }]).serviceParcelLimits, [{ code: "D2LM - ECO", maxWeightKg: 10, maxSizeCm: [60, 41, 19] }]);
+  assert.throws(() => parseServiceParcelLimits([{ code: "D2LS - ECO" }]), /weight limit, a size limit, or both/);
+  assert.throws(() => parseServiceParcelLimits([{ code: "D2LS - ECO", maxSizeCm: [60, 41] }]), /length x width x height/);
+  assert.throws(() => parseServiceParcelLimits([{ code: "D2LS - ECO", maxSizeCm: [60, 41, 0] }]), CourierSettingsError);
+  assert.throws(() => parseServiceParcelLimits([{ code: " - ECO", maxWeightKg: 1 }]), CourierSettingsError);
+  assert.deepEqual(readServiceParcelLimits([{ code: "D2LS - ECO", maxWeightKg: null, maxSizeCm: [60, 41, 8] }, { code: "BAD", maxWeightKg: null, maxSizeCm: [1, 2] }]), [
+    { code: "D2LS - ECO", maxWeightKg: null, maxSizeCm: [60, 41, 8] },
+  ]);
 });

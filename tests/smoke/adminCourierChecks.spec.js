@@ -48,8 +48,15 @@ const LOCKER_QUOTE = {
   quotedAt: "2026-12-13T12:00:00.000Z",
 };
 
-async function openChecks(page, { role = "ADMIN", observeOnly = true, receipts = [], trackingReply, waybillReply, lockerResult = LOCKER_RESULT } = {}) {
-  const calls = { quotes: [], admin: [], modes: [] };
+const CHECKOUT_LOCKERS = {
+  lockers: [
+    { id: "CG01", provider: "tcg-locker", name: "Willowrock Value Centre", address: "Bendeman Boulevard, Equestria, Pretoria, 0081" },
+    { id: "CG1079", provider: "tcg-locker", name: "Erasmia Crossing", address: "517 Helena Street, Erasmia, Centurion, 0183" },
+  ],
+};
+
+async function openChecks(page, { role = "ADMIN", observeOnly = true, receipts = [], trackingReply, waybillReply, lockerResult = LOCKER_RESULT, selectionReply, lockerQuote = LOCKER_QUOTE } = {}) {
+  const calls = { quotes: [], admin: [], modes: [], selections: [] };
   await page.route("**/api/admin/**", (route) => {
     const req = route.request();
     const url = new URL(req.url());
@@ -62,7 +69,17 @@ async function openChecks(page, { role = "ADMIN", observeOnly = true, receipts =
     if (url.pathname.endsWith("/admin/courier/checks/pickup-points")) return route.fulfill({ status: 200, contentType: "application/json", body: envelope(lockerResult) });
     if (url.pathname.endsWith("/admin/courier/test-quote")) {
       calls.quotes.push(req.postDataJSON());
-      return route.fulfill({ status: 200, contentType: "application/json", body: envelope(LOCKER_QUOTE) });
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope(lockerQuote) });
+    }
+    if (url.pathname.endsWith("/admin/courier/checks/checkout-lockers")) return route.fulfill({ status: 200, contentType: "application/json", body: envelope(CHECKOUT_LOCKERS) });
+    if (url.pathname.endsWith("/admin/courier/checks/locker-selection")) {
+      const body = req.postDataJSON();
+      calls.selections.push(body);
+      const p = body.lockerPickupPoint;
+      const data = selectionReply
+        ? selectionReply(p)
+        : { valid: true, errors: [], wouldSave: { lockerPickupPointId: p.id, lockerPickupPointProvider: p.provider ?? null, lockerPickupPointName: p.name, lockerPickupPointAddress: p.address ?? null } };
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope(data) });
     }
     if (url.pathname.endsWith("/admin/courier/checks/tracking")) return trackingReply(route);
     if (url.pathname.endsWith("/admin/courier/checks/waybill")) return waybillReply(route);
@@ -188,5 +205,50 @@ test.describe("Admin courier checks (Milestone 206.8)", () => {
     await expect(page.locator("[data-courier-check-lockers] li")).toHaveCount(2);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(0);
+  });
+
+  test("206.9 checkout locker preview: checkout's own list; picking a locker shows the exact fields an order would save", async ({ page }) => {
+    const calls = await openChecks(page);
+    await page.locator("#courierCheckCheckoutSearch").fill("Pretoria");
+    await page.locator("[data-courier-check-checkout-form] button[type=submit]").click();
+    await expect(page.locator("[data-courier-check-checkout-status]")).toHaveText("2 lockers found. Pick one.");
+    const choices = page.locator("[data-courier-check-checkout-results] input[name=lockerChoice]");
+    await expect(choices).toHaveCount(2);
+    expect(calls.admin.some((c) => c.includes("/admin/courier/checks/checkout-lockers?q=Pretoria"))).toBe(true);
+
+    await page.locator("[data-courier-check-checkout-results] .locker-option", { hasText: "Erasmia Crossing" }).click();
+    await expect(page.locator("[data-courier-check-selection-match]")).toHaveText("Yes");
+    expect(calls.selections[0]).toEqual({ lockerPickupPoint: { id: "CG1079", name: "Erasmia Crossing", provider: "tcg-locker", address: "517 Helena Street, Erasmia, Centurion, 0183" } });
+    await expect(page.locator('[data-saved-field="lockerPickupPointId"]')).toHaveText("CG1079");
+    await expect(page.locator('[data-saved-field="lockerPickupPointProvider"]')).toHaveText("tcg-locker");
+    // Nothing that could create an order or a shipment was called.
+    expect(calls.admin.some((c) => /\/orders|\/shipments|\/book/.test(c))).toBe(false);
+  });
+
+  test("206.9 checkout locker preview: a choice checkout would refuse is shown as refused", async ({ page }) => {
+    await openChecks(page, { selectionReply: () => ({ valid: false, errors: ["Please choose a Courier Guy locker from the list."], wouldSave: null }) });
+    await page.locator("[data-courier-check-checkout-form] button[type=submit]").click();
+    await page.locator("[data-courier-check-checkout-results] .locker-option").first().click();
+    await expect(page.locator("[data-courier-check-selection-invalid]")).toContainText("Checkout would refuse this choice");
+  });
+
+  test("206.9 a locker quote proposes the Small compartment and warns that its fit is unchecked until limits are entered", async ({ page }) => {
+    const note = "The weight and size limits for D2LS - ECO are not entered in Courier settings, so the fit has not been checked.";
+    await openChecks(page, {
+      lockerQuote: {
+        ...LOCKER_QUOTE,
+        options: [
+          { serviceName: "Door to Locker Small", serviceLevelCode: "D2LS - ECO", serviceLevelId: "278019", price: 97.01, priceExVat: 84.36, etaFrom: null, etaTo: null, providerReference: null, unavailableReason: null },
+          { serviceName: "Door to Locker Medium", serviceLevelCode: "D2LM - ECO", serviceLevelId: "278020", price: 129.71, priceExVat: 112.79, etaFrom: null, etaTo: null, providerReference: null, unavailableReason: null },
+        ],
+        preferredServiceCodes: ["D2LS - ECO", "D2LM - ECO", "D2LL - ECO"],
+        preferredOption: { code: "D2LS - ECO", price: 97.01, fitChecked: false, note },
+      },
+    });
+    await page.locator("[data-courier-check-lockers-form] button[type=submit]").click();
+    await page.locator("[data-action='courier-check-locker-quote']").first().click();
+    await expect(page.locator("[data-test-quote-preferred]")).toHaveText("D2LS - ECO at R97.01");
+    await expect(page.getByText("Proposed locker compartment")).toBeVisible();
+    await expect(page.locator("[data-test-quote-preferred-note]")).toHaveText(note);
   });
 });

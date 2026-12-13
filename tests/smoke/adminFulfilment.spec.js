@@ -923,6 +923,7 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
             dispatchAddress: { company: null, streetAddress: null, localArea: null, city: null, zone: null, code: null },
             dispatchContactConfigured: false,
             approvedServiceCodes: [],
+            lockerServiceCodes: ["D2LS - ECO", "D2LM - ECO", "D2LL - ECO"],
             webhook: { secretConfigured: false, url: "https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event", lastEventAt: null },
             recentErrors: [],
           },
@@ -935,11 +936,21 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
     });
     await page.goto("/admin/courier-settings");
     await expect(page.locator("#courierLockerParcels")).toHaveValue("1");
-    await expect(page.locator("#courierServiceLimits")).toHaveValue("LOX: 2");
-    await page.locator("#courierServiceLimits").fill("LOX: 2\neco = 1,5 kg");
+    await expect(page.locator("#courierServiceLimits")).toHaveValue("LOX: 2 kg");
+    // Milestone 206.9: locker compartments, smallest first, and size limits.
+    await expect(page.locator("[data-courier-locker-codes]")).toHaveText("D2LS - ECO, D2LM - ECO, D2LL - ECO");
+    await page.locator("#courierServiceLimits").fill("LOX: 2\neco = 1,5 kg\nd2ls - eco: 4 kg, 50 x 40 x 7 cm\nD2LM - ECO: 50x40x15");
     await page.locator("[data-admin-courier-settings-form] button[type=submit]").click();
     await expect.poll(() => saved.settings.length).toBe(1);
-    expect(saved.settings[0]).toMatchObject({ lockerParcelsPerShipment: "1", serviceParcelLimits: [{ code: "LOX", maxWeightKg: 2 }, { code: "ECO", maxWeightKg: 1.5 }] });
+    expect(saved.settings[0]).toMatchObject({
+      lockerParcelsPerShipment: "1",
+      serviceParcelLimits: [
+        { code: "LOX", maxWeightKg: 2 },
+        { code: "ECO", maxWeightKg: 1.5 },
+        { code: "D2LS - ECO", maxWeightKg: 4, maxSizeCm: [50, 40, 7] },
+        { code: "D2LM - ECO", maxSizeCm: [50, 40, 15] },
+      ],
+    });
 
     // Saving the flyer keeps its 2 kg packed limit (an update writes every field).
     const form = page.locator('[data-admin-packaging-profile-form][data-profile-id="courier-guy-a4-flyer"]');

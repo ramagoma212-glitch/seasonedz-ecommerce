@@ -10,7 +10,9 @@ import { rerenderCurrentRoute } from "./router.js";
 import { escapeHtml } from "./search.js";
 import { renderQuoteOptionList } from "../components/adminFulfilmentPanel.js";
 import { TEST_QUOTE_PRESETS, renderTestQuoteError, renderTestQuoteResults } from "../pages/adminCourierTestQuote.js";
-import { renderLockerCheck, renderTrackingCheck } from "../pages/adminCourierChecks.js";
+import { renderLockerCheck, renderLockerSelectionPreview, renderTrackingCheck } from "../pages/adminCourierChecks.js";
+import { lockerFieldsFromChoice, lockerPickupPointFromFields, renderLockerChoices } from "./lockerChoice.js";
+import { buildOrderPayload } from "./api/ordersApi.js";
 
 function panelFor(element) {
   return element.closest("[data-fulfilment-order]");
@@ -127,17 +129,32 @@ function showFormError(form, selector, error) {
   }
 }
 
-// "CODE: kg" per line, e.g. "ECO: 2". The server validates the codes and
-// weights; a line that can't be read is sent as-is so its error shows.
-function parseServiceLimitLines(text) {
+// One service per line: "CODE: weight kg, length x width x height cm",
+// either part optional, e.g. "ECO: 2" or "D2LS - ECO: 5 kg, 60 x 41 x 8 cm".
+// The server validates codes, weights and sizes; a line that can't be read
+// is sent as-is so its error shows.
+const num = (raw) => Number(String(raw).replace(",", "."));
+export function parseServiceLimitLines(text) {
   return text
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean)
     .map((line) => {
-      const match = line.match(/^([^:=\s]+)\s*[:=]?\s*([\d.,]+)\s*(kg)?$/i);
-      if (!match) return { code: line, maxWeightKg: null };
-      return { code: match[1].toUpperCase(), maxWeightKg: Number(match[2].replace(",", ".")) };
+      const colon = line.match(/^([^:=]+?)\s*[:=]\s*(.+)$/);
+      if (!colon) {
+        // Older form without a colon: "ECO 2".
+        const legacy = line.match(/^(\S+)\s+([\d.,]+)\s*(kg)?$/i);
+        return legacy ? { code: legacy[1].toUpperCase(), maxWeightKg: num(legacy[2]) } : { code: line, maxWeightKg: null };
+      }
+      const code = colon[1].trim().toUpperCase();
+      const rest = colon[2];
+      const size = rest.match(/([\d.,]+)\s*[x×]\s*([\d.,]+)\s*[x×]\s*([\d.,]+)\s*(cm)?/i);
+      const withoutSize = size ? rest.replace(size[0], " ") : rest;
+      const weight = withoutSize.match(/([\d.,]+)\s*(kg)?/i);
+      const limit = { code };
+      if (weight) limit.maxWeightKg = num(weight[1]);
+      if (size) limit.maxSizeCm = [num(size[1]), num(size[2]), num(size[3])];
+      return weight || size ? limit : { code, maxWeightKg: null };
     });
 }
 
@@ -420,6 +437,24 @@ function setupCourierChecks() {
       });
       return;
     }
+    if (form.matches("[data-courier-check-checkout-form]")) {
+      event.preventDefault();
+      const q = String(new FormData(form).get("q") || "").trim();
+      const status = document.querySelector("[data-courier-check-checkout-status]");
+      const results = document.querySelector("[data-courier-check-checkout-results]");
+      const saved = document.querySelector("[data-courier-check-selection-output]");
+      runCheck(form.querySelector('button[type="submit"]'), "[data-courier-check-checkout-banner]", async () => {
+        if (results) results.innerHTML = "";
+        if (saved) saved.innerHTML = "";
+        if (status) status.textContent = "";
+        const response = await api.previewCheckoutLockers(q);
+        const lockers = response?.data?.lockers || [];
+        // The same list and wording a customer sees at checkout.
+        if (results) results.innerHTML = renderLockerChoices(lockers);
+        if (status) status.textContent = lockers.length ? `${lockers.length} locker${lockers.length === 1 ? "" : "s"} found. Pick one.` : "No lockers found. Try a nearby town or postal code.";
+      });
+      return;
+    }
     if (form.matches("[data-courier-check-tracking-form]")) {
       event.preventDefault();
       const output = document.querySelector("[data-courier-check-tracking-output]");
@@ -469,8 +504,35 @@ function setupCourierChecks() {
   });
 }
 
+// Milestone 206.9: a locker picked in the preview goes through checkout's own
+// field filling and order payload builder, then the server's order check.
+function setupCheckoutLockerPreview() {
+  document.addEventListener("change", (event) => {
+    if (event.target.name !== "lockerChoice" || !event.target.closest("[data-courier-check-checkout-picker]")) return;
+    const fields = lockerFieldsFromChoice(event.target);
+    const payload = buildOrderPayload({
+      customer: { firstName: "", lastName: "", email: "", phone: "" },
+      deliveryMethod: "COURIER_LOCKER",
+      deliveryAddress: undefined,
+      collectionCity: undefined,
+      lockerPickupPoint: lockerPickupPointFromFields(fields),
+      deliveryNotes: "",
+      paymentMethod: undefined,
+      items: [],
+      couponCode: null,
+    });
+    const output = document.querySelector("[data-courier-check-selection-output]");
+    runCheck(null, "[data-courier-check-selection-banner]", async () => {
+      const response = await api.previewLockerSelection(payload.lockerPickupPoint ?? null);
+      if (output) output.innerHTML = renderLockerSelectionPreview(response.data, fields);
+      output?.scrollIntoView({ block: "nearest" });
+    });
+  });
+}
+
 export function setupAdminFulfilment() {
   setupCourierSettingsForms();
+  setupCheckoutLockerPreview();
   setupCourierTestQuote();
   setupCourierChecks();
   document.addEventListener("change", (event) => {

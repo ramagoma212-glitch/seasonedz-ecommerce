@@ -29,6 +29,8 @@ import {
   courierCheckWaybillHandler,
   courierChecksOverviewHandler,
   courierTrackingModeHandler,
+  courierCheckoutLockersPreviewHandler,
+  courierLockerSelectionPreviewHandler,
 } from "../controllers/adminCourierChecks.controller.js";
 import { listProductCostsHandler, profitReportHandler, updateProductCostHandler, updateVariantCostHandler } from "../controllers/adminProfitability.controller.js";
 import {
@@ -144,6 +146,8 @@ router.get("/courier/checks/pickup-points", courierChecksRateLimiter, courierChe
 router.get("/courier/checks/waybill", courierChecksRateLimiter, courierCheckWaybillHandler);
 router.get("/courier/checks/tracking", courierChecksRateLimiter, courierCheckTrackingHandler);
 router.put("/courier/checks/tracking-mode", courierTrackingModeHandler);
+router.get("/courier/checks/checkout-lockers", courierChecksRateLimiter, courierCheckoutLockersPreviewHandler);
+router.post("/courier/checks/locker-selection", courierChecksRateLimiter, courierLockerSelectionPreviewHandler);
 router.get("/courier/settings", getCourierSettingsHandler);
 router.put("/courier/settings", updateCourierSettingsHandler);
 router.get("/courier/packaging-profiles", listPackagingProfilesHandler);

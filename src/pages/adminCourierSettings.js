@@ -42,6 +42,7 @@ function renderStatus(status) {
       <p>${address || "Not set yet."}</p>
       <div class="order-confirmation__row"><span>Dispatch contact set</span>${onOff(status.dispatchContactConfigured)}</div>
       <div class="order-confirmation__row"><span>Services allowed for automatic booking</span><span>${status.approvedServiceCodes.length ? status.approvedServiceCodes.map(escapeHtml).join(", ") : "None"}</span></div>
+      <div class="order-confirmation__row"><span>Locker compartments, smallest first</span><span data-courier-locker-codes>${(status.lockerServiceCodes || []).length ? status.lockerServiceCodes.map(escapeHtml).join(", ") : "None"}</span></div>
     </div>
 
     <div class="order-confirmation__card">
@@ -102,9 +103,9 @@ function renderSettingsForm(settings, profiles) {
         </div>
       </div>
       <div class="form-field">
-        <label class="form-field__label" for="courierServiceLimits">Service weight limits per parcel <span class="form-field__optional">(optional)</span></label>
-        <textarea id="courierServiceLimits" name="serviceParcelLimits" class="form-field__input" rows="3" placeholder="ECO: 2">${escapeHtml((settings.serviceParcelLimits || []).map((l) => `${l.code}: ${l.maxWeightKg}`).join("\n"))}</textarea>
-        <p class="admin-product-form__hint">One Courier Guy service code per line with its heaviest allowed parcel in kg, for example "LOX: 2". A service is shown but can't be booked when any parcel is heavier. Leave empty when no stricter limits apply.</p>
+        <label class="form-field__label" for="courierServiceLimits">Service limits per parcel <span class="form-field__optional">(optional)</span></label>
+        <textarea id="courierServiceLimits" name="serviceParcelLimits" class="form-field__input" rows="4" placeholder="D2LS - ECO: weight kg, length x width x height cm">${escapeHtml((settings.serviceParcelLimits || []).map(formatServiceLimit).join("\n"))}</textarea>
+        <p class="admin-product-form__hint">One Courier Guy service code per line with its heaviest parcel in kg, its largest parcel (length x width x height in cm), or both. For example "ECO: 2", or for a locker compartment "D2LS - ECO: weight kg, length x width x height cm" with the real figures. A service is shown but can't be booked when a parcel is heavier or larger. For lockers, enter each compartment's inside size and weight limit as confirmed by Courier Guy: a locker order then uses the smallest compartment the parcel fits, and is only booked automatically once those limits are entered.</p>
       </div>
       <label class="admin-fulfilment__check"><input type="checkbox" name="trackingEmailsEnabled" ${settings.trackingEmailsEnabled ? "checked" : ""} /> Email customers their tracking number when a courier is booked</label>
       <label class="admin-fulfilment__check"><input type="checkbox" name="staffMayApproveDispatch" ${settings.staffMayApproveDispatch ? "checked" : ""} /> Allow staff (not only admins) to approve courier bookings</label>
@@ -154,6 +155,14 @@ function renderProfileRow(profile) {
       <button type="submit" class="btn btn--secondary btn--sm">${profile ? "Save profile" : "Add profile"}</button>
     </form>
   `;
+}
+
+// Milestone 206.9: "CODE: 5 kg, 60 x 41 x 8 cm" (either part may be missing).
+function formatServiceLimit(limit) {
+  const parts = [];
+  if (limit.maxWeightKg !== null && limit.maxWeightKg !== undefined) parts.push(`${limit.maxWeightKg} kg`);
+  if (Array.isArray(limit.maxSizeCm)) parts.push(`${limit.maxSizeCm.join(" x ")} cm`);
+  return `${limit.code}: ${parts.join(", ")}`;
 }
 
 export async function renderAdminCourierSettings() {

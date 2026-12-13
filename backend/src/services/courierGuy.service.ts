@@ -29,7 +29,7 @@ import { isProduction } from "../config/env.js";
 import { prisma } from "../config/prisma.js";
 import * as notificationEngine from "./notificationEngine.service.js";
 import { renderShipmentDispatchedEmail } from "./email/emailTemplates.js";
-import { PARCEL_LIMITS, canApproveDispatch, getCourierSettings, recordCourierEvent, type CourierEventActor, type CourierSettingsOutput, type ServiceParcelLimit } from "./courierSettings.service.js";
+import { PARCEL_LIMITS, canApproveDispatch, getCourierSettings, normalizeServiceCode, recordCourierEvent, type CourierEventActor, type CourierSettingsOutput, type ServiceParcelLimit } from "./courierSettings.service.js";
 import { isParcelComplete, planShipments, readParcelPlan } from "./parcelPacking.js";
 
 export class CourierQuoteError extends Error {
@@ -355,16 +355,72 @@ export function combineShipmentQuotes(results: { parcels: number[]; options: Quo
   return combined.sort((a, b) => a.price - b.price);
 }
 
-// Marks services that can't carry the heaviest parcel (stricter service
-// limits set in Courier Settings). Never removes them silently.
+// A parcel fits a size limit when, longest side against longest side, every
+// side is within it (the parcel may be turned to fit).
+export function parcelFitsSize(parcel: StoredParcel, maxSizeCm: readonly [number, number, number]): boolean {
+  const sides = [parcel.lengthCm, parcel.widthCm, parcel.heightCm].sort((a, b) => b - a);
+  const room = [...maxSizeCm].sort((a, b) => b - a);
+  return sides.every((side, i) => side <= room[i]!);
+}
+
+const formatSize = (size: readonly number[]) => `${size.join(" x ")} cm`;
+
+// Marks services that can't carry a parcel (stricter weight or size limits
+// set in Courier Settings). Never removes them silently.
 export function applyServiceLimits(options: QuoteOption[], parcels: StoredParcel[], limits: ServiceParcelLimit[]): QuoteOption[] {
   const heaviest = parcels.reduce((max, p) => Math.max(max, p.weightKg), 0);
   return options.map((o) => {
-    const code = o.serviceLevelCode?.trim().toUpperCase();
+    const code = o.serviceLevelCode ? normalizeServiceCode(o.serviceLevelCode) : undefined;
     const limit = code ? limits.find((l) => l.code === code) : undefined;
-    const unavailableReason = limit && heaviest > limit.maxWeightKg ? `A parcel weighs ${heaviest} kg, more than the ${limit.maxWeightKg} kg this service allows per parcel.` : null;
+    let unavailableReason: string | null = null;
+    if (limit?.maxWeightKg !== null && limit?.maxWeightKg !== undefined && heaviest > limit.maxWeightKg) {
+      unavailableReason = `A parcel weighs ${heaviest} kg, more than the ${limit.maxWeightKg} kg this service allows per parcel.`;
+    } else if (limit?.maxSizeCm) {
+      const tooBig = parcels.find((p) => !parcelFitsSize(p, limit.maxSizeCm!));
+      if (tooBig) unavailableReason = `A parcel of ${formatSize([tooBig.lengthCm, tooBig.widthCm, tooBig.heightCm])} is larger than the ${formatSize(limit.maxSizeCm)} this service takes.`;
+    }
     return { ...o, unavailableReason };
   });
+}
+
+// Milestone 206.9: the services tried for an order, in order. Locker orders
+// use the compartment sizes, smallest first; every other courier order uses
+// the approved door services.
+export function serviceCodesFor(deliveryMethod: DeliveryMethod | string | null | undefined): string[] {
+  return deliveryMethod === DeliveryMethod.COURIER_LOCKER ? [...courierGuyConfig.lockerServiceCodes] : [...courierGuyConfig.autoBookingServiceCodes];
+}
+
+export interface ServiceChoice {
+  option: QuoteOption;
+  // True only when the chosen service has both a weight and a size limit
+  // entered, so the parcel's fit was actually checked, not assumed.
+  fitChecked: boolean;
+  note: string;
+}
+
+// Picks the first code in order that Courier Guy offered and the parcels fit
+// (options must already have been through applyServiceLimits). For lockers
+// this is the smallest compartment that is offered and fits.
+export function chooseServiceOption(options: QuoteOption[], codes: readonly string[], limits: ServiceParcelLimit[]): ServiceChoice | null {
+  const option = selectApprovedServiceOption(options, codes);
+  if (!option?.serviceLevelCode) return null;
+  const code = normalizeServiceCode(option.serviceLevelCode);
+  const limit = limits.find((l) => l.code === code);
+  const fitChecked = Boolean(limit && limit.maxWeightKg !== null && limit.maxSizeCm);
+  const skipped = codes
+    .map(normalizeServiceCode)
+    .slice(0, codes.map(normalizeServiceCode).indexOf(code))
+    .map((c) => {
+      const o = options.find((x) => x.serviceLevelCode && normalizeServiceCode(x.serviceLevelCode) === c);
+      return o ? `${c}: ${o.unavailableReason ?? "not usable"}` : `${c}: not offered`;
+    });
+  const note = [
+    skipped.length ? `Skipped ${skipped.join("; ")}.` : "",
+    fitChecked ? `The parcels fit the ${code} limits entered in Courier settings.` : `The weight and size limits for ${code} are not entered in Courier settings, so the fit has not been checked.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+  return { option, fitChecked, note };
 }
 
 export function isDigitalOnlyOrder(items: { productType: ProductType }[]): boolean {
@@ -591,7 +647,9 @@ export interface TestQuoteResult {
   // COURIER_GUY_AUTO_BOOKING_SERVICE_CODES that was offered (same rule
   // automatic booking would use). Display only.
   preferredServiceCodes: string[];
-  preferredOption: { code: string | null; price: number } | null;
+  // Milestone 206.9: for a locker this is the smallest compartment offered
+  // that the parcel fits; fitChecked says whether its limits were entered.
+  preferredOption: { code: string | null; price: number; fitChecked: boolean; note: string } | null;
   diagnostics: TestQuoteDiagnostics;
   parcels: StoredParcel[];
   totalWeightKg: number;
@@ -810,12 +868,13 @@ export async function getTestQuote(input: unknown): Promise<TestQuoteResult> {
   const options = applyServiceLimits(result.options, parcels, settings.serviceParcelLimits)
     .map(({ rawProvider: _raw, ...rest }) => rest)
     .sort((a, b) => a.price - b.price);
-  const preferred = selectApprovedServiceOption(options, courierGuyConfig.autoBookingServiceCodes);
+  const codes = deliveryPickupPoint ? [...courierGuyConfig.lockerServiceCodes] : [...courierGuyConfig.autoBookingServiceCodes];
+  const preferred = chooseServiceOption(options, codes, settings.serviceParcelLimits);
   return {
     options,
     ...(options.length === 0 ? { message: result.message ?? "Courier Guy returned no services for this route and parcel." } : {}),
-    preferredServiceCodes: [...courierGuyConfig.autoBookingServiceCodes],
-    preferredOption: preferred ? { code: preferred.serviceLevelCode, price: preferred.price } : null,
+    preferredServiceCodes: codes,
+    preferredOption: preferred ? { code: preferred.option.serviceLevelCode, price: preferred.option.price, fitChecked: preferred.fitChecked, note: preferred.note } : null,
     diagnostics: buildTestQuoteDiagnostics(json, sentParcels),
     parcels,
     totalWeightKg: Number(parcels.reduce((sum, p) => sum + p.weightKg, 0).toFixed(3)),
@@ -1954,12 +2013,21 @@ function formatLockerAddress(raw: unknown): string {
   return "";
 }
 
-export function mapLockerResponse(raw: unknown, max: number = LOCKER_RESULTS_MAX): LockerOption[] {
+// Milestone 206.9: live answers mark each point with is_hidden and a status
+// ("online"). A customer is never offered a hidden point or one Courier Guy
+// reports as anything but online. A point without these fields is kept.
+export function isOpenPickupPoint(obj: Record<string, unknown>): boolean {
+  if (obj.is_hidden === true) return false;
+  return typeof obj.status !== "string" || obj.status.trim().toLowerCase() === "online";
+}
+
+export function mapLockerResponse(raw: unknown, max: number = LOCKER_RESULTS_MAX, openOnly = false): LockerOption[] {
   const entries = findArray(raw, ["pickup_points", "data", "results"]) ?? [];
   const lockers: LockerOption[] = [];
   for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     const obj = entry as Record<string, unknown>;
+    if (openOnly && !isOpenPickupPoint(obj)) continue;
     const idRaw = pickFirst(obj, ["pickup_point_id", "id", "code"]);
     const name = cleanText(pickFirst(obj, ["name", "title", "description"]), 120);
     if ((typeof idRaw !== "string" && typeof idRaw !== "number") || !name) continue;
@@ -1984,6 +2052,16 @@ export async function searchCourierLockers(rawQuery: unknown): Promise<LockerOpt
   if (!isLockerPickerAvailable()) {
     throw new CourierLockerError("Locker search is not available yet.", 503);
   }
+  return fetchCheckoutLockers(rawQuery);
+}
+
+// The search checkout uses, exactly. Milestone 206.9: the owner's Courier
+// checks page calls this too (with the picker still off) to preview what a
+// customer would see; nothing else may bypass the picker flag.
+export async function fetchCheckoutLockers(rawQuery: unknown): Promise<LockerOption[]> {
+  if (!courierGuyConfig.enabled || !courierGuyConfig.apiKey) {
+    throw new CourierLockerError("Locker search is not available yet.", 503);
+  }
   const query = cleanText(rawQuery, LOCKER_SEARCH_MAX);
   if (!query || query.length < LOCKER_SEARCH_MIN) {
     throw new CourierLockerError("Type at least 2 characters of a town, suburb or postal code.", 400);
@@ -1993,7 +2071,9 @@ export async function searchCourierLockers(rawQuery: unknown): Promise<LockerOpt
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetch(`${courierGuyConfig.baseUrl}/pickup-points?search=${encodeURIComponent(query)}`, {
+    // type=locker: without it Courier Guy also returns points that are not
+    // lockers (82 against 46 for "Sandton" on 13 December 2026).
+    response = await fetch(`${courierGuyConfig.baseUrl}/pickup-points?search=${encodeURIComponent(query)}&type=locker`, {
       method: "GET",
       headers: { Authorization: `Bearer ${courierGuyConfig.apiKey}` },
       signal: controller.signal,
@@ -2010,15 +2090,15 @@ export async function searchCourierLockers(rawQuery: unknown): Promise<LockerOpt
   } catch {
     throw new CourierLockerError("Locker search is temporarily unavailable.", 502);
   }
-  return mapLockerResponse(json);
+  return mapLockerResponse(json, LOCKER_RESULTS_MAX, true);
 }
 
 // Picks the first approved code (in priority order) present in the quote,
 // cheapest if several share it.
 export function selectApprovedServiceOption(options: QuoteOption[], approvedCodes: readonly string[]): QuoteOption | null {
   for (const rawApprovedCode of approvedCodes) {
-    const approvedCode = rawApprovedCode.trim().toUpperCase();
-    const matches = options.filter((option) => !option.unavailableReason && option.serviceLevelCode?.trim().toUpperCase() === approvedCode);
+    const approvedCode = normalizeServiceCode(rawApprovedCode);
+    const matches = options.filter((option) => !option.unavailableReason && option.serviceLevelCode && normalizeServiceCode(option.serviceLevelCode) === approvedCode);
     if (matches.length === 0) continue;
     return [...matches].sort((a, b) => a.price - b.price)[0] ?? null;
   }
@@ -2043,7 +2123,8 @@ export async function autoBookAfterPacking(orderNumber: string): Promise<void> {
     return;
   }
   if (bookingBlockReason(bookabilityStateFor(order))) return;
-  if (courierGuyConfig.autoBookingServiceCodes.length === 0) {
+  const codes = serviceCodesFor(order.deliveryMethod);
+  if (codes.length === 0) {
     await recordAutoBookingSkip(order.id, orderNumber, "No approved Courier Guy service codes are configured for automatic booking.");
     return;
   }
@@ -2063,14 +2144,20 @@ export async function autoBookAfterPacking(orderNumber: string): Promise<void> {
     await recordAutoBookingSkip(order.id, orderNumber, "Automatic booking could not get a courier quote. Approve the booking manually.");
     return;
   }
-  const selected = selectApprovedServiceOption(quote.options, courierGuyConfig.autoBookingServiceCodes);
-  if (!selected?.serviceLevelCode) {
+  const choice = chooseServiceOption(quote.options, codes, settings.serviceParcelLimits);
+  if (!choice?.option.serviceLevelCode) {
     await recordAutoBookingSkip(order.id, orderNumber, "No approved Courier Guy service was offered for this parcel. Approve the booking manually.");
+    return;
+  }
+  // A locker compartment that is too small can't be closed, so a locker is
+  // only booked automatically once its size limits are entered and checked.
+  if (order.deliveryMethod === DeliveryMethod.COURIER_LOCKER && !choice.fitChecked) {
+    await recordAutoBookingSkip(order.id, orderNumber, `${choice.note} Approve the locker booking manually.`);
     return;
   }
 
   try {
-    await bookCourierShipment(orderNumber, { serviceLevelCode: selected.serviceLevelCode }, null);
+    await bookCourierShipment(orderNumber, { serviceLevelCode: choice.option.serviceLevelCode }, null);
   } catch (error) {
     if (error instanceof CourierBookingError && error.statusCode === 409 && error.code === "ALREADY_BOOKED") return;
     // Failures were already recorded on the order by bookCourierShipment.

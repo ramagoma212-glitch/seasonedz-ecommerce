@@ -20,9 +20,24 @@ export const COURIER_SETTINGS_ID = "default";
 // Milestone 206.3: a Courier Guy service may carry less per parcel than
 // the packaging allows. Quotes mark such services unavailable and booking
 // refuses them.
+// Milestone 206.9: a limit can also carry the largest parcel the service
+// takes (for a locker, the compartment's inside size). Both parts are
+// optional, but at least one is set. Unknown limits stay unset: nothing
+// is assumed about a service the owner has not measured or confirmed.
 export interface ServiceParcelLimit {
   code: string;
-  maxWeightKg: number;
+  maxWeightKg: number | null;
+  maxSizeCm: [number, number, number] | null;
+}
+
+export function normalizeServiceCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/\s+/g, " ");
+}
+
+function readSize(raw: unknown): [number, number, number] | null {
+  if (!Array.isArray(raw) || raw.length !== 3) return null;
+  const dims = raw.map((v) => Number(v));
+  return dims.every((d) => Number.isFinite(d) && d > 0) ? (dims as [number, number, number]) : null;
 }
 
 export interface CourierSettingsOutput {
@@ -57,10 +72,13 @@ export function readServiceParcelLimits(raw: unknown): ServiceParcelLimit[] {
   const out: ServiceParcelLimit[] = [];
   for (const entry of raw) {
     if (!entry || typeof entry !== "object") continue;
-    const code = (entry as Record<string, unknown>).code;
-    const max = Number((entry as Record<string, unknown>).maxWeightKg);
-    if (typeof code !== "string" || !code.trim() || !Number.isFinite(max) || max <= 0) continue;
-    out.push({ code: code.trim().toUpperCase(), maxWeightKg: max });
+    const row = entry as Record<string, unknown>;
+    const code = row.code;
+    const max = row.maxWeightKg === null || row.maxWeightKg === undefined ? null : Number(row.maxWeightKg);
+    const weight = max !== null && Number.isFinite(max) && max > 0 ? max : null;
+    const size = readSize(row.maxSizeCm);
+    if (typeof code !== "string" || !code.trim() || (weight === null && size === null)) continue;
+    out.push({ code: normalizeServiceCode(code), maxWeightKg: weight, maxSizeCm: size });
   }
   return out;
 }
@@ -101,7 +119,9 @@ function parseLockerParcelsPerShipment(raw: unknown): { lockerParcelsPerShipment
   return { lockerParcelsPerShipment: value };
 }
 
-// A list of { code, maxWeightKg }: one row per Courier Guy service code.
+// A list of { code, maxWeightKg?, maxSizeCm? }: one row per Courier Guy
+// service code, with a weight limit, a size limit (length x width x height
+// in cm), or both.
 export function parseServiceParcelLimits(raw: unknown): { serviceParcelLimits?: Prisma.InputJsonValue } {
   if (raw === undefined) return {};
   if (raw === null || raw === "") return { serviceParcelLimits: [] };
@@ -110,15 +130,29 @@ export function parseServiceParcelLimits(raw: unknown): { serviceParcelLimits?: 
   const out: ServiceParcelLimit[] = [];
   for (const entry of raw) {
     const row = (entry ?? {}) as Record<string, unknown>;
-    const code = typeof row.code === "string" ? row.code.trim().toUpperCase() : "";
-    if (!/^[A-Z0-9_-]{1,40}$/.test(code)) throw new CourierSettingsError("Each service limit needs a Courier Guy service code (letters, numbers, - or _).");
+    const code = typeof row.code === "string" ? normalizeServiceCode(row.code) : "";
+    if (!/^[A-Z0-9][A-Z0-9 _-]{0,39}$/.test(code)) throw new CourierSettingsError("Each service limit needs a Courier Guy service code (letters, numbers, spaces, - or _).");
     if (seen.has(code)) throw new CourierSettingsError(`Service ${code} is listed twice.`);
-    const max = typeof row.maxWeightKg === "number" ? row.maxWeightKg : Number(row.maxWeightKg);
-    if (!Number.isFinite(max) || max < 0.1 || max > PARCEL_LIMITS.maxWeightKg) {
-      throw new CourierSettingsError(`The weight limit for ${code} must be between 0.1 and ${PARCEL_LIMITS.maxWeightKg} kg.`);
+    const hasWeight = row.maxWeightKg !== undefined && row.maxWeightKg !== null && row.maxWeightKg !== "";
+    let maxWeightKg: number | null = null;
+    if (hasWeight) {
+      const max = typeof row.maxWeightKg === "number" ? row.maxWeightKg : Number(row.maxWeightKg);
+      if (!Number.isFinite(max) || max < 0.1 || max > PARCEL_LIMITS.maxWeightKg) {
+        throw new CourierSettingsError(`The weight limit for ${code} must be between 0.1 and ${PARCEL_LIMITS.maxWeightKg} kg.`);
+      }
+      maxWeightKg = Math.round(max * 1000) / 1000;
     }
+    let maxSizeCm: [number, number, number] | null = null;
+    if (row.maxSizeCm !== undefined && row.maxSizeCm !== null) {
+      const dims = Array.isArray(row.maxSizeCm) && row.maxSizeCm.length === 3 ? row.maxSizeCm.map((v) => (typeof v === "number" ? v : Number(v))) : [];
+      if (dims.length !== 3 || !dims.every((d) => Number.isFinite(d) && d >= PARCEL_LIMITS.minDimensionCm && d <= PARCEL_LIMITS.maxDimensionCm)) {
+        throw new CourierSettingsError(`The size limit for ${code} must be length x width x height, each between ${PARCEL_LIMITS.minDimensionCm} and ${PARCEL_LIMITS.maxDimensionCm} cm.`);
+      }
+      maxSizeCm = dims.map((d) => Math.round(d * 10) / 10) as [number, number, number];
+    }
+    if (maxWeightKg === null && maxSizeCm === null) throw new CourierSettingsError(`Give ${code} a weight limit, a size limit, or both.`);
     seen.add(code);
-    out.push({ code, maxWeightKg: Math.round(max * 1000) / 1000 });
+    out.push({ code, maxWeightKg, maxSizeCm });
   }
   return { serviceParcelLimits: out as unknown as Prisma.InputJsonValue };
 }

@@ -119,6 +119,30 @@ export function renderTrackingCheck(result) {
     </div>`;
 }
 
+// --- Checkout locker choice preview (Milestone 206.9) ----------------------------------------
+
+const SAVED_LABELS = {
+  lockerPickupPointId: "Locker id (sent to Courier Guy)",
+  lockerPickupPointProvider: "Locker provider",
+  lockerPickupPointName: "Locker name",
+  lockerPickupPointAddress: "Locker address",
+};
+
+export function renderLockerSelectionPreview(result, picked) {
+  if (!result.valid || !result.wouldSave) {
+    return `<div class="form-banner form-banner--error" data-courier-check-selection-invalid>Checkout would refuse this choice: ${escapeHtml((result.errors || []).join(" ") || "not a valid locker")}</div>`;
+  }
+  const matches = result.wouldSave.lockerPickupPointId === picked.lockerId;
+  return `
+    <div class="order-confirmation__card" data-courier-check-selection-result>
+      <p class="admin-fulfilment__note">An order for this choice would save these fields. No order was created.</p>
+      ${Object.entries(result.wouldSave)
+        .map(([key, value]) => `<div class="order-confirmation__row"><span>${escapeHtml(SAVED_LABELS[key] || key)}</span><span data-saved-field="${escapeHtml(key)}">${escapeHtml(value ?? "None")}</span></div>`)
+        .join("")}
+      <div class="order-confirmation__row admin-total-row"><span>Saved id matches the locker picked</span><span data-courier-check-selection-match>${matches ? "Yes" : "No"}</span></div>
+    </div>`;
+}
+
 // --- Webhook log ---------------------------------------------------------------------------
 
 function renderReceipts(receipts) {
@@ -230,6 +254,20 @@ export async function renderAdminCourierChecks() {
         <div data-courier-check-tracking-output></div>
 
         ${renderTrackingSection(status, trackingSyncObserveOnly, receipts)}
+
+        <h2 class="admin-section-title">5. Checkout locker choice (preview)</h2>
+        <p class="admin-product-form__hint">Runs checkout's own locker search and list while the picker is still off for customers. Pick a locker to see exactly what an order would save for it. No order is created and nothing is saved.</p>
+        <form class="admin-product-form admin-product-form--wide" data-courier-check-checkout-form novalidate>
+          <div class="form-field"><label class="form-field__label" for="courierCheckCheckoutSearch">Town, suburb or postal code (as a customer would type it)</label><input id="courierCheckCheckoutSearch" name="q" class="form-field__input" maxlength="60" value="Pretoria" /></div>
+          <div class="form-banner form-banner--error" data-courier-check-checkout-banner hidden></div>
+          <button type="submit" class="btn btn--primary btn--sm">Search like checkout</button>
+        </form>
+        <div class="locker-picker" data-courier-check-checkout-picker>
+          <p class="form-field__hint" data-courier-check-checkout-status aria-live="polite"></p>
+          <ul class="locker-picker__results" data-courier-check-checkout-results></ul>
+        </div>
+        <div class="form-banner form-banner--error" data-courier-check-selection-banner hidden></div>
+        <div data-courier-check-selection-output></div>
       </section>
     `;
   } catch (error) {

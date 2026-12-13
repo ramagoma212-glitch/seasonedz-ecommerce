@@ -247,11 +247,15 @@ export function renderTestQuoteResults(result, { fee = null, feeLabel = "", pack
       }
       ${
         Array.isArray(result.preferredServiceCodes)
-          ? `<div class="order-confirmation__row"><span>Proposed preferred service</span><span data-test-quote-preferred>${
+          ? `<div class="order-confirmation__row"><span>${result.deliveryPickupPoint ? "Proposed locker compartment" : "Proposed preferred service"}</span><span data-test-quote-preferred>${
               result.preferredOption
                 ? `${escapeHtml(result.preferredOption.code || "")} at ${formatCurrency(result.preferredOption.price)}`
                 : `None of ${escapeHtml(result.preferredServiceCodes.join(", ") || "the approved services")} was offered`
-            }</span></div>`
+            }</span></div>${
+              result.preferredOption?.note
+                ? `<p class="${result.preferredOption.fitChecked ? "admin-fulfilment__note" : "admin-fulfilment__warning"}" data-test-quote-preferred-note>${escapeHtml(result.preferredOption.note)}</p>`
+                : ""
+            }`
           : ""
       }
       <p class="admin-product-form__hint">${feeNote} Prices are Courier Guy's own figures for this account. "Excl. VAT" shows only when Courier Guy gives it.</p>`

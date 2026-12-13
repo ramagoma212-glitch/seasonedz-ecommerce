@@ -9,14 +9,20 @@
 //   - tracking webhook: a log of every authenticated tracking message
 //                     (CourierWebhookReceipt), and the observe-only switch.
 //
+// Milestone 206.9 adds a preview of the checkout locker picker (checkout's
+// own search, validation and saved fields, with no order created).
+//
 // Locker prices go through the Test quote (POST /rates only). No POST to
 // /shipments exists anywhere in this file. Every response shown to the
 // admin has the API key removed and is size-capped. ADMIN role only.
 
 import { prisma } from "../config/prisma.js";
+import { lockerColumnsFor, validateLockerPickupPoint } from "../validators/order.validator.js";
 import { courierGuyConfig } from "../config/courierGuy.js";
 import {
+  CourierLockerError,
   REQUEST_TIMEOUT_MS,
+  fetchCheckoutLockers,
   findArray,
   flattenProviderValues,
   mapLockerResponse,
@@ -255,4 +261,32 @@ export async function recordWebhookReceipt(input: {
 
 export async function listWebhookReceipts(limit = 20) {
   return prisma.courierWebhookReceipt.findMany({ orderBy: { receivedAt: "desc" }, take: limit });
+}
+
+// --- Checkout locker picker preview (Milestone 206.9) ------------------------------------
+//
+// Lets the owner run checkout's own locker search and choice while the
+// checkout picker is still off for customers. The search is checkout's
+// exact function; the choice goes through order creation's own locker check
+// and the same Order column mapping. No order is created and nothing is saved.
+
+export async function previewCheckoutLockers(rawQuery: unknown): Promise<{ lockers: LockerOption[] }> {
+  try {
+    return { lockers: await fetchCheckoutLockers(rawQuery) };
+  } catch (error) {
+    if (error instanceof CourierLockerError) throw new CourierCheckError(error.message, error.statusCode === 401 ? 502 : error.statusCode);
+    throw error;
+  }
+}
+
+export interface LockerSelectionPreview {
+  valid: boolean;
+  errors: string[];
+  // Exactly what an order would store in its locker columns.
+  wouldSave: ReturnType<typeof lockerColumnsFor> | null;
+}
+
+export function previewLockerSelection(raw: unknown): LockerSelectionPreview {
+  const { point, errors } = validateLockerPickupPoint(raw);
+  return { valid: Boolean(point) && errors.length === 0, errors: errors.map((e) => e.message), wouldSave: point ? lockerColumnsFor(point) : null };
 }

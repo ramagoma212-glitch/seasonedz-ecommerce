@@ -289,7 +289,7 @@ export async function renderAdminProfit({ query } = {}) {
             <div class="order-confirmation__row admin-total-row"><span>Delivery result (known orders)</span><span class="${d.deliveryResultKnown < 0 ? "admin-fulfilment__loss" : ""}">${formatMoney(d.deliveryResultKnown)}</span></div>
             <div class="order-confirmation__row"><span>Orders where delivery cost more than charged</span><span>${d.ordersCostingMoreThanCharged}</span></div>
             ${d.ordersWithoutCourierCost ? `<p class="admin-fulfilment__muted">${d.ordersWithoutCourierCost} courier order${d.ordersWithoutCourierCost === 1 ? " has" : "s have"} no courier quote or booking yet, so ${d.ordersWithoutCourierCost === 1 ? "its" : "their"} cost isn't known.</p>` : ""}
-            <p class="admin-fulfilment__muted">For reference, live quotes on 13 December 2026 were R128.86 for one flyer to Sandton or Cape Town. Check current prices with <a href="/admin/courier-test-quote">Test quote</a>.</p>
+            <p class="admin-fulfilment__muted">For reference, live quotes on 13 December 2026 for one flyer were R128.86 door to door (Sandton or Cape Town) against the R90 door fee, and R97.01 to a Small locker compartment against the R60 locker fee. Check current prices with <a href="/admin/courier-test-quote">Test quote</a>.</p>
           </div>
         </div>
 

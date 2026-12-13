@@ -6,7 +6,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { courierGuyConfig } from "../config/courierGuy.js";
 import { prisma } from "../config/prisma.js";
-import { CourierCheckError, checkPickupPoints, checkTracking, checkWaybill, parsePickupPointQuery, readTrackingResponse, recordWebhookReceipt } from "./courierChecks.service.js";
+import {
+  CourierCheckError,
+  checkPickupPoints,
+  checkTracking,
+  checkWaybill,
+  parsePickupPointQuery,
+  previewCheckoutLockers,
+  previewLockerSelection,
+  readTrackingResponse,
+  recordWebhookReceipt,
+} from "./courierChecks.service.js";
 
 const restores: (() => void)[] = [];
 afterEach(() => {
@@ -44,6 +54,7 @@ function mockFetch(respond: (url: string) => Reply) {
       status: reply.status,
       headers: { get: (name: string) => (name.toLowerCase() === "content-type" ? (reply.contentType ?? "application/json") : null) },
       arrayBuffer: async () => buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength),
+      json: async () => JSON.parse(buf.toString("utf8")),
     };
   });
   return calls;
@@ -185,4 +196,39 @@ test("the checks module never creates a shipment: no POST and no /shipments book
   const source = readFileSync(new URL("./courierChecks.service.ts", import.meta.url), "utf8");
   assert.doesNotMatch(source, /method:\s*"POST"/);
   assert.doesNotMatch(source, /\/shipments["`]/);
+});
+
+// --- Milestone 206.9: checkout locker picker preview -------------------------------------
+
+test("206.9 checkout preview: checkout's own search (lockers only), with the customer picker still off", async () => {
+  enable({ lockerPickerEnabled: false });
+  const calls = mockFetch(() => ({ status: 200, json: { pickup_points: [{ pickup_point_id: "CG10", pickup_point_provider: "tcg-locker", name: "Woodmead Retail Park", address: { street_address: "1 Waterval Crescent South", local_area: "Sandton", code: "2191" }, status: "online" }] } }));
+  const result = await previewCheckoutLockers("Sandton");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.method, "GET");
+  assert.equal(calls[0]!.url, "https://courier.test/pickup-points?search=Sandton&type=locker");
+  assert.equal(result.lockers[0]!.id, "CG10");
+  assert.equal(result.lockers[0]!.provider, "tcg-locker");
+});
+
+test("206.9 checkout preview: Courier Guy failures are reported without HTTP 401", async () => {
+  enable();
+  mockFetch(() => ({ status: 401, json: {} }));
+  await assert.rejects(previewCheckoutLockers("Sandton"), (error: unknown) => error instanceof CourierCheckError && error.statusCode !== 401);
+});
+
+test("206.9 locker choice preview: shows exactly the Order columns checkout would save, and refuses a bad choice", () => {
+  const ok = previewLockerSelection({ id: "CG10", provider: "tcg-locker", name: "Woodmead Retail Park", address: "1 Waterval Crescent South, Sandton, 2191" });
+  assert.equal(ok.valid, true);
+  assert.deepEqual(ok.wouldSave, {
+    lockerPickupPointId: "CG10",
+    lockerPickupPointProvider: "tcg-locker",
+    lockerPickupPointName: "Woodmead Retail Park",
+    lockerPickupPointAddress: "1 Waterval Crescent South, Sandton, 2191",
+  });
+  const bad = previewLockerSelection({ id: "CG 10 <x>", name: "X" });
+  assert.equal(bad.valid, false);
+  assert.equal(bad.wouldSave, null);
+  assert.match(bad.errors.join(" "), /choose a Courier Guy locker/);
+  assert.equal(previewLockerSelection(undefined).valid, false);
 });

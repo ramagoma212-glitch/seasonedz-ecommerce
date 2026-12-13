@@ -350,12 +350,12 @@ test("206.6: LPF and ECO are the proposed preferred services; the preferred opti
   mockFetch(() => ({ status: 200, json: LIVE_STYLE_RATES }));
   const gauteng = await getTestQuote({ destination: SANDTON, parcels: [FLYER] });
   assert.deepEqual(gauteng.preferredServiceCodes, ["LPF", "ECO"]);
-  assert.deepEqual(gauteng.preferredOption, { code: "LPF", price: 128.86 });
+  assert.deepEqual({ code: gauteng.preferredOption?.code, price: gauteng.preferredOption?.price }, { code: "LPF", price: 128.86 });
 
   restores.pop()!();
   mockFetch(() => ({ status: 200, json: { rates: [{ rate: 128.86, service_level: { code: "ECO", name: "Economy" } }, { rate: 215.62, service_level: { code: "PRI", name: "Priority" } }] } }));
   const national = await getTestQuote({ destination: CAPE_TOWN, parcels: [FLYER] });
-  assert.deepEqual(national.preferredOption, { code: "ECO", price: 128.86 });
+  assert.deepEqual({ code: national.preferredOption?.code, price: national.preferredOption?.price }, { code: "ECO", price: 128.86 });
 
   // A stricter LPF limit makes LPF unavailable, so no preferred service is offered for Gauteng.
   restores.splice(0).reverse().forEach((r) => r());
@@ -412,4 +412,24 @@ test("206.8 locker test quote: needs a locker id from the search, never an addre
   const noProvider = mockFetch(() => ({ status: 200, json: RATES }));
   await getTestQuote({ destinationType: "locker", pickupPoint: { id: "CG341" }, parcels: [FLYER] });
   assert.equal("delivery_pickup_point_provider" in noProvider[0]!.body, false);
+});
+
+test("206.9 locker test quote: proposes the Small compartment first and says its fit is not checked until limits are entered", async () => {
+  enableCourier({ lockerServiceCodes: ["D2LS - ECO", "D2LM - ECO", "D2LL - ECO"] });
+  forbidDatabaseChanges();
+  mockFetch(() => ({
+    status: 200,
+    json: {
+      rates: [
+        { rate: 129.71, service_level: { code: "D2LM - ECO", name: "Door to Locker Medium" } },
+        { rate: 97.01, service_level: { code: "D2LS - ECO", name: "Door to Locker Small" } },
+      ],
+    },
+  }));
+  const result = await getTestQuote({ destinationType: "locker", pickupPoint: { id: "CG1079", provider: "tcg-locker", name: "Erasmia Crossing" }, parcels: [FLYER] });
+  assert.deepEqual(result.preferredServiceCodes, ["D2LS - ECO", "D2LM - ECO", "D2LL - ECO"]);
+  assert.equal(result.preferredOption?.code, "D2LS - ECO");
+  assert.equal(result.preferredOption?.price, 97.01);
+  assert.equal(result.preferredOption?.fitChecked, false);
+  assert.match(String(result.preferredOption?.note), /not entered/);
 });

@@ -52,6 +52,8 @@ export interface CourierGuyConfig {
   // selects from after quoting — see env.ts's own comment for the
   // reasoning (Milestone 140's real quote findings).
   autoBookingServiceCodes: string[];
+  // Milestone 206.9: locker compartment services, smallest first.
+  lockerServiceCodes: string[];
   // Legacy/reference only — not read by the current selection logic.
   defaultServiceCode: string | undefined;
   apiKey: string | undefined;
@@ -68,6 +70,7 @@ export const courierGuyConfig: CourierGuyConfig = {
   statusSyncEnabled: env.courierGuyStatusSyncEnabled,
   webhookSecret: env.courierGuyWebhookSecret,
   autoBookingServiceCodes: env.courierGuyAutoBookingServiceCodes,
+  lockerServiceCodes: env.courierGuyLockerServiceCodes,
   defaultServiceCode: env.courierGuyDefaultServiceCode,
   apiKey: env.courierGuyApiKey,
   baseUrl: env.courierGuyBaseUrl,

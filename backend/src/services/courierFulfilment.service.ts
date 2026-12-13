@@ -901,6 +901,7 @@ export interface CourierIntegrationStatus {
   dispatchAddress: { company: string | null; streetAddress: string | null; localArea: string | null; city: string | null; zone: string | null; code: string | null };
   dispatchContactConfigured: boolean;
   approvedServiceCodes: string[];
+  lockerServiceCodes: string[];
   webhook: { secretConfigured: boolean; url: string; lastEventAt: Date | null };
   recentErrors: { orderNumber: string; type: string; message: string; createdAt: Date }[];
 }
@@ -951,6 +952,7 @@ export async function getCourierIntegrationStatus(): Promise<CourierIntegrationS
     },
     dispatchContactConfigured: Boolean(courierGuyConfig.collectionContact.name && (courierGuyConfig.collectionContact.phone || courierGuyConfig.collectionContact.email)),
     approvedServiceCodes: courierGuyConfig.autoBookingServiceCodes,
+    lockerServiceCodes: courierGuyConfig.lockerServiceCodes,
     webhook: {
       secretConfigured: Boolean(courierGuyConfig.webhookSecret),
       url: COURIER_WEBHOOK_URL,

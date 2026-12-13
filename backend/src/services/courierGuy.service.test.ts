@@ -12,8 +12,13 @@ import {
   CourierBookingError,
   CourierLockerError,
   CourierQuoteError,
+  applyServiceLimits,
   autoBookAfterPacking,
   autoQuoteForOrder,
+  chooseServiceOption,
+  fetchCheckoutLockers,
+  parcelFitsSize,
+  serviceCodesFor,
   bookCourierShipment,
   bookingBlockReason,
   costLimitDecision,
@@ -516,4 +521,121 @@ test("locker search validates the query and returns cleaned results", async () =
   await assert.rejects(searchCourierLockers("a"), CourierLockerError);
   const lockers = await searchCourierLockers("Sunny");
   assert.deepEqual(lockers, [{ id: "LKR-9", provider: null, name: "Sunnypark Locker", address: "Esselen St, Sunnyside" }]);
+});
+
+// --- Milestone 206.9: locker compartments and checkout locker search ---------------------
+
+// Live service codes and prices from 13 December 2026 (one 0.5 kg flyer).
+const LOCKER_CODES = ["D2LS - ECO", "D2LM - ECO", "D2LL - ECO"];
+const LOCKER_RATES = {
+  rates: [
+    { service_level: { name: "Door to Locker Small", code: "D2LS - ECO", id: 278019 }, rate: 97.01 },
+    { service_level: { name: "Door to Locker Medium", code: "D2LM - ECO", id: 278020 }, rate: 129.71 },
+    { service_level: { name: "Door to Locker Large", code: "D2LL - ECO", id: 278021 }, rate: 191.84 },
+  ],
+};
+const lockerOptions = () =>
+  LOCKER_RATES.rates.map((r) => ({ serviceName: r.service_level.name, serviceLevelCode: r.service_level.code, serviceLevelId: String(r.service_level.id), price: r.rate, etaFrom: null, etaTo: null, providerReference: null }));
+const FLYER = { weightKg: 0.5, lengthCm: 35, widthCm: 25, heightCm: 3 };
+
+test("206.9 a parcel fits a size limit when turned to fit, side by side", () => {
+  assert.equal(parcelFitsSize(FLYER, [8, 60, 41]), true);
+  assert.equal(parcelFitsSize({ ...FLYER, heightCm: 9 }, [60, 41, 8]), false);
+  assert.equal(parcelFitsSize({ ...FLYER, lengthCm: 61 }, [60, 41, 8]), false);
+});
+
+test("206.9 lockers start with the Small compartment; with no limits entered the fit is not claimed as checked", () => {
+  const choice = chooseServiceOption(applyServiceLimits(lockerOptions(), [FLYER], []), LOCKER_CODES, []);
+  assert.equal(choice?.option.serviceLevelCode, "D2LS - ECO");
+  assert.equal(choice?.option.price, 97.01);
+  assert.equal(choice?.fitChecked, false);
+  assert.match(String(choice?.note), /limits for D2LS - ECO are not entered/);
+});
+
+test("206.9 a larger compartment is chosen only when the parcel's size or weight needs it", () => {
+  const sizeLimits = [
+    { code: "D2LS - ECO", maxWeightKg: 5, maxSizeCm: [60, 41, 8] as [number, number, number] },
+    { code: "D2LM - ECO", maxWeightKg: 10, maxSizeCm: [60, 41, 19] as [number, number, number] },
+  ];
+  const flat = chooseServiceOption(applyServiceLimits(lockerOptions(), [FLYER], sizeLimits), LOCKER_CODES, sizeLimits);
+  assert.equal(flat?.option.serviceLevelCode, "D2LS - ECO");
+  assert.equal(flat?.fitChecked, true);
+
+  const thick = { ...FLYER, heightCm: 12 };
+  const bySize = chooseServiceOption(applyServiceLimits(lockerOptions(), [thick], sizeLimits), LOCKER_CODES, sizeLimits);
+  assert.equal(bySize?.option.serviceLevelCode, "D2LM - ECO");
+  assert.match(String(bySize?.note), /Skipped D2LS - ECO: A parcel of 35 x 25 x 12 cm is larger than the 60 x 41 x 8 cm/);
+
+  const heavy = { ...FLYER, weightKg: 6 };
+  const byWeight = chooseServiceOption(applyServiceLimits(lockerOptions(), [heavy], sizeLimits), LOCKER_CODES, sizeLimits);
+  assert.equal(byWeight?.option.serviceLevelCode, "D2LM - ECO");
+  assert.match(String(byWeight?.note), /6 kg, more than the 5 kg/);
+});
+
+test("206.9 a compartment Courier Guy didn't offer is skipped; codes match however their spaces are typed", () => {
+  const options = lockerOptions().filter((o) => o.serviceLevelCode !== "D2LS - ECO");
+  const choice = chooseServiceOption(options, ["d2ls  -  eco", "D2LM -  ECO"], []);
+  assert.equal(choice?.option.serviceLevelCode, "D2LM - ECO");
+  assert.match(String(choice?.note), /D2LS - ECO: not offered/);
+});
+
+test("206.9 locker orders use the locker services; door orders keep the door services", () => {
+  enableCourier({ lockerServiceCodes: LOCKER_CODES, autoBookingServiceCodes: ["LPF", "ECO"] });
+  assert.deepEqual(serviceCodesFor("COURIER_LOCKER"), LOCKER_CODES);
+  assert.deepEqual(serviceCodesFor("COURIER_DOOR"), ["LPF", "ECO"]);
+});
+
+test("206.9 automatic booking never books a locker whose compartment limits aren't entered", async () => {
+  enableCourier({ autoBookingEnabled: true, lockerServiceCodes: LOCKER_CODES });
+  const db = fakeDb({ order: orderRow({ deliveryMethod: "COURIER_LOCKER", lockerPickupPointId: "CG10", lockerPickupPointProvider: "tcg-locker", deliveryStreetAddress: null }), settings: { bookingCostLimit: new Prisma.Decimal(200) } });
+  const calls = fakeFetch({ "/rates": { json: LOCKER_RATES } });
+  await autoBookAfterPacking("SG-2026-TEST");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_SKIPPED" && /not entered/.test(e.message)));
+});
+
+test("206.9 with limits entered (and automatic booking on, in a test only), a locker books the smallest compartment that fits", async () => {
+  enableCourier({ autoBookingEnabled: true, lockerServiceCodes: LOCKER_CODES });
+  const serviceParcelLimits = [
+    { code: "D2LS - ECO", maxWeightKg: 5, maxSizeCm: [60, 41, 3] },
+    { code: "D2LM - ECO", maxWeightKg: 10, maxSizeCm: [60, 41, 19] },
+  ];
+  // The order's parcel is 32 x 24 x 4 cm: too tall for the 3 cm test Small.
+  fakeDb({ order: orderRow({ deliveryMethod: "COURIER_LOCKER", lockerPickupPointId: "CG10", lockerPickupPointProvider: "tcg-locker", deliveryStreetAddress: null }), settings: { bookingCostLimit: new Prisma.Decimal(200), serviceParcelLimits } });
+  const calls = fakeFetch({ "/rates": { json: LOCKER_RATES }, "/shipments": { json: { id: 21, short_tracking_reference: "L21", rate: 129.71 } } });
+  await autoBookAfterPacking("SG-2026-TEST");
+  const body = calls.find((c) => c.url.endsWith("/shipments"))!.body!;
+  assert.equal(body.service_level_code, "D2LM - ECO");
+  assert.equal(body.delivery_pickup_point_id, "CG10");
+});
+
+test("206.9 checkout locker search asks for lockers only and never offers hidden or offline points", async () => {
+  enableCourier({ lockerPickerEnabled: true });
+  const calls = fakeFetch({
+    "/pickup-points": {
+      json: {
+        count: 4,
+        pickup_points: [
+          { pickup_point_id: "CG10", pickup_point_provider: "tcg-locker", name: "Woodmead Retail Park", address: { street_address: "1 Waterval Crescent South", local_area: "Sandton", code: "2191" }, is_hidden: false, status: "online" },
+          { pickup_point_id: "CG11", pickup_point_provider: "tcg-locker", name: "Hidden Locker", is_hidden: true, status: "online" },
+          { pickup_point_id: "CG12", pickup_point_provider: "tcg-locker", name: "Offline Locker", status: "offline" },
+          { pickup_point_id: "CG13", pickup_point_provider: "tcg-locker", name: "No Status Locker" },
+        ],
+      },
+    },
+  });
+  const lockers = await searchCourierLockers("Sandton");
+  assert.match(calls[0]!.url, /\/pickup-points\?search=Sandton&type=locker$/);
+  assert.deepEqual(lockers.map((l) => l.id), ["CG10", "CG13"]);
+  assert.equal(lockers[0]!.provider, "tcg-locker");
+});
+
+test("206.9 the owner's preview runs checkout's own search while the picker is off, but still needs Courier Guy on", async () => {
+  enableCourier({ lockerPickerEnabled: false });
+  fakeFetch({ "/pickup-points": { json: { pickup_points: [{ pickup_point_id: "CG10", pickup_point_provider: "tcg-locker", name: "Woodmead Retail Park", status: "online" }] } } });
+  await assert.rejects(searchCourierLockers("Sandton"), (error: unknown) => error instanceof CourierLockerError && error.statusCode === 503);
+  assert.deepEqual((await fetchCheckoutLockers("Sandton")).map((l) => l.id), ["CG10"]);
+  while (restores.length) restores.pop()!();
+  enableCourier({ enabled: false });
+  await assert.rejects(fetchCheckoutLockers("Sandton"), CourierLockerError);
 });

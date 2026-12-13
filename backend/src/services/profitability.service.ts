@@ -19,15 +19,23 @@ import { courierGuyConfig } from "../config/courierGuy.js";
 
 // A quote saved on the order (automatic or by staff) when no estimate was
 // recorded: the proposed preferred service, else the cheapest one offered.
+const normCode = (code: string) => code.trim().toUpperCase().replace(/\s+/g, " ");
+
+// Milestone 206.9: locker orders are estimated on the locker compartment
+// services (smallest first), other courier orders on the door services.
+export function estimateCodesFor(deliveryMethod: string): readonly string[] {
+  return deliveryMethod === "COURIER_LOCKER" ? courierGuyConfig.lockerServiceCodes : courierGuyConfig.autoBookingServiceCodes;
+}
+
 export function estimateFromSavedQuote(raw: unknown, approvedCodes: readonly string[]): number | null {
   if (!Array.isArray(raw)) return null;
   const options = raw
     .filter((o): o is { serviceLevelCode?: unknown; price?: unknown; unavailableReason?: unknown } => Boolean(o) && typeof o === "object")
     .filter((o) => !o.unavailableReason && typeof o.price === "number" && Number.isFinite(o.price) && o.price > 0)
-    .map((o) => ({ code: typeof o.serviceLevelCode === "string" ? o.serviceLevelCode.trim().toUpperCase() : "", price: o.price as number }));
+    .map((o) => ({ code: typeof o.serviceLevelCode === "string" ? normCode(o.serviceLevelCode) : "", price: o.price as number }));
   if (options.length === 0) return null;
   for (const code of approvedCodes) {
-    const matches = options.filter((o) => o.code === code.trim().toUpperCase());
+    const matches = options.filter((o) => o.code === normCode(code));
     if (matches.length) return Math.min(...matches.map((o) => o.price));
   }
   return Math.min(...options.map((o) => o.price));
@@ -418,7 +426,7 @@ export async function getProfitReport(rawPeriod: unknown): Promise<ProfitReport>
       courierEstimated:
         dec(order.shipping?.courierEstimatedCost) ??
         (partsQuoted === null ? null : round2(partsQuoted)) ??
-        estimateFromSavedQuote(order.shipping?.courierQuoteOptions, courierGuyConfig.autoBookingServiceCodes),
+        estimateFromSavedQuote(order.shipping?.courierQuoteOptions, estimateCodesFor(order.deliveryMethod)),
       packagingCost: dec(order.shipping?.packagingCost),
     });
     return {

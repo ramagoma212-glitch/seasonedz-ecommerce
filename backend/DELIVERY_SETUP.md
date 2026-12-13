@@ -832,3 +832,30 @@ Run on the live site with the owner signed in. Nothing was booked or saved, and 
 - A locker price for one test flyer (0.5 kg, 35 x 25 x 3 cm) to Erasmia Crossing (CG1079) came back as three Door to Locker services, priced by compartment size: D2LS - ECO R97.01, D2LM - ECO R129.71, D2LL - ECO R191.84 (incl. VAT, with a locker fuel surcharge). Against the R60 locker fee the cheapest is a R37.01 shortfall.
 - The locker service codes are `D2LS - ECO`, `D2LM - ECO` and `D2LL - ECO`, not LPF or ECO. Before locker booking is ever switched on, the owner must confirm which compartment size the flyer uses (the flyer size has not been checked against Courier Guy's compartment sizes) and the preferred locker code must be set to match.
 - Waybill and tracking remain unproven: they need a shipment booked by the owner in the Courier Guy portal.
+
+## Milestone 206.9: locker compartments, checkout locker choice and book costs
+
+Customer prices are unchanged: collection free, locker R60, door R90, free delivery from R350. Booking and automatic booking stay off.
+
+### Book costs (entered 13 December 2026, owner figures)
+
+ABC R30, Old Testament R55, New Testament R55, Mindfulness R63 (the physical books only). Bundle costs are worked out from their parts: the Old and New Testament bundle is R110. Bundles with markers or crayons stay incomplete until those costs are entered under Admin, Profit, Product costs. Historical orders were not changed: the profit report uses today's costs for them and marks them as such.
+
+### Locker compartments
+
+Locker orders now use their own services, smallest first: `D2LS - ECO` (Small), `D2LM - ECO` (Medium), `D2LL - ECO` (Large). These are the codes Courier Guy returned in live quotes on 13 December 2026. The list can be changed with `COURIER_GUY_LOCKER_SERVICE_CODES` in Render, but the default already matches.
+
+- The Small compartment is tried first. A larger one is used only when the parcel is too heavy or too large for the smaller one, or the smaller one was not offered.
+- Fit can only be checked once the compartment limits are entered under Courier settings, Service limits per parcel, one line each, for example `D2LS - ECO: weight kg, length x width x height cm` with the figures Courier Guy confirms for the account. No sizes are assumed: none were published where they could be checked.
+- Until those limits are entered, quotes and the profit estimate use Small, and the Test quote says the fit has not been checked. Automatic booking never books a locker order without entered limits, even if automatic booking is switched on.
+- Door orders keep `COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` (should be `LPF,ECO`).
+
+### Checkout locker choice
+
+The checkout locker search now asks Courier Guy for lockers only (`type=locker`) and never offers a point marked hidden or not online. Courier checks, section 5, runs this exact search and the checkout locker list while the checkout picker is still off, and shows the fields an order would save for the chosen locker (through the same order validation and saving code). No order is created.
+
+To switch the picker on for customers: set `COURIER_GUY_LOCKER_PICKER_ENABLED=true` in Render. Customers then must pick a locker for locker delivery, and staff still approve every booking.
+
+### Tracking webhook
+
+Tracking messages are logged only (observe only) by default. See Milestone 206.8 for registering the webhook in the Courier Guy portal and switching on `COURIER_GUY_STATUS_SYNC_ENABLED`.

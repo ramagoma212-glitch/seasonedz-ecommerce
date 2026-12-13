@@ -60,6 +60,10 @@ export const getCourierChecks = () => adminRequest("/admin/courier/checks", { me
 export const checkPickupPoints = (search, type) =>
   adminRequest(`/admin/courier/checks/pickup-points?search=${encodeURIComponent(search)}&type=${encodeURIComponent(type || "locker")}`, { method: "GET" });
 export const checkTracking = (reference) => adminRequest(`/admin/courier/checks/tracking?reference=${encodeURIComponent(reference)}`, { method: "GET" });
+// Milestone 206.9: checkout's own locker search and the saved locker
+// fields, previewed by the owner while the checkout picker is off.
+export const previewCheckoutLockers = (q) => adminRequest(`/admin/courier/checks/checkout-lockers?q=${encodeURIComponent(q)}`, { method: "GET" });
+export const previewLockerSelection = (lockerPickupPoint) => post("/admin/courier/checks/locker-selection", { lockerPickupPoint });
 export const setTrackingMode = (observeOnly) => adminRequest("/admin/courier/checks/tracking-mode", { method: "PUT", body: JSON.stringify({ observeOnly }) });
 
 // Same PDF-or-link handling as openWaybill, for a shipment booked in the

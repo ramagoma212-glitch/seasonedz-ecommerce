@@ -113,6 +113,25 @@ function cleanLockerText(raw: unknown, max: number): string | null {
   return text ? text.slice(0, max) : null;
 }
 
+// Milestone 206.9: the Order columns a chosen locker is saved into. One
+// place, used by order creation and by the owner's checkout preview, so the
+// preview shows exactly what an order would store.
+export function lockerColumnsFor(point: ValidatedLockerPickupPoint | null | undefined) {
+  return {
+    lockerPickupPointId: point?.id ?? null,
+    lockerPickupPointProvider: point?.provider ?? null,
+    lockerPickupPointName: point?.name ?? null,
+    lockerPickupPointAddress: point?.address ?? null,
+  };
+}
+
+// The same check order creation runs on a chosen locker, for the preview.
+export function validateLockerPickupPoint(raw: unknown): { point: ValidatedLockerPickupPoint | null; errors: ValidationErrorDetail[] } {
+  const errors: ValidationErrorDetail[] = [];
+  const point = extractLockerPickupPoint(raw ?? {}, errors);
+  return { point, errors };
+}
+
 // Shape-only: an id the customer picked for their own delivery. Staff see
 // it and approve every booking before anything is sent to the courier.
 function extractLockerPickupPoint(raw: unknown, errors: ValidationErrorDetail[]): ValidatedLockerPickupPoint | null {

@@ -539,7 +539,17 @@ const courierGuyAutoBookingEnabled = getEnv("COURIER_GUY_AUTO_BOOKING_ENABLED", 
 // for this account. Automatic booking stays off regardless.
 const courierGuyAutoBookingServiceCodes = getEnv("COURIER_GUY_AUTO_BOOKING_SERVICE_CODES", "LPF,ECO")
   .split(",")
-  .map((code) => code.trim().toUpperCase())
+  .map((code) => code.trim().toUpperCase().replace(/\s+/g, " "))
+  .filter((code) => code.length > 0);
+
+// Milestone 206.9: locker orders use their own services. Live quotes on 13
+// December 2026 offered Door to Locker by compartment size, cheapest first:
+// "D2LS - ECO" (Small), "D2LM - ECO" (Medium), "D2LL - ECO" (Large). The
+// order here is the order tried: the smallest offered size whose limits the
+// parcel fits is chosen, so a larger compartment is only used when needed.
+const courierGuyLockerServiceCodes = getEnv("COURIER_GUY_LOCKER_SERVICE_CODES", "D2LS - ECO,D2LM - ECO,D2LL - ECO")
+  .split(",")
+  .map((code) => code.trim().toUpperCase().replace(/\s+/g, " "))
   .filter((code) => code.length > 0);
 
 // Version 7, Milestone 139: the original single fixed service code.
@@ -831,6 +841,7 @@ export const env = {
   // logging, never in a customer-facing response.
   courierGuyAutoBookingEnabled,
   courierGuyAutoBookingServiceCodes,
+  courierGuyLockerServiceCodes,
   // Legacy/reference only — not read by the current selection logic.
   courierGuyDefaultServiceCode,
   // Courier Guy automatic status sync — see the block above.

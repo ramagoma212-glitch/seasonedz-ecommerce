@@ -4,7 +4,7 @@ import { prisma } from "../config/prisma.js";
 import { calculateDeliveryFee, calculateGiftWrapFee } from "../utils/money.js";
 import { generateOrderNumber } from "../utils/orderNumber.js";
 import { GIFT_WRAP_FEE_PER_ITEM } from "../config/giftWrap.js";
-import type { ValidatedOrderInput } from "../validators/order.validator.js";
+import { lockerColumnsFor, type ValidatedOrderInput } from "../validators/order.validator.js";
 import { verifyReferralCapture, captureAgeInDays } from "../utils/referralAttributionToken.js";
 import { getReferralProgrammeSettings } from "./referralProgrammeSettings.service.js";
 import { getDeliveryRates } from "./deliverySettings.service.js";
@@ -1000,10 +1000,7 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
         deliveryNotes: input.deliveryAddress?.deliveryNotes ?? null,
         deliveryMethod: input.deliveryMethod as DeliveryMethod,
         collectionCity: input.collectionCity,
-        lockerPickupPointId: input.lockerPickupPoint?.id ?? null,
-        lockerPickupPointProvider: input.lockerPickupPoint?.provider ?? null,
-        lockerPickupPointName: input.lockerPickupPoint?.name ?? null,
-        lockerPickupPointAddress: input.lockerPickupPoint?.address ?? null,
+        ...lockerColumnsFor(input.lockerPickupPoint),
         // A zero-total order is genuinely complete the moment it's
         // created — there is nothing left to confirm, so it jumps
         // straight past PENDING, the same way payfast.service.ts's own

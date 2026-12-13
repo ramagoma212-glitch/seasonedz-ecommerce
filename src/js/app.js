@@ -51,6 +51,7 @@ import { ApiError, ApiUnavailableError } from "./apiClient.js";
 import { buildOrderPayload, createOrder } from "./api/ordersApi.js";
 import { previewCouponCode } from "./api/couponApi.js";
 import { searchLockers } from "./api/deliveryApi.js";
+import { lockerFieldsFromChoice, lockerPickupPointFromFields, renderLockerChoices } from "./lockerChoice.js";
 import { clearReferralAttribution, markReferralAttributionPendingOrder } from "./referral.js";
 import { submitEnquiry } from "./api/enquiriesApi.js";
 import { subscribeToNewsletter } from "./api/newsletterApi.js";
@@ -1230,26 +1231,10 @@ function adjustQuantity(buttonEl, delta) {
 // clear a field's error as soon as the customer edits it, and create a
 // demo order on success. Delegated (like everything else here) since
 // the form only exists while #main-content is showing the checkout page.
-// Milestone 206: checkout locker picker. Results come from the server
+// Milestone 206: checkout locker picker. The list itself is drawn by
+// lockerChoice.js (shared with the owner's preview since 206.9). Results come from the server
 // (which cleans them); they are still escaped here. Picking a result fills
 // the hidden lockerId/lockerName/lockerProvider/lockerAddress inputs.
-function renderLockerChoices(lockers) {
-  return lockers
-    .map(
-      (locker) => `
-      <li>
-        <label class="locker-option">
-          <input type="radio" name="lockerChoice" value="${escapeHtml(locker.id)}" data-name="${escapeHtml(locker.name)}" data-provider="${escapeHtml(locker.provider || "")}" data-address="${escapeHtml(locker.address || "")}" />
-          <span class="locker-option__text">
-            <strong>${escapeHtml(locker.name)}</strong>
-            ${locker.address ? `<span class="locker-option__address">${escapeHtml(locker.address)}</span>` : ""}
-          </span>
-        </label>
-      </li>`
-    )
-    .join("");
-}
-
 async function runLockerSearch(picker) {
   const input = picker.querySelector("[data-locker-search]");
   const status = picker.querySelector("[data-locker-status]");
@@ -1301,11 +1286,7 @@ function setupCheckoutLockerPicker() {
     if (event.target.name !== "lockerChoice") return;
     const form = event.target.closest("#checkout-form");
     if (!form) return;
-    const choice = event.target;
-    form.querySelector('[name="lockerId"]').value = choice.value;
-    form.querySelector('[name="lockerName"]').value = choice.dataset.name || "";
-    form.querySelector('[name="lockerProvider"]').value = choice.dataset.provider || "";
-    form.querySelector('[name="lockerAddress"]').value = choice.dataset.address || "";
+    for (const [name, value] of Object.entries(lockerFieldsFromChoice(event.target))) form.querySelector(`[name="${name}"]`).value = value;
     clearFieldError(form, "lockerId");
   });
 }
@@ -1871,7 +1852,7 @@ async function handleCheckoutSubmit(form) {
         : undefined,
     collectionCity: data.deliveryMethod === "COLLECTION" ? data.collectionCity : undefined,
     lockerPickupPoint: lockerChosen
-      ? { id: data.lockerId, name: data.lockerName, provider: data.lockerProvider || undefined, address: data.lockerAddress || undefined }
+      ? lockerPickupPointFromFields(data)
       : undefined,
     deliveryNotes: (data.deliveryNotes || "").trim(),
     paymentMethod: data.paymentMethod,

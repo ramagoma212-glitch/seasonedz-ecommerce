@@ -4,7 +4,15 @@
 
 import type { NextFunction, Request, Response } from "express";
 import { sendError, sendSuccess } from "../utils/apiResponse.js";
-import { CourierCheckError, checkPickupPoints, checkTracking, checkWaybill, listWebhookReceipts } from "../services/courierChecks.service.js";
+import {
+  CourierCheckError,
+  checkPickupPoints,
+  checkTracking,
+  checkWaybill,
+  listWebhookReceipts,
+  previewCheckoutLockers,
+  previewLockerSelection,
+} from "../services/courierChecks.service.js";
 import { getCourierIntegrationStatus } from "../services/courierFulfilment.service.js";
 import { CourierSettingsError, getCourierSettings, setTrackingSyncObserveOnly } from "../services/courierSettings.service.js";
 
@@ -71,6 +79,19 @@ export const courierCheckTrackingHandler = adminOnly(async (req, res, adminUserI
   const result = await checkTracking(query(req).reference);
   console.info(`[courier-guy] tracking check by admin=${adminUserId}: ${result.attempts.map((a) => a.status ?? "none").join("/")}`);
   sendSuccess(res, { message: "Tracking lookup checked. Nothing was changed.", data: result });
+});
+
+// Milestone 206.9: checkout's own locker search, with the picker still off.
+export const courierCheckoutLockersPreviewHandler = adminOnly(async (req, res, adminUserId) => {
+  const result = await previewCheckoutLockers(query(req).q);
+  console.info(`[courier-guy] checkout locker preview by admin=${adminUserId}: ${result.lockers.length} shown`);
+  sendSuccess(res, { message: "Checkout locker search previewed. Nothing was saved.", data: result });
+});
+
+// What an order would store for the chosen locker. No order is created.
+export const courierLockerSelectionPreviewHandler = adminOnly(async (req, res) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  sendSuccess(res, { message: "Locker choice checked. No order was created.", data: previewLockerSelection(body.lockerPickupPoint) });
 });
 
 export const courierTrackingModeHandler = adminOnly(async (req, res) => {

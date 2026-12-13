@@ -301,7 +301,7 @@ test("service weight limits mark a service unavailable instead of hiding it", ()
     { serviceName: "Economy", serviceLevelCode: "ECO", serviceLevelId: "2", price: 95, etaFrom: null, etaTo: null, providerReference: null },
   ];
   const parcels = [{ weightKg: 1.8, lengthCm: 35, widthCm: 25, heightCm: 4 }];
-  const limited = applyServiceLimits(options, parcels, [{ code: "LOX", maxWeightKg: 1.5 }]);
+  const limited = applyServiceLimits(options, parcels, [{ code: "LOX", maxWeightKg: 1.5, maxSizeCm: null }]);
   assert.match(String(limited[0]!.unavailableReason), /1.8 kg, more than the 1.5 kg this service allows/);
   assert.equal(limited[1]!.unavailableReason, null);
 });
