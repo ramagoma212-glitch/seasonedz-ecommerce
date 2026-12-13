@@ -3,7 +3,8 @@
 import { test, mock } from "node:test";
 import assert from "node:assert/strict";
 import { prisma } from "../config/prisma.js";
-import { applyCourierStatusEvent, ORDER_STATUS_FORWARD_LINE, KNOWN_STATUS_STAGE } from "./courierStatusSync.service.js";
+import { applyCourierStatusEvent, ORDER_STATUS_FORWARD_LINE, KNOWN_STATUS_STAGE, parcelDeliveryState } from "./courierStatusSync.service.js";
+import { parseCourierWebhookPayload } from "./courierWebhook.service.js";
 import { ALLOWED_TRANSITIONS } from "./adminOrderStatus.service.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -72,6 +73,12 @@ function wireStubs(shipment: ReturnType<typeof shipmentRow> | null) {
     eventType: "COURIER_COLLECTED",
   }));
   const notificationUpdate = stub(prisma.notification, "update", async () => ({}));
+  // Milestone 206.11: the resolver also looks at shipment parts and
+  // parcel references; never let those reach the real database.
+  const partFindMany = stub(prisma.courierShipmentPart, "findMany", async () => []);
+  const partUpdate = stub(prisma.courierShipmentPart, "update", async () => ({}));
+  const shippingFindUnique = stub(prisma.shipping, "findUnique", async () => null);
+  const courierEventCreate = stub(prisma.courierEvent, "create", async () => ({}));
   return {
     shippingUpdate,
     orderUpdate,
@@ -91,6 +98,10 @@ function wireStubs(shipment: ReturnType<typeof shipmentRow> | null) {
       notificationUpdateMany.restore();
       notificationFindUnique.restore();
       notificationUpdate.restore();
+      partFindMany.restore();
+      partUpdate.restore();
+      shippingFindUnique.restore();
+      courierEventCreate.restore();
     },
   };
 }
@@ -405,4 +416,201 @@ test("KNOWN_STATUS_STAGE covers exactly the evidence-based vocabulary and nothin
     "returned-to-sender",
   ];
   assert.deepEqual(Object.keys(KNOWN_STATUS_STAGE).sort(), expectedKeys.sort());
+});
+
+// --- Milestone 206.11: several shipments, several parcels ----------------
+
+// An in-memory order with its shipping record and shipment parts. Every
+// prisma call the sync makes is answered from here, and the order lookup
+// the notification and history steps make returns nothing, so no email,
+// notification or courier history is ever attempted by these tests.
+function memoryOrder(options: { parts?: { id: string; status?: string; shipmentId: string; parcelReferences?: string[] }[]; parcelReferences?: string[]; shipmentId?: string | null; orderStatus?: string; shippingStatus?: string }) {
+  const state = {
+    order: { id: "order-m", orderNumber: "SG-2026-M2611", status: options.orderStatus ?? "PROCESSING", deliveryMethod: "COURIER_LOCKER", items: [{ productType: "PHYSICAL" }] },
+    shipping: {
+      id: "shipping-m",
+      status: options.shippingStatus ?? "PACKING",
+      courierShipmentId: options.shipmentId ?? null,
+      trackingNumber: null as string | null,
+      courierParcelReferences: options.parcelReferences ?? null,
+      courierParcelsDelivered: null as string[] | null,
+      deliveredAt: null as Date | null,
+    },
+    parts: (options.parts ?? []).map((p, i) => ({
+      id: p.id,
+      orderId: "order-m",
+      partIndex: i + 1,
+      status: p.status ?? "BOOKED",
+      courierShipmentId: p.shipmentId,
+      trackingNumber: null as string | null,
+      parcelReferences: p.parcelReferences ?? null,
+      deliveredParcelReferences: null as string[] | null,
+      trackingStage: null as string | null,
+      lastCourierStatus: null as string | null,
+      deliveredAt: null as Date | null,
+    })),
+    history: [] as { oldStatus: string; newStatus: string }[],
+  };
+  const shippingView = () => ({ ...state.shipping, order: { ...state.order } });
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const idsIn = (where: any, field: string): string[] => (where?.OR ?? []).flatMap((c: any) => c[field]?.in ?? []);
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const parcelIn = (where: any, field: string): string[] => (where?.OR ?? []).flatMap((c: any) => c[field]?.array_contains ?? []);
+  const stubs = [
+    stub(prisma, "$transaction", async (callback: (tx: typeof prisma) => unknown) => callback(prisma)),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stub(prisma.shipping, "findMany", async (args: any) => {
+      const ids = [...idsIn(args.where, "courierShipmentId"), ...idsIn(args.where, "trackingNumber")];
+      const parcels = parcelIn(args.where, "courierParcelReferences");
+      const s = state.shipping;
+      const hit = (s.courierShipmentId && ids.includes(s.courierShipmentId)) || (s.courierParcelReferences ?? []).some((r) => parcels.includes(r));
+      return hit ? [shippingView()] : [];
+    }),
+    stub(prisma.shipping, "findUnique", async () => shippingView()),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stub(prisma.shipping, "update", async (args: any) => Object.assign(state.shipping, args.data)),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stub(prisma.courierShipmentPart, "findMany", async (args: any) => {
+      if (args.where?.orderId) return state.parts.map((p) => ({ ...p }));
+      const ids = [...idsIn(args.where, "courierShipmentId"), ...idsIn(args.where, "trackingNumber")];
+      const parcels = parcelIn(args.where, "parcelReferences");
+      return state.parts.filter((p) => p.status === "BOOKED" && (ids.includes(p.courierShipmentId) || (p.parcelReferences ?? []).some((r) => parcels.includes(r)))).map((p) => ({ ...p }));
+    }),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stub(prisma.courierShipmentPart, "update", async (args: any) => Object.assign(state.parts.find((p) => p.id === args.where.id)!, args.data)),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stub(prisma.order, "update", async (args: any) => Object.assign(state.order, args.data)),
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stub(prisma.orderStatusHistory, "create", async (args: any) => state.history.push({ oldStatus: args.data.oldStatus, newStatus: args.data.newStatus })),
+    stub(prisma.order, "findUnique", async () => null),
+    stub(prisma.courierEvent, "create", async () => ({})),
+  ];
+  return {
+    state,
+    restore: async () => {
+      await flushAsync();
+      stubs.forEach((s) => s.restore());
+    },
+  };
+}
+
+const event = (id: string, status: string, extra: Partial<{ mentionedReferences: string[] }> = {}) =>
+  applyCourierStatusEvent({ candidateIdentifiers: [id], rawStatus: status, providerEventAt: null, ...extra });
+
+test("206.11 an order sent as two locker shipments is delivered only when both shipments are delivered", async () => {
+  const m = memoryOrder({ parts: [{ id: "p1", shipmentId: "S1" }, { id: "p2", shipmentId: "S2" }] });
+  try {
+    const first = await event("S1", "delivered");
+    assert.deepEqual(first, { outcome: "shipment_updated", stage: "DELIVERED", orderNumber: "SG-2026-M2611", shipment: 1, shipmentsAtStage: 1, totalShipments: 2 });
+    assert.equal(m.state.order.status, "PROCESSING");
+    assert.equal(m.state.shipping.status, "PACKING");
+    assert.equal(m.state.parts[0]!.trackingStage, "DELIVERED");
+    assert.ok(m.state.parts[0]!.deliveredAt instanceof Date);
+
+    // A repeat of the same message changes nothing.
+    assert.equal((await event("S1", "delivered")).outcome, "no_op");
+
+    const second = await event("S2", "delivered");
+    assert.equal(second.outcome, "applied");
+    assert.equal(second.outcome === "applied" && second.stage, "DELIVERED");
+    assert.equal(second.outcome === "applied" && second.orderStatusChanged, true);
+    assert.equal(m.state.order.status, "DELIVERED");
+    assert.equal(m.state.shipping.status, "DELIVERED");
+    assert.deepEqual(m.state.history, [{ oldStatus: "PROCESSING", newStatus: "DELIVERED" }]);
+  } finally {
+    await m.restore();
+  }
+});
+
+test("206.11 the order follows the slowest shipment: collected only once every shipment is collected", async () => {
+  const m = memoryOrder({ parts: [{ id: "p1", shipmentId: "S1" }, { id: "p2", shipmentId: "S2" }] });
+  try {
+    assert.equal((await event("S1", "collected")).outcome, "shipment_updated");
+    assert.equal(m.state.shipping.status, "PACKING");
+    const both = await event("S2", "in-transit");
+    assert.equal(both.outcome === "applied" && both.stage, "IN_TRANSIT");
+    assert.equal(both.outcome === "applied" && both.shippingStatusChanged, true);
+    assert.equal(m.state.shipping.status, "SHIPPED");
+    // One shipment out for delivery does not put the order out for delivery.
+    assert.equal((await event("S1", "out-for-delivery")).outcome, "shipment_updated");
+    assert.equal(m.state.order.status, "PROCESSING");
+  } finally {
+    await m.restore();
+  }
+});
+
+test("206.11 a shipment that is not booked keeps the order from ever being marked delivered", async () => {
+  const m = memoryOrder({ parts: [{ id: "p1", shipmentId: "S1" }, { id: "p2", shipmentId: "S2", status: "FAILED" }] });
+  try {
+    assert.equal((await event("S1", "delivered")).outcome, "shipment_updated");
+    // The unbooked shipment's reference is never matched.
+    assert.equal((await event("S2", "delivered")).outcome, "unresolved_shipment");
+    assert.equal(m.state.order.status, "PROCESSING");
+    assert.equal(m.state.shipping.status, "PACKING");
+  } finally {
+    await m.restore();
+  }
+});
+
+test("206.11 a returned shipment is kept apart and the order is never marked delivered", async () => {
+  const m = memoryOrder({ parts: [{ id: "p1", shipmentId: "S1" }, { id: "p2", shipmentId: "S2" }] });
+  try {
+    const returned = await event("S1", "returned-to-sender");
+    assert.deepEqual(returned, { outcome: "applied", stage: "RETURNED", orderNumber: "SG-2026-M2611", orderStatusChanged: false, shippingStatusChanged: false });
+    assert.equal(m.state.parts[0]!.trackingStage, "RETURNED");
+    assert.equal((await event("S1", "delivered")).outcome, "no_op");
+    assert.equal((await event("S2", "delivered")).outcome, "shipment_updated");
+    assert.equal(m.state.order.status, "PROCESSING");
+  } finally {
+    await m.restore();
+  }
+});
+
+test("206.11 one shipment with two parcels: a message naming one parcel waits, the second completes delivery", async () => {
+  const m = memoryOrder({ shipmentId: "S9", parcelReferences: ["P-A", "P-B"], orderStatus: "OUT_FOR_DELIVERY", shippingStatus: "SHIPPED" });
+  try {
+    const one = await event("S9", "delivered", { mentionedReferences: ["S9", "P-A", "delivered"] });
+    assert.deepEqual(one, { outcome: "parcel_delivered", orderNumber: "SG-2026-M2611", deliveredParcels: 1, totalParcels: 2 });
+    assert.equal(m.state.order.status, "OUT_FOR_DELIVERY");
+    assert.deepEqual(m.state.shipping.courierParcelsDelivered, ["P-A"]);
+
+    // The same parcel again still waits.
+    assert.equal((await event("S9", "delivered", { mentionedReferences: ["P-A"] })).outcome, "parcel_delivered");
+
+    // Found by its parcel reference alone.
+    const two = await applyCourierStatusEvent({ candidateIdentifiers: ["P-B"], rawStatus: "delivered", providerEventAt: null, mentionedReferences: ["P-B"] });
+    assert.equal(two.outcome === "applied" && two.orderStatusChanged, true);
+    assert.equal(m.state.order.status, "DELIVERED");
+    assert.deepEqual(m.state.shipping.courierParcelsDelivered, ["P-A", "P-B"]);
+  } finally {
+    await m.restore();
+  }
+});
+
+test("206.11 one shipment with two parcels: a message about the whole shipment delivers it", async () => {
+  const m = memoryOrder({ shipmentId: "S9", parcelReferences: ["P-A", "P-B"], shippingStatus: "SHIPPED" });
+  try {
+    const whole = await event("S9", "delivered", { mentionedReferences: ["S9", "delivered"] });
+    assert.equal(whole.outcome === "applied" && whole.orderStatusChanged, true);
+    assert.equal(m.state.order.status, "DELIVERED");
+  } finally {
+    await m.restore();
+  }
+});
+
+test("206.11 parcel delivery state rules", () => {
+  const mentioned = (...refs: string[]) => new Set(refs);
+  assert.deepEqual(parcelDeliveryState(["A"], [], mentioned("A")), { complete: true, delivered: [], named: [] });
+  assert.deepEqual(parcelDeliveryState(["A", "B"], [], mentioned("S1")), { complete: true, delivered: [], named: [] });
+  assert.deepEqual(parcelDeliveryState(["A", "B"], [], mentioned("A", "B")), { complete: true, delivered: ["A", "B"], named: ["A", "B"] });
+  assert.deepEqual(parcelDeliveryState(["A", "B", "C"], ["A"], mentioned("B")), { complete: false, delivered: ["A", "B"], named: ["B"] });
+  assert.deepEqual(parcelDeliveryState(["A", "B"], ["A", "X"], mentioned("B")), { complete: true, delivered: ["A", "B"], named: ["B"] });
+});
+
+test("206.11 the webhook parser lists references found anywhere in the message", () => {
+  const parsed = parseCourierWebhookPayload({ shipment_id: 1234, status: "delivered", parcels: [{ tracking_reference: "P-A", status: "delivered" }], tracking_events: [{ parcel: { reference: "P-B" } }] });
+  assert.deepEqual(parsed.candidateIdentifiers, ["1234"]);
+  assert.ok(parsed.mentionedReferences.includes("P-A"));
+  assert.ok(parsed.mentionedReferences.includes("P-B"));
+  assert.ok(parsed.mentionedReferences.includes("1234"));
 });

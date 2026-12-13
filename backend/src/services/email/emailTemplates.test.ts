@@ -193,3 +193,14 @@ test("collection-ready email promises no opening hours", () => {
   assert.match(rendered.body, /agree a collection time/);
   assert.doesNotMatch(rendered.body, /\b\d{1,2}(:\d{2})?\s?(am|pm)\b/i);
 });
+
+test("206.11 courier stage emails list every tracking number of an order sent as separate shipments", () => {
+  const several = templates.renderCourierCollectedEmail({ ...ORDER_DATA, trackingNumber: "TCG1, TCG2", trackingUrl: null, trackingNumberCount: 2 });
+  assert.match(several.body, /Tracking numbers: TCG1, TCG2/);
+  assert.doesNotMatch(several.body, /Track with The Courier Guy/);
+  assert.match(several.body, /track-order\?order=/);
+  const one = templates.renderOutForDeliveryEmail({ ...ORDER_DATA, trackingNumber: "TCG9", trackingUrl: "https://example.com/t/TCG9", trackingNumberCount: 1 });
+  assert.match(one.body, /Tracking number: TCG9\nTrack with The Courier Guy: https:\/\/example.com\/t\/TCG9/);
+  const none = templates.renderOutForDeliveryEmail({ ...ORDER_DATA, trackingNumber: null, trackingUrl: null });
+  assert.doesNotMatch(none.body, /Tracking number/);
+});

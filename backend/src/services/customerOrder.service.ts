@@ -64,6 +64,9 @@ export interface CustomerOrderDetail {
     deliveryNotes: string | null;
   } | null;
   collectionCity: string | null;
+  // Milestone 206.11: the Courier Guy locker chosen at checkout (locker
+  // picker orders have no address of their own).
+  locker: { name: string; address: string | null } | null;
   items: Array<{
     productName: string;
     productSlug: string;
@@ -86,6 +89,9 @@ export interface CustomerOrderDetail {
     estimatedDelivery: Date | null;
     shippedAt: Date | null;
     deliveredAt: Date | null;
+    // Milestone 206.11: an order sent as separate shipments has one
+    // tracking number per shipment instead of one for the order.
+    shipments: { trackingNumber: string | null; trackingUrl: string | null }[];
   } | null;
   hasPhysicalItems: boolean;
   hasDigitalItems: boolean;
@@ -157,6 +163,7 @@ export async function getOrderForCustomer(orderNumber: string, customerId: strin
     include: {
       items: { include: firstItemImageInclude, orderBy: { createdAt: "asc" } },
       shipping: true,
+      courierShipmentParts: { where: { status: "BOOKED" }, orderBy: { partIndex: "asc" }, select: { trackingNumber: true, trackingUrl: true } },
     },
   });
 
@@ -193,6 +200,7 @@ export async function getOrderForCustomer(orderNumber: string, customerId: strin
             deliveryNotes: order.deliveryNotes,
           },
     collectionCity: order.collectionCity,
+    locker: order.lockerPickupPointName ? { name: order.lockerPickupPointName, address: order.lockerPickupPointAddress } : null,
     items: order.items.map((item) => ({
       productName: item.productName,
       productSlug: item.productSlug,
@@ -214,6 +222,7 @@ export async function getOrderForCustomer(orderNumber: string, customerId: strin
           estimatedDelivery: order.shipping.estimatedDelivery,
           shippedAt: order.shipping.shippedAt,
           deliveredAt: order.shipping.deliveredAt,
+          shipments: (order.courierShipmentParts ?? []).map((p) => ({ trackingNumber: p.trackingNumber, trackingUrl: p.trackingUrl })),
         }
       : null,
     ...computeComposition(order.items),

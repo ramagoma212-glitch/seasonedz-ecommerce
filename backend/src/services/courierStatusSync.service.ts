@@ -160,6 +160,11 @@ export interface CourierStatusEventInput {
   // and it parsed to a plausible date. Never required — see
   // resolveEventTimestamp() in courierWebhook.service.ts.
   providerEventAt: Date | null;
+  // Milestone 206.11: every reference-like value found anywhere in the
+  // payload (see courierWebhook.service.ts). Used only to tell which
+  // parcels of a multi-parcel shipment an event names; never to find the
+  // shipment itself (candidateIdentifiers does that).
+  mentionedReferences?: string[];
 }
 
 export type CourierStatusEventOutcome =
@@ -168,41 +173,103 @@ export type CourierStatusEventOutcome =
   | { outcome: "unmapped_status"; rawStatus: string }
   | { outcome: "no_op"; stage: CourierSyncStage; reason: "duplicate_or_behind" }
   | { outcome: "informational"; stage: "READY_FOR_PICKUP" | "EXCEPTION"; orderNumber: string }
-  | { outcome: "applied"; stage: CourierSyncStage; orderNumber: string; orderStatusChanged: boolean; shippingStatusChanged: boolean };
+  | { outcome: "applied"; stage: CourierSyncStage; orderNumber: string; orderStatusChanged: boolean; shippingStatusChanged: boolean }
+  // Milestone 206.11: some parcels of a multi-parcel shipment reported
+  // delivered; the order waits for the rest.
+  | { outcome: "parcel_delivered"; orderNumber: string; deliveredParcels: number; totalParcels: number }
+  // Milestone 206.11: one shipment of an order sent as several moved on;
+  // the order follows only when every shipment has reached that stage.
+  | { outcome: "shipment_updated"; stage: CourierSyncStage; orderNumber: string; shipment: number; shipmentsAtStage: number; totalShipments: number };
 
-async function resolveShipmentByIdentifiers(candidateIdentifiers: string[]) {
+const resolvedShippingSelect = {
+  id: true,
+  status: true,
+  courierParcelReferences: true,
+  courierParcelsDelivered: true,
+  order: {
+    select: {
+      id: true,
+      orderNumber: true,
+      status: true,
+      deliveryMethod: true,
+      items: { select: { productType: true } },
+    },
+  },
+} satisfies Prisma.ShippingSelect;
+
+const resolvedPartSelect = {
+  id: true,
+  orderId: true,
+  partIndex: true,
+  trackingStage: true,
+  parcelReferences: true,
+  deliveredParcelReferences: true,
+} satisfies Prisma.CourierShipmentPartSelect;
+
+type ResolvedShipping = Prisma.ShippingGetPayload<{ select: typeof resolvedShippingSelect }>;
+type ResolvedPart = Prisma.CourierShipmentPartGetPayload<{ select: typeof resolvedPartSelect }>;
+type TrackingTarget = { kind: "shipping"; shipment: ResolvedShipping } | { kind: "part"; shipment: ResolvedShipping; part: ResolvedPart };
+
+function jsonStrings(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === "string" && v.trim() !== "").map((v) => v.trim()) : [];
+}
+
+// Matches a tracking message to a stored shipment. Only ever references
+// Courier Guy gave this backend when booking (shipment id, tracking
+// number, parcel references), never an order number from the message.
+// Anything ambiguous is treated as unmatched rather than guessed.
+async function resolveTrackingTarget(candidateIdentifiers: string[]): Promise<TrackingTarget | null> {
   const cleaned = [...new Set(candidateIdentifiers.map((id) => id.trim()).filter((id) => id.length > 0))];
   if (cleaned.length === 0) return null;
 
+  // 1. An order sent as one shipment.
   const rows = await prisma.shipping.findMany({
     where: { OR: [{ courierShipmentId: { in: cleaned } }, { trackingNumber: { in: cleaned } }] },
-    select: {
-      id: true,
-      status: true,
-      order: {
-        select: {
-          id: true,
-          orderNumber: true,
-          status: true,
-          deliveryMethod: true,
-          items: { select: { productType: true } },
-        },
-      },
-    },
+    select: resolvedShippingSelect,
   });
+  if (rows.length > 1) return null;
+  if (rows.length === 1) return { kind: "shipping", shipment: rows[0]! };
 
-  // Genuinely ambiguous (should never happen with real provider data —
-  // identifiers are provider-issued and expected unique) is treated as
-  // unresolved rather than guessing which row is the real one.
-  if (rows.length !== 1) return null;
-  return rows[0];
+  // 2. Milestone 206.11: one shipment of an order sent as several.
+  const parts = await prisma.courierShipmentPart.findMany({
+    where: { status: "BOOKED", OR: [{ courierShipmentId: { in: cleaned } }, { trackingNumber: { in: cleaned } }] },
+    select: resolvedPartSelect,
+  });
+  if (parts.length > 1) return null;
+  if (parts.length === 1) return partTarget(parts[0]!);
+
+  // 3. Milestone 206.11: a message naming only a parcel reference.
+  const parcelMatch = cleaned.map((ref) => ({ array_contains: [ref] }));
+  const byParcel = await prisma.shipping.findMany({ where: { OR: parcelMatch.map((f) => ({ courierParcelReferences: f })) }, select: resolvedShippingSelect });
+  if (byParcel.length > 1) return null;
+  if (byParcel.length === 1) return { kind: "shipping", shipment: byParcel[0]! };
+  const partsByParcel = await prisma.courierShipmentPart.findMany({ where: { status: "BOOKED", OR: parcelMatch.map((f) => ({ parcelReferences: f })) }, select: resolvedPartSelect });
+  if (partsByParcel.length !== 1) return null;
+  return partTarget(partsByParcel[0]!);
+}
+
+async function partTarget(part: ResolvedPart): Promise<TrackingTarget | null> {
+  const shipment = await prisma.shipping.findUnique({ where: { orderId: part.orderId }, select: resolvedShippingSelect });
+  return shipment ? { kind: "part", shipment, part } : null;
 }
 
 // Milestone 206.8: read-only. Which order a tracking message would match,
 // without changing anything (used while tracking is in observe-only mode).
 export async function findOrderNumberForTrackingReferences(candidateIdentifiers: string[]): Promise<string | null> {
-  const shipment = await resolveShipmentByIdentifiers(candidateIdentifiers);
-  return shipment?.order.orderNumber ?? null;
+  const target = await resolveTrackingTarget(candidateIdentifiers);
+  return target?.shipment.order.orderNumber ?? null;
+}
+
+// Milestone 206.11: a shipment with several parcels counts as delivered
+// only when the message is about the whole shipment (it names none of
+// the parcels, or all of them) or once every parcel has been reported
+// delivered. A message naming some parcels records those and waits.
+export function parcelDeliveryState(parcelReferences: string[], alreadyDelivered: string[], mentioned: Set<string>): { complete: boolean; delivered: string[]; named: string[] } {
+  if (parcelReferences.length < 2) return { complete: true, delivered: alreadyDelivered, named: [] };
+  const named = parcelReferences.filter((ref) => mentioned.has(ref));
+  if (named.length === 0 || named.length === parcelReferences.length) return { complete: true, delivered: named.length ? parcelReferences : alreadyDelivered, named };
+  const delivered = [...new Set([...alreadyDelivered.filter((ref) => parcelReferences.includes(ref)), ...named])];
+  return { complete: parcelReferences.every((ref) => delivered.includes(ref)), delivered, named };
 }
 
 // The one entry point courierWebhook.controller.ts calls per event.
@@ -290,10 +357,22 @@ async function notifyCourierStatusChange(outcome: CourierStatusEventOutcome, raw
 
   const order = await prisma.order.findUnique({
     where: { orderNumber: outcome.orderNumber },
-    include: { shipping: { select: { trackingNumber: true, trackingUrl: true } } },
+    include: {
+      shipping: { select: { trackingNumber: true, trackingUrl: true } },
+      courierShipmentParts: { where: { status: "BOOKED" }, orderBy: { partIndex: "asc" }, select: { trackingNumber: true, trackingUrl: true } },
+    },
   });
   if (!order) return;
-  const emailData = { ...toCourierEmailData(order), trackingNumber: order.shipping?.trackingNumber ?? null, trackingUrl: order.shipping?.trackingUrl ?? null };
+  // Milestone 206.11: an order sent as separate shipments has no single
+  // tracking number; its emails list every shipment's number instead.
+  const partNumbers = (order.courierShipmentParts ?? []).map((p) => p.trackingNumber).filter((n): n is string => Boolean(n));
+  const ownNumber = order.shipping?.trackingNumber ?? null;
+  const emailData = {
+    ...toCourierEmailData(order),
+    trackingNumber: ownNumber ?? (partNumbers.length ? partNumbers.join(", ") : null),
+    trackingUrl: ownNumber ? order.shipping?.trackingUrl ?? null : partNumbers.length === 1 ? order.courierShipmentParts![0]!.trackingUrl ?? null : null,
+    trackingNumberCount: ownNumber ? 1 : partNumbers.length,
+  };
 
   if (outcome.stage === "IN_TRANSIT" && outcome.shippingStatusChanged) {
     await notificationEngine.enqueueAndSendNow({
@@ -348,6 +427,15 @@ async function notifyCourierStatusChange(outcome: CourierStatusEventOutcome, raw
   }
 }
 
+function historyNote(outcome: CourierStatusEventOutcome): string {
+  if (outcome.outcome === "applied") return "status updated";
+  if (outcome.outcome === "parcel_delivered") return `${outcome.deliveredParcels} of ${outcome.totalParcels} parcels delivered, the order waits for the rest`;
+  if (outcome.outcome === "shipment_updated") {
+    return `shipment ${outcome.shipment}: ${outcome.shipmentsAtStage} of ${outcome.totalShipments} shipments at this stage${outcome.shipmentsAtStage < outcome.totalShipments ? ", the order waits for the rest" : ""}`;
+  }
+  return outcome.outcome.replace(/_/g, " ");
+}
+
 // Milestone 206: every courier update that matched an order is kept in
 // that order's courier history, whether or not it changed a status.
 async function recordCourierStatusHistory(outcome: CourierStatusEventOutcome, rawStatus: string | null): Promise<void> {
@@ -359,7 +447,7 @@ async function recordCourierStatusHistory(outcome: CourierStatusEventOutcome, ra
     orderId: order.id,
     type: "COURIER_STATUS",
     source: "COURIER",
-    message: `Courier update: ${status} (${outcome.outcome === "applied" ? "status updated" : outcome.outcome.replace(/_/g, " ")}).`,
+    message: `Courier update: ${status} (${historyNote(outcome)}).`,
   });
 }
 
@@ -377,17 +465,18 @@ export async function applyCourierStatusEvent(input: CourierStatusEventInput): P
 
 async function applyCourierStatusEventTransactional(input: CourierStatusEventInput): Promise<CourierStatusEventOutcome> {
   return prisma.$transaction(async (tx) => {
-    const shipment = await resolveShipmentByIdentifiers(input.candidateIdentifiers);
-    if (!shipment) {
+    const target = await resolveTrackingTarget(input.candidateIdentifiers);
+    if (!target) {
       return { outcome: "unresolved_shipment" };
     }
+    const shipment = target.shipment;
 
     // Brief section 7/8: Customer Collection and digital-only orders
     // must never enter courier tracking. In practice a Collection or
     // digital-only order never has a courierShipmentId/trackingNumber
     // in the first place (nothing in this codebase ever books a real
-    // Courier Guy shipment for one), so resolveShipmentByIdentifiers()
-    // already can't match one — these checks are deliberate defence in
+    // Courier Guy shipment for one), so resolveTrackingTarget()
+    // already can't match one. These checks are deliberate defence in
     // depth, not the primary protection.
     if (shipment.order.deliveryMethod === "COLLECTION") {
       return { outcome: "excluded", reason: "collection" };
@@ -396,33 +485,32 @@ async function applyCourierStatusEventTransactional(input: CourierStatusEventInp
       return { outcome: "excluded", reason: "digital_only" };
     }
     // A CANCELLED/REFUNDED order must stay exactly as an admin left it
-    // — not just Order.status (already enforced by
-    // applySystemOrderStatusTransition()'s own orderStatusRank() === -1
-    // guard below) but Shipping.status too, which that guard alone
-    // doesn't cover. Without this, a courier event arriving after
-    // cancellation (a real possibility — cancellation doesn't cancel
-    // the real-world shipment, see courierGuy.service.ts's own
-    // "rollback" warning) could still flip Shipping.status to
-    // SHIPPED/DELIVERED on a cancelled order, which no admin screen
-    // expects to see. lastCourierStatus is still recorded below
-    // regardless (an admin may genuinely want to know the courier
-    // delivered something Seasonedz had already cancelled).
+    // (Order.status and Shipping.status alike). A courier event can still
+    // arrive after cancellation (cancelling an order does not cancel the
+    // real shipment), so the raw status is still recorded for the admin.
     if (shipment.order.status === OrderStatus.CANCELLED || shipment.order.status === OrderStatus.REFUNDED) {
       if (input.rawStatus?.trim()) {
-        await tx.shipping.update({ where: { id: shipment.id }, data: { lastCourierStatus: input.rawStatus.trim().toLowerCase(), lastCourierStatusAt: new Date() } });
+        const seen = { lastCourierStatus: input.rawStatus.trim().toLowerCase(), lastCourierStatusAt: new Date() };
+        if (target.kind === "part") await tx.courierShipmentPart.update({ where: { id: target.part.id }, data: seen });
+        else await tx.shipping.update({ where: { id: shipment.id }, data: seen });
       }
       return { outcome: "excluded", reason: "order_terminal" };
     }
 
     const rawStatus = input.rawStatus?.trim().toLowerCase() ?? null;
     const stage = rawStatus ? KNOWN_STATUS_STAGE[rawStatus] : undefined;
+    const mentioned = new Set([...(input.mentionedReferences ?? []), ...input.candidateIdentifiers].map((ref) => ref.trim()).filter(Boolean));
 
-    // Every code path below issues at most ONE tx.shipping.update() —
+    if (target.kind === "part") {
+      return applyShipmentPartEvent(tx, target, input, rawStatus, stage, mentioned);
+    }
+
+    // Every code path below issues at most ONE tx.shipping.update():
     // lastCourierStatus/lastCourierStatusAt (admin visibility, always
     // safe, recorded for every rawStatus regardless of outcome) is
     // merged into the same write as any real status/deliveredAt change
-    // this event also causes, rather than two separate calls.
-    const shippingUpdateData: { lastCourierStatus?: string; lastCourierStatusAt?: Date; status?: FulfilmentStatus; deliveredAt?: Date } = {};
+    // this event also causes.
+    const shippingUpdateData: ShippingUpdate = {};
     if (rawStatus) {
       shippingUpdateData.lastCourierStatus = rawStatus;
       shippingUpdateData.lastCourierStatusAt = new Date();
@@ -451,8 +539,7 @@ async function applyCourierStatusEventTransactional(input: CourierStatusEventInp
       // Brief section 17: preserve distinctly from delivered, never
       // auto-refund. Once genuinely delivered, a later "returned"
       // event for the same shipment is treated as suspect/stale rather
-      // than reopening a completed order — logged as a no-op for
-      // admin review, never silently overwritten.
+      // than reopening a completed order.
       if (shipment.status === FulfilmentStatus.DELIVERED || shipment.order.status === OrderStatus.DELIVERED || shipment.status === FulfilmentStatus.RETURNED) {
         await flushShippingUpdate();
         return { outcome: "no_op", stage, reason: "duplicate_or_behind" };
@@ -470,39 +557,153 @@ async function applyCourierStatusEventTransactional(input: CourierStatusEventInp
       return { outcome: "no_op", stage, reason: "duplicate_or_behind" };
     }
 
-    let shippingStatusChanged = false;
-    let orderStatusChanged = false;
-
-    // Shipping.status (FulfilmentStatus) reflects the highest stage
-    // ever confirmed for this shipment — a plain overwrite, safe to
-    // set directly to the furthest point this single event implies
-    // (e.g. straight to DELIVERED even if it was never explicitly seen
-    // at SHIPPED), unlike Order.status below, which needs an audited
-    // history row per genuine transition.
-    if (targetRank >= 3) {
-      shippingUpdateData.status = FulfilmentStatus.DELIVERED;
-      shippingUpdateData.deliveredAt = input.providerEventAt ?? new Date();
-      shippingStatusChanged = true;
-    } else if (targetRank >= 1 && shipment.status !== FulfilmentStatus.SHIPPED) {
-      shippingUpdateData.status = FulfilmentStatus.SHIPPED;
-      shippingStatusChanged = true;
-    }
-    await flushShippingUpdate();
-
-    // Order.status: exactly ONE audited transition per event, jumping
-    // directly from whatever the order's current status is to the
-    // single target this event's stage represents (never a synthetic
-    // intermediate OUT_FOR_DELIVERY row fabricated on the way to a
-    // DELIVERED event that never separately reported it — see this
-    // file's header comment).
-    if (stage === "OUT_FOR_DELIVERY") {
-      orderStatusChanged = await applySystemOrderStatusTransition(tx, shipment.order, OrderStatus.OUT_FOR_DELIVERY);
-    } else if (stage === "DELIVERED") {
-      orderStatusChanged = await applySystemOrderStatusTransition(tx, shipment.order, OrderStatus.DELIVERED);
+    // Milestone 206.11: several parcels in this one shipment, and the
+    // message names only some of them as delivered.
+    if (stage === "DELIVERED") {
+      const parcels = parcelDeliveryState(jsonStrings(shipment.courierParcelReferences), jsonStrings(shipment.courierParcelsDelivered), mentioned);
+      if (parcels.named.length) shippingUpdateData.courierParcelsDelivered = parcels.delivered;
+      if (!parcels.complete) {
+        await flushShippingUpdate();
+        return { outcome: "parcel_delivered", orderNumber: shipment.order.orderNumber, deliveredParcels: parcels.delivered.length, totalParcels: jsonStrings(shipment.courierParcelReferences).length };
+      }
     }
 
-    return { outcome: "applied", stage, orderNumber: shipment.order.orderNumber, orderStatusChanged, shippingStatusChanged };
+    const changes = await advanceOrder(tx, shipment, stage, targetRank, input.providerEventAt, shippingUpdateData);
+    return { outcome: "applied", stage, orderNumber: shipment.order.orderNumber, ...changes };
   });
+}
+
+type ShippingUpdate = {
+  lastCourierStatus?: string;
+  lastCourierStatusAt?: Date;
+  status?: FulfilmentStatus;
+  deliveredAt?: Date;
+  courierParcelsDelivered?: string[];
+};
+
+// Moves the order and its shipping record forward to one forward-line
+// stage, in a single shipping write plus at most one audited order
+// status change.
+async function advanceOrder(
+  tx: Prisma.TransactionClient,
+  shipment: ResolvedShipping,
+  stage: CourierSyncStage,
+  targetRank: number,
+  providerEventAt: Date | null,
+  shippingUpdateData: ShippingUpdate
+): Promise<{ orderStatusChanged: boolean; shippingStatusChanged: boolean }> {
+  let shippingStatusChanged = false;
+  let orderStatusChanged = false;
+
+  // Shipping.status (FulfilmentStatus) reflects the highest stage ever
+  // confirmed: a plain overwrite, safe to set directly to the furthest
+  // point this event implies (e.g. straight to DELIVERED), unlike
+  // Order.status below, which needs an audited history row.
+  if (targetRank >= 3) {
+    shippingUpdateData.status = FulfilmentStatus.DELIVERED;
+    shippingUpdateData.deliveredAt = providerEventAt ?? new Date();
+    shippingStatusChanged = true;
+  } else if (targetRank >= 1 && shipment.status !== FulfilmentStatus.SHIPPED) {
+    shippingUpdateData.status = FulfilmentStatus.SHIPPED;
+    shippingStatusChanged = true;
+  }
+  if (Object.keys(shippingUpdateData).length > 0) {
+    await tx.shipping.update({ where: { id: shipment.id }, data: shippingUpdateData });
+  }
+
+  // Order.status: exactly ONE audited transition per event, straight to
+  // the stage this event represents (never a synthetic intermediate
+  // OUT_FOR_DELIVERY row on the way to DELIVERED).
+  if (stage === "OUT_FOR_DELIVERY") {
+    orderStatusChanged = await applySystemOrderStatusTransition(tx, shipment.order, OrderStatus.OUT_FOR_DELIVERY);
+  } else if (stage === "DELIVERED") {
+    orderStatusChanged = await applySystemOrderStatusTransition(tx, shipment.order, OrderStatus.DELIVERED);
+  }
+  return { orderStatusChanged, shippingStatusChanged };
+}
+
+const FORWARD_STAGES: CourierSyncStage[] = ["PRE_TRANSIT", "IN_TRANSIT", "OUT_FOR_DELIVERY", "DELIVERED"];
+
+// A shipment part's own stage as a rank: -1 when it has none yet or was
+// returned (a returned shipment never counts towards the order moving on).
+function partStageRank(trackingStage: string | null): number {
+  const rank = trackingStage ? STAGE_RANK[trackingStage as CourierSyncStage] : undefined;
+  return rank === undefined ? -1 : rank;
+}
+
+// Milestone 206.11: one shipment of an order that was sent as several
+// (for example one locker shipment per parcel). The shipment records its
+// own stage; the order follows the slowest shipment, and only once every
+// shipment of the order is booked. So an order is marked delivered only
+// when every one of its shipments has been delivered.
+async function applyShipmentPartEvent(
+  tx: Prisma.TransactionClient,
+  target: Extract<TrackingTarget, { kind: "part" }>,
+  input: CourierStatusEventInput,
+  rawStatus: string | null,
+  stage: CourierSyncStage | undefined,
+  mentioned: Set<string>
+): Promise<CourierStatusEventOutcome> {
+  const { part, shipment } = target;
+  const orderNumber = shipment.order.orderNumber;
+  const partData: { lastCourierStatus?: string; lastCourierStatusAt?: Date; trackingStage?: string; deliveredAt?: Date; deliveredParcelReferences?: string[] } = {};
+  if (rawStatus) {
+    partData.lastCourierStatus = rawStatus;
+    partData.lastCourierStatusAt = new Date();
+  }
+  async function flushPart(): Promise<void> {
+    if (Object.keys(partData).length) await tx.courierShipmentPart.update({ where: { id: part.id }, data: partData });
+  }
+
+  if (!rawStatus || !stage) {
+    await flushPart();
+    return { outcome: "unmapped_status", rawStatus: rawStatus ?? "" };
+  }
+  if (stage === "READY_FOR_PICKUP" || stage === "EXCEPTION") {
+    await flushPart();
+    return { outcome: "informational", stage, orderNumber };
+  }
+  if (stage === "RETURNED") {
+    if (part.trackingStage === "DELIVERED" || part.trackingStage === "RETURNED") {
+      await flushPart();
+      return { outcome: "no_op", stage, reason: "duplicate_or_behind" };
+    }
+    // The order is left as it is (its other shipments may be fine); the
+    // owner is alerted (see notifyCourierStatusChange).
+    partData.trackingStage = "RETURNED";
+    await flushPart();
+    return { outcome: "applied", stage, orderNumber, orderStatusChanged: false, shippingStatusChanged: false };
+  }
+
+  const targetRank = STAGE_RANK[stage]!;
+  if (part.trackingStage === "RETURNED" || targetRank <= partStageRank(part.trackingStage)) {
+    await flushPart();
+    return { outcome: "no_op", stage, reason: "duplicate_or_behind" };
+  }
+  if (stage === "DELIVERED") {
+    const parcelRefs = jsonStrings(part.parcelReferences);
+    const parcels = parcelDeliveryState(parcelRefs, jsonStrings(part.deliveredParcelReferences), mentioned);
+    if (parcels.named.length) partData.deliveredParcelReferences = parcels.delivered;
+    if (!parcels.complete) {
+      await flushPart();
+      return { outcome: "parcel_delivered", orderNumber, deliveredParcels: parcels.delivered.length, totalParcels: parcelRefs.length };
+    }
+    partData.deliveredAt = input.providerEventAt ?? new Date();
+  }
+  partData.trackingStage = stage;
+  await flushPart();
+
+  const parts = await tx.courierShipmentPart.findMany({ where: { orderId: part.orderId }, select: { id: true, status: true, trackingStage: true } });
+  const ranks = parts.map((p) => (p.status === "BOOKED" ? partStageRank(p.id === part.id ? stage : p.trackingStage) : -1));
+  const shipmentsAtStage = ranks.filter((rank) => rank >= targetRank).length;
+  const orderRank = ranks.length ? Math.min(...ranks) : -1;
+  const progress = { outcome: "shipment_updated" as const, stage, orderNumber, shipment: part.partIndex, shipmentsAtStage, totalShipments: parts.length };
+  if (orderRank < 0 || orderRank <= currentStageRank(shipment.order.status, shipment.status)) return progress;
+
+  const orderStage = FORWARD_STAGES[orderRank]!;
+  const changes = await advanceOrder(tx, shipment, orderStage, orderRank, input.providerEventAt, {});
+  if (!changes.orderStatusChanged && !changes.shippingStatusChanged) return progress;
+  return { outcome: "applied", stage: orderStage, orderNumber, ...changes };
 }
 
 function currentStageRank(orderStatus: OrderStatus, shippingStatus: FulfilmentStatus): number {

@@ -65,7 +65,7 @@ async function openChecks(page, { role = "ADMIN", observeOnly = true, receipts =
     if (role !== "ADMIN" && url.pathname.includes("/admin/courier/checks")) {
       return route.fulfill({ status: 403, contentType: "application/json", body: JSON.stringify({ success: false, message: "Only an admin can run courier checks." }) });
     }
-    if (url.pathname.endsWith("/admin/courier/checks")) return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ status: STATUS, trackingSyncObserveOnly: observeOnly, receipts }) });
+    if (url.pathname.endsWith("/admin/courier/checks")) return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ status: STATUS, trackingSyncObserveOnly: observeOnly, receipts, knownStatuses: ["collected", "in-transit", "out-for-delivery", "delivered"] }) });
     if (url.pathname.endsWith("/admin/courier/checks/pickup-points")) return route.fulfill({ status: 200, contentType: "application/json", body: envelope(lockerResult) });
     if (url.pathname.endsWith("/admin/courier/test-quote")) {
       calls.quotes.push(req.postDataJSON());
@@ -177,10 +177,16 @@ test.describe("Admin courier checks (Milestone 206.8)", () => {
 
   test("tracking section: observe only by default, shows the log, and asks before applying to orders", async ({ page }) => {
     const calls = await openChecks(page, {
-      receipts: [{ id: "r1", receivedAt: "2026-12-14T10:00:00.000Z", outcome: "OBSERVED", observeOnly: true, rawStatus: "in-transit", references: "TCG123", orderNumber: null, payloadShape: "status,tracking_reference" }],
+      receipts: [
+        { id: "r1", receivedAt: "2026-12-14T10:00:00.000Z", outcome: "OBSERVED", observeOnly: true, rawStatus: "in-transit", references: "TCG123", orderNumber: null, payloadShape: "status,tracking_reference" },
+        { id: "r2", receivedAt: "2026-12-14T11:00:00.000Z", outcome: "OBSERVED", observeOnly: true, rawStatus: "parcel-scanned", references: "TCG123", orderNumber: null, payloadShape: "status,tracking_reference" },
+      ],
     });
     await expect(page.locator("[data-courier-check-mode]")).toContainText("Observe only");
     await expect(page.locator("[data-courier-check-receipts]")).toContainText("Logged only (observe mode)");
+    // Milestone 206.11: observe mode still shows whether each status word would be understood.
+    await expect(page.locator('[data-courier-check-status-known="true"]')).toHaveText("recognised");
+    await expect(page.locator('[data-courier-check-status-known="false"]')).toHaveText("not recognised");
     await expect(page.locator("[data-courier-check-sync]")).toContainText("Off");
     page.once("dialog", (dialog) => dialog.dismiss());
     await page.locator('[data-action="courier-check-tracking-mode"]').click();

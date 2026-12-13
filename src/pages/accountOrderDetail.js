@@ -91,6 +91,15 @@ function renderShippingCard(shipping) {
   const trackingLinkLine = shipping.trackingUrl
     ? `<div class="order-confirmation__row"><span>Tracking Link</span><span><a href="${escapeHtml(shipping.trackingUrl)}" target="_blank" rel="noopener noreferrer">Track Shipment</a></span></div>`
     : "";
+  // Milestone 206.11: an order sent as separate shipments lists each one.
+  const shipmentLines = !shipping.trackingNumber && (shipping.shipments || []).length
+    ? shipping.shipments
+        .map(
+          (s, i) =>
+            `<div class="order-confirmation__row" data-account-shipment><span>Shipment ${i + 1} of ${shipping.shipments.length}</span><span>${s.trackingNumber ? escapeHtml(s.trackingNumber) : "Tracking number to follow"}${s.trackingUrl ? ` <a href="${escapeHtml(s.trackingUrl)}" target="_blank" rel="noopener noreferrer">Track</a>` : ""}</span></div>`
+        )
+        .join("")
+    : "";
 
   return `
     <div class="order-confirmation__card">
@@ -98,6 +107,7 @@ function renderShippingCard(shipping) {
       <div class="order-confirmation__row"><span>Status</span><span class="badge">${humanizeEnum(shipping.status)}</span></div>
       ${trackingLine}
       ${trackingLinkLine}
+      ${shipmentLines}
     </div>
   `;
 }
@@ -174,13 +184,16 @@ function renderOrderDetail(order, digitalItems, reviewPromptsForOrder) {
       </div>
 
       <div class="order-confirmation__card">
-        <h3>${order.deliveryMethod === "COLLECTION" ? "Collection Details" : order.deliveryMethod === "COURIER_LOCKER" ? "Locker Area" : "Delivering To"}</h3>
+        <h3>${order.deliveryMethod === "COLLECTION" ? "Collection Details" : order.deliveryMethod === "COURIER_LOCKER" ? (order.locker ? "Your Locker" : "Locker Area") : "Delivering To"}</h3>
         ${
           order.deliveryMethod === "COLLECTION"
             ? `<div class="order-confirmation__row"><span>Collection Location</span><span>${escapeHtml(order.collectionCity ?? "To be confirmed")}</span></div>
                <div class="order-confirmation__row"><span>Collection</span><span>By arrangement</span></div>`
             : order.deliveryMethod === "COURIER_LOCKER"
-              ? order.deliveryAddress
+              ? order.locker
+                ? `<div class="order-confirmation__row" data-account-locker><span>Locker</span><span>${escapeHtml(order.locker.name)}</span></div>
+                   ${order.locker.address ? `<div class="order-confirmation__row"><span>Address</span><span>${escapeHtml(order.locker.address)}</span></div>` : ""}`
+                : order.deliveryAddress
                 ? `<div class="order-confirmation__row"><span>Area</span><span>${escapeHtml(order.deliveryAddress.city)}, ${escapeHtml(order.deliveryAddress.province)}</span></div>
                    <div class="order-confirmation__row"><span>Locker</span><span>Nearest Courier Guy locker arranged and confirmed before dispatch</span></div>
                    ${order.deliveryAddress.deliveryNotes ? `<div class="order-confirmation__row"><span>Notes</span><span>${escapeHtml(order.deliveryAddress.deliveryNotes)}</span></div>` : ""}`

@@ -650,6 +650,56 @@ test.describe("Admin fulfilment panel", () => {
     await popup;
   });
 
+  test("Milestone 206.11: a split order shows each shipment's own courier status and how the order follows them", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        deliveryMethod: "COURIER_LOCKER",
+        shipping: { status: "READY", courierName: "The Courier Guy", trackingNumber: null, trackingUrl: null, courierShipmentId: null, courierBookedAt: "2026-12-13T10:05:00.000Z" },
+        fulfilment: fulfilment({
+          packedAt: "2026-12-13T09:00:00.000Z",
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          locker: { id: "LKR-01", name: "Menlyn Maine Locker" },
+          parcels: [flyer(1, [], { weightKg: 1, heightCm: 3, verified: true }), flyer(2, [], { weightKg: 1, heightCm: 3, verified: true })],
+          shipmentGroups: [[1], [2]],
+          shipments: [
+            { partIndex: 1, parcels: [1], status: "BOOKED", serviceName: "Locker to locker", quotedCost: 59, courierCost: 59, trackingNumber: "TCG901", trackingUrl: null, parcelReferences: [], bookedAt: "2026-12-13T10:00:00.000Z", error: null, lastCourierStatus: "delivered", lastCourierStatusAt: "2026-12-14T09:00:00.000Z", trackingStage: "DELIVERED", deliveredAt: "2026-12-14T09:00:00.000Z" },
+            { partIndex: 2, parcels: [2], status: "BOOKED", serviceName: "Locker to locker", quotedCost: 59, courierCost: 61, trackingNumber: "TCG902", trackingUrl: null, parcelReferences: [], bookedAt: "2026-12-13T10:05:00.000Z", error: null, lastCourierStatus: "returned-to-sender", lastCourierStatusAt: "2026-12-14T10:00:00.000Z", trackingStage: "RETURNED", deliveredAt: null },
+          ],
+          allocation: { available: false, reason: null, items: [] },
+          quoteCheck: { cheapestTotal: null, exceedsDeliveryFee: false },
+        }),
+      })
+    );
+    const statuses = page.locator("[data-fulfilment-shipment-courier-status]");
+    await expect(statuses).toHaveCount(2);
+    await expect(page.locator('[data-fulfilment-shipment="1"] [data-fulfilment-shipment-courier-status]')).toHaveText("Delivered");
+    await expect(page.locator('[data-fulfilment-shipment="2"] [data-fulfilment-shipment-courier-status]')).toHaveClass(/admin-badge--danger/);
+    await expect(page.locator("[data-fulfilment-shipments]")).toContainText("marked delivered only when all of them are delivered");
+  });
+
+  test("Milestone 206.11: one shipment with some parcels delivered says the order waits for the rest", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        deliveryMethod: "COURIER_DOOR",
+        shipping: { status: "SHIPPED", courierName: "The Courier Guy", trackingNumber: "TCG777", trackingUrl: null, courierShipmentId: "777", courierBookedAt: "2026-12-13T10:05:00.000Z", lastCourierStatus: "delivered", lastCourierStatusAt: "2026-12-14T09:00:00.000Z" },
+        fulfilment: fulfilment({
+          packedAt: "2026-12-13T09:00:00.000Z",
+          parcelSource: "AUTO_STANDARD",
+          parcelMeasurementsVerified: true,
+          parcels: [flyer(1, [], { weightKg: 1, heightCm: 3, verified: true }), flyer(2, [], { weightKg: 1, heightCm: 3, verified: true })],
+          courierParcelReferences: ["PCL-A", "PCL-B"],
+          courierParcelsDelivered: ["PCL-A"],
+          allocation: { available: false, reason: null, items: [] },
+          quoteCheck: { cheapestTotal: null, exceedsDeliveryFee: false },
+        }),
+      })
+    );
+    await expect(page.locator("[data-fulfilment-parcels-delivered]")).toContainText("1 of 2. The order is marked delivered once every parcel is.");
+  });
+
   test("Milestone 206.3: an uncertain shipment of a split order names the shipment to check", async ({ page }) => {
     await openOrder(
       page,

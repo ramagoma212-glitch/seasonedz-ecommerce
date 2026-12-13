@@ -146,6 +146,9 @@ export interface OrderEmailData {
   // Milestone 206: set only on courier stage emails, once a booking exists.
   trackingNumber?: string | null;
   trackingUrl?: string | null;
+  // Milestone 206.11: more than 1 when trackingNumber lists the tracking
+  // numbers of an order sent as separate shipments.
+  trackingNumberCount?: number;
 }
 
 export interface ShipmentDispatchedEmailData {

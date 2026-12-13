@@ -87,6 +87,14 @@ function renderStepsMarkup(steps) {
   `;
 }
 
+// Milestone 206.11: a locker chosen at checkout has a name but no city or
+// province, so it never shows as a bare ", ".
+function renderDeliveringTo(tracking) {
+  if (tracking.lockerName) return `Courier Guy locker: ${escapeHtml(tracking.lockerName)}`;
+  const place = [tracking.deliveryCity, tracking.deliveryProvince].filter((part) => part && String(part).trim()).map((part) => escapeHtml(part)).join(", ");
+  return place || "To be confirmed";
+}
+
 function renderTrackingForm(prefillValue) {
   return `
     <form id="track-order-form" class="track-order-form" novalidate>
@@ -200,7 +208,7 @@ function renderBackendTrackingResult(tracking) {
         <div class="order-confirmation__row"><span>${tracking.deliveryMethod === "COLLECTION" ? "Collection Location" : "Delivering To"}</span><span>${
           tracking.deliveryMethod === "COLLECTION"
             ? escapeHtml(tracking.collectionCity ?? "To be confirmed")
-            : `${escapeHtml(tracking.deliveryCity ?? "")}, ${escapeHtml(tracking.deliveryProvince ?? "")}`
+            : renderDeliveringTo(tracking)
         }</span></div>
       </div>
 

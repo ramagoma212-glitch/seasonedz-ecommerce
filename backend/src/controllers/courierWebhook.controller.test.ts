@@ -95,6 +95,8 @@ test("sync disabled entirely: 404 regardless of any header, no database query", 
     throw new Error("should never be called");
   });
   const restoreFindMany = stub(prisma.shipping, "findMany", findMany);
+  // Milestone 206.11: unmatched messages are also checked against shipment parts.
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
 
   const req = fakeReq({ headers: { authorization: `Bearer ${REAL_SECRET}` } });
   const res = fakeRes();
@@ -108,6 +110,7 @@ test("sync disabled entirely: 404 regardless of any header, no database query", 
     restoreEnabled();
     restoreSecret();
     restoreFindMany();
+    restoreParts();
   }
 });
 
@@ -134,6 +137,8 @@ test("missing Authorization header: 401, no database query", async () => {
     throw new Error("should never be called — auth must reject first");
   });
   const restoreFindMany = stub(prisma.shipping, "findMany", findMany);
+  // Milestone 206.11: unmatched messages are also checked against shipment parts.
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
 
   const req = fakeReq({ headers: {} });
   const res = fakeRes();
@@ -146,6 +151,7 @@ test("missing Authorization header: 401, no database query", async () => {
   } finally {
     restore();
     restoreFindMany();
+    restoreParts();
   }
 });
 
@@ -155,6 +161,8 @@ test("wrong bearer token: 401, no database query", async () => {
     throw new Error("should never be called");
   });
   const restoreFindMany = stub(prisma.shipping, "findMany", findMany);
+  // Milestone 206.11: unmatched messages are also checked against shipment parts.
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
 
   const req = fakeReq({ headers: { authorization: "Bearer wrong-token-entirely" } });
   const res = fakeRes();
@@ -167,6 +175,7 @@ test("wrong bearer token: 401, no database query", async () => {
   } finally {
     restore();
     restoreFindMany();
+    restoreParts();
   }
 });
 
@@ -294,6 +303,8 @@ test("correct bearer token: real sync service is invoked and a 200 is returned e
   const restoreTransaction = stub(prisma, "$transaction", async (callback: (tx: typeof prisma) => unknown) => callback(prisma));
   const findMany = mock.fn(async () => []); // genuinely unresolved — no matching Shipping row
   const restoreFindMany = stub(prisma.shipping, "findMany", findMany);
+  // Milestone 206.11: unmatched messages are also checked against shipment parts.
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
 
   const req = fakeReq({ headers: { authorization: `Bearer ${REAL_SECRET}` }, body: { id: "ship-1", status: "delivered" } });
   const res = fakeRes();
@@ -301,7 +312,7 @@ test("correct bearer token: real sync service is invoked and a 200 is returned e
 
   try {
     await courierGuyTrackingWebhookHandler(req, res as Response, next);
-    assert.equal(findMany.mock.callCount(), 1, "payload processing proceeded unchanged after valid authentication");
+    assert.ok(findMany.mock.callCount() >= 1, "payload processing proceeded unchanged after valid authentication");
     assert.equal(res.statusCode, 200);
     assert.deepEqual(res.body, { received: true });
     assert.equal(next.mock.callCount(), 0);
@@ -309,6 +320,7 @@ test("correct bearer token: real sync service is invoked and a 200 is returned e
     restore();
     restoreTransaction();
     restoreFindMany();
+    restoreParts();
   }
 });
 
@@ -316,6 +328,7 @@ test("bearer scheme is case-insensitive (\"bearer\"/\"BEARER\"), matching RFC 72
   const restore = withSyncEnabled();
   const restoreTransaction = stub(prisma, "$transaction", async (callback: (tx: typeof prisma) => unknown) => callback(prisma));
   const restoreFindMany = stub(prisma.shipping, "findMany", async () => []);
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
 
   try {
     for (const scheme of ["bearer", "BEARER", "Bearer"]) {
@@ -329,6 +342,7 @@ test("bearer scheme is case-insensitive (\"bearer\"/\"BEARER\"), matching RFC 72
     restore();
     restoreTransaction();
     restoreFindMany();
+    restoreParts();
   }
 });
 
@@ -376,6 +390,8 @@ test("206.8 observe only: an authenticated message matching an order is logged w
   const restore = withSyncEnabled(true);
   const findMany = mock.fn(async () => [{ id: "ship-1", status: "SHIPPED", order: { id: "o1", orderNumber: "SG-2026-AAAA", status: "SHIPPED", deliveryMethod: "COURIER_DOOR", items: [] } }]);
   const restoreFindMany = stub(prisma.shipping, "findMany", findMany);
+  // Milestone 206.11: unmatched messages are also checked against shipment parts.
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
   const forbidden = mock.fn(async () => {
     throw new Error("observe only must never write an order, shipping row or courier event");
   });
@@ -401,6 +417,7 @@ test("206.8 observe only: an authenticated message matching an order is logged w
   } finally {
     restore();
     restoreFindMany();
+    restoreParts();
     restoreTx();
     restoreShippingUpdate();
     restoreOrderUpdate();
@@ -413,6 +430,7 @@ test("206.8 observe only is the fail-safe: if the setting can't be read, the mes
     throw new Error("database unavailable");
   });
   const restoreFindMany = stub(prisma.shipping, "findMany", async () => []);
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
   const forbidden = mock.fn(async () => {
     throw new Error("must not apply");
   });
@@ -429,6 +447,7 @@ test("206.8 observe only is the fail-safe: if the setting can't be read, the mes
     restoreBroken();
     restore();
     restoreFindMany();
+    restoreParts();
     restoreTx();
   }
 });
@@ -450,6 +469,7 @@ test("206.8 apply mode: an unmatched message is logged as UNRESOLVED", async () 
   const restore = withSyncEnabled(false);
   const restoreTx = stub(prisma, "$transaction", async (cb: (tx: typeof prisma) => unknown) => cb(prisma));
   const restoreFindMany = stub(prisma.shipping, "findMany", async () => []);
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
   const req = fakeReq({ headers: { authorization: `Bearer ${REAL_SECRET}` }, body: { tracking_reference: "NOPE1", status: "in-transit" } });
   const res = fakeRes();
   try {
@@ -462,5 +482,6 @@ test("206.8 apply mode: an unmatched message is logged as UNRESOLVED", async () 
     restore();
     restoreTx();
     restoreFindMany();
+    restoreParts();
   }
 });

@@ -893,3 +893,96 @@ Checkout's locker picker was made easier to use. Nothing about how a locker is c
 - The pick is kept for the browser tab (sessionStorage) so leaving checkout and coming back keeps it. It is dropped after 47 hours (the signature lasts 48), after "Change locker", after the order is placed, or when the server refuses it.
 - The server still checks the search signature on every order. A refused locker reopens the search with the server's message; no order is created.
 - Delivery prices are unchanged: Collection free, Locker R60, Door R90, free delivery from R350.
+
+## Milestone 206.11: tracking, waybills and the first live shipment
+
+This section is the owner's runbook for finishing the Courier Guy setup. Nothing in it has been done for you: every step that changes Render, the Courier Guy portal or a real order is yours to take.
+
+### What was checked and changed
+
+- **Webhook URL (production):** `https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event`. On 14 December 2026 it answered 404 to every request, which means automatic tracking is switched off on Render (or no webhook secret is set). No tracking message has ever been received (0 receipts).
+- **Authentication:** only the `Authorization: Bearer <secret>` header is accepted. A missing or wrong token gets 401 and is never logged. The secret is compared in constant time.
+- **Observe only is on** (Courier checks page, section 4). In this mode every message is logged with the order it matches, and nothing else happens: no order change, no customer email.
+- **Orders sent as several shipments now track properly.** Before this milestone, a message for one shipment of a split locker order matched nothing. Now each shipment keeps its own Courier Guy status, and the order moves on only when every shipment has reached that stage. An order is marked delivered only when all its shipments are delivered, and never while one of them is not booked or was returned.
+- **Several parcels in one shipment:** if Courier Guy reports parcels one at a time, a "delivered" message naming some of the parcels is recorded and the order waits; it is marked delivered once every parcel has been reported, or when a message covers the whole shipment.
+- **Customer pages and emails:** Track Order shows the chosen locker instead of a blank ", "; the account order page shows the locker and one tracking number per shipment; "on its way" and "out for delivery" emails list every tracking number of a split order. A Courier Guy tracking link is shown only when Courier Guy returns one at booking.
+- **Database:** migration `20261218000000_split_tracking_m206_11` (additive, nullable columns only) was applied before the code was deployed. Row counts were identical before and after.
+
+Not proven yet, and not claimed: the real webhook payload, the real label (waybill) response and the real tracking response. Courier Guy's API documentation refuses automated readers (HTTP 403), and no shipment has been booked. The first owner-authorised shipment will prove or correct them.
+
+### Render settings the owner must check (Render dashboard, Environment)
+
+| Setting | Should be | Why |
+| --- | --- | --- |
+| `COURIER_GUY_BOOKING_ENABLED` | `false` until you book the authorised shipment | Was `true` at the 206.9 check. While `false`, Admin cannot book anything. Set it `true` only for the authorised booking (see below). |
+| `COURIER_GUY_AUTO_BOOKING_ENABLED` | `false` | Automatic chargeable booking stays off. |
+| `COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` | `LPF,ECO` (or delete it) | Render still had `LOF,ECO`; Courier Guy renamed LOF to LPF. |
+| `COURIER_GUY_STATUS_SYNC_ENABLED` | `true` | Turns the webhook on (observe only first). |
+| `COURIER_GUY_WEBHOOK_SECRET` | a new random value, 32 or more characters | Must match the portal's Auth key exactly. The server refuses to start if sync is on without it. |
+| `COURIER_GUY_LOCKER_PICKER_ENABLED` | `true` | Already live for customers. |
+
+Changing Render settings restarts the backend. Never paste the secret anywhere except Render and the portal.
+
+### Register the webhook (Courier Guy portal)
+
+1. Sign in to the Courier Guy (ShipLogic) portal, production account.
+2. Settings, Webhook subscriptions, Add webhook subscription.
+3. Topic: **Parcel tracking event**.
+4. Delivery URL: `https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event`
+5. Authentication type: **Static bearer token**. Auth key: the same value as `COURIER_GUY_WEBHOOK_SECRET`.
+6. Leave "Exclude tracking event list in webhook payload/body" **off**.
+7. Save.
+
+### Check the authentication without revealing the secret
+
+After Render has restarted with the two settings above, from any computer:
+
+```
+curl -s -o /dev/null -w "%{http_code}\n" -X POST https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event
+curl -s -o /dev/null -w "%{http_code}\n" -X POST -H "Authorization: Bearer wrong-value" https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event
+```
+
+Both must print `401`. A `404` means sync is still off or the secret is missing. Never test with the real secret on the command line; the correct token is proven by the first real message showing in Courier checks, section 4.
+
+### Observe-only testing
+
+Leave section 4 on "Observe only". After the authorised shipment is booked, every message Courier Guy sends appears in "Last 20 tracking messages" with the order it matched, the raw status and the field names of the message (never their values). Switch to "Start applying tracking to orders" only when:
+
+- the messages show the right order in "Matching order" (not "None"), and
+- each status word is marked "recognised" (a word marked "not recognised" is never acted on).
+
+If either is wrong, stay in observe only and send the receipt details (order, status, field names) for a parser correction. Applying tracking can then email the customer at each stage (on its way, out for delivery, delivered), once per stage.
+
+### The one owner-authorised live shipment
+
+This costs one real Courier Guy charge (roughly R97 to R130 for a locker, R109 to R130 for door delivery). Do it only when you decide to.
+
+1. Use a real paid order. If you place one yourself to test, that is a real order and payment.
+2. Admin, Orders, open the order. Pack it. Weigh and measure the packed parcel and enter the real values (booking is refused until the parcel is measured and confirmed).
+3. Click **Confirm packed**, then **Get courier quote** and check the price.
+4. In Render set `COURIER_GUY_BOOKING_ENABLED=true` and wait for the restart. Keep automatic booking off.
+5. Back on the order, click **Approve & book courier**. One booking is created; a second click can never book twice.
+6. Click **Open waybill to print** (or **Waybill 1, 2...** for a split locker order). If the site cannot read Courier Guy's answer, it says so; print it from the Courier Guy portal instead and report what happened.
+7. Attach the waybill and hand the parcel to the courier.
+8. In Render set `COURIER_GUY_BOOKING_ENABLED=false` again if you don't want more bookings yet.
+9. Watch Courier checks, section 4, as the parcel moves. Section 3 can also look up the waybill and tracking by shipment number.
+
+Evidence to keep: the booking in the order's courier history, whether the waybill opened from Admin, and the first tracking messages in section 4. Only after this can waybills and tracking be called working.
+
+### Approving, booking, printing and tracking an order in Admin
+
+- **Approve and book:** Admin, Orders, open a paid courier order. The stage line says what is next: Awaiting packing, Ready for dispatch, Courier booked, In transit, Delivered. Pack, confirm the parcel, get a quote, then **Approve & book courier** (admins only, unless staff approval is allowed in Courier Settings). Booking stays impossible while Render's booking switch is off.
+- **Print:** after booking, **Open waybill to print**. A split locker order has one waybill per shipment.
+- **Track:** the order shows the latest Courier Guy status (and each shipment's own status for a split order). With tracking in observe only, update the order status yourself; once applied, it moves on by itself.
+- **Problems:** "Booking needs checking" means an attempt had an unknown outcome. Check the Courier Guy portal before doing anything, then reconcile on the order.
+
+### Measurements still outstanding
+
+None of these block a manual booking (staff always measure the packed parcel). They only affect automatic estimates and any future automatic booking:
+
+- **Courier Guy A4 Flyer** (the only packaging, default for every product): empty weight, height allowance and cost unknown; not verified.
+- **Books SG-0001 to SG-0004:** weights verified; thickness missing, size not verified.
+- **Marker set 24 colours (SG-0011):** weight verified (250 g); size 20 x 18 x 3 cm entered but not verified.
+- **Marker set 60 colours (SG-0012):** no weight or size.
+- **Crayons 12 colours (SG-0006):** weight below the scale's resolution; no size.
+- **Bundles:** nothing needed; they add up their parts.

@@ -1316,6 +1316,9 @@ export interface OrderTrackingOutput {
   deliveryCity: string | null;
   deliveryProvince: string | null;
   collectionCity: string | null;
+  // Milestone 206.11: the chosen locker's name (locker picker orders have
+  // no city or province to show).
+  lockerName: string | null;
   trackingSteps: OrderTrackingStep[];
   trackingSource: "backend-demo" | "courier-guy-automatic";
   hasPhysicalItems: boolean;
@@ -1326,7 +1329,7 @@ export interface OrderTrackingOutput {
 export async function getOrderTracking(orderNumber: string): Promise<OrderTrackingOutput | null> {
   const order = await prisma.order.findUnique({
     where: { orderNumber },
-    include: { shipping: true, items: { select: { productType: true } } },
+    include: { shipping: true, items: { select: { productType: true } }, courierShipmentParts: { where: { status: "BOOKED" }, select: { id: true } } },
   });
 
   if (!order) {
@@ -1358,6 +1361,7 @@ export async function getOrderTracking(orderNumber: string): Promise<OrderTracki
     deliveryCity: order.deliveryCity,
     deliveryProvince: order.deliveryProvince,
     collectionCity: order.collectionCity,
+    lockerName: order.deliveryMethod === "COURIER_LOCKER" ? order.lockerPickupPointName ?? null : null,
     trackingSteps,
     // Version 7, Milestone 173: an order with a real Courier Guy
     // shipment (courierShipmentId set) now has its Order.status/
@@ -1368,7 +1372,9 @@ export async function getOrderTracking(orderNumber: string): Promise<OrderTracki
     // other order (no courier booking — e.g. Customer Collection, or a
     // courier order not yet booked) is still purely backend-status-
     // derived, exactly as before. See API_ROUTES.md.
-    trackingSource: order.shipping?.courierShipmentId ? "courier-guy-automatic" : "backend-demo",
+    // Milestone 206.11: an order sent as several shipments keeps its
+    // shipment ids on each shipment, not on the order.
+    trackingSource: order.shipping?.courierShipmentId || (order.courierShipmentParts?.length ?? 0) > 0 ? "courier-guy-automatic" : "backend-demo",
     hasPhysicalItems,
     hasDigitalItems,
     isDigitalOnly: hasDigitalItems && !hasPhysicalItems,

@@ -1267,6 +1267,10 @@ model Shipping {
   parcelPlan                 Json?
   // Per-parcel references the courier returned for a booked shipment.
   courierParcelReferences    Json?
+  // Milestone 206.11: parcel references Courier Guy has reported delivered
+  // one at a time. A multi-parcel shipment counts as delivered only once
+  // every parcel is in here (or a shipment-wide "delivered" arrives).
+  courierParcelsDelivered    Json?
 
   // Approval and booking safety. bookingInFlightAt is an atomic claim so
   // two clicks can never book twice; bookingOutcomeUncertain blocks any
@@ -1385,26 +1389,35 @@ model CourierWebhookReceipt {
 // example one locker shipment per parcel), each shipment is booked and
 // tracked here separately, so a retry never books a shipment twice.
 model CourierShipmentPart {
-  id                String    @id @default(cuid())
-  orderId           String
-  order             Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
-  partIndex         Int
-  parcelIndexes     Int[]
+  id                        String    @id @default(cuid())
+  orderId                   String
+  order                     Order     @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  partIndex                 Int
+  parcelIndexes             Int[]
   // PENDING | IN_FLIGHT | BOOKED | FAILED | UNCERTAIN
-  status            String    @default("PENDING")
-  serviceLevelCode  String?
-  serviceName       String?
-  quotedCost        Decimal?  @db.Decimal(10, 2)
-  courierCost       Decimal?  @db.Decimal(10, 2)
-  courierShipmentId String?
-  trackingNumber    String?
-  trackingUrl       String?
-  parcelReferences  Json?
-  attemptedAt       DateTime?
-  bookedAt          DateTime?
-  error             String?
-  createdAt         DateTime  @default(now())
-  updatedAt         DateTime  @updatedAt
+  status                    String    @default("PENDING")
+  serviceLevelCode          String?
+  serviceName               String?
+  quotedCost                Decimal?  @db.Decimal(10, 2)
+  courierCost               Decimal?  @db.Decimal(10, 2)
+  courierShipmentId         String?
+  trackingNumber            String?
+  trackingUrl               String?
+  parcelReferences          Json?
+  // Milestone 206.11: this shipment's own tracking. The order only moves
+  // forward once every shipment has reached that stage (see
+  // courierStatusSync.service.ts). trackingStage is PRE_TRANSIT,
+  // IN_TRANSIT, OUT_FOR_DELIVERY, DELIVERED or RETURNED.
+  lastCourierStatus         String?
+  lastCourierStatusAt       DateTime?
+  trackingStage             String?
+  deliveredAt               DateTime?
+  deliveredParcelReferences Json?
+  attemptedAt               DateTime?
+  bookedAt                  DateTime?
+  error                     String?
+  createdAt                 DateTime  @default(now())
+  updatedAt                 DateTime  @updatedAt
 
   @@unique([orderId, partIndex])
   @@index([courierShipmentId])

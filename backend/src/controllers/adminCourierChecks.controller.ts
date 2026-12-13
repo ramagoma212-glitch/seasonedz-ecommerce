@@ -15,6 +15,7 @@ import {
 } from "../services/courierChecks.service.js";
 import { getCourierIntegrationStatus } from "../services/courierFulfilment.service.js";
 import { CourierSettingsError, getCourierSettings, setTrackingSyncObserveOnly } from "../services/courierSettings.service.js";
+import { KNOWN_STATUS_STAGE } from "../services/courierStatusSync.service.js";
 
 function adminOnly(work: (req: Request, res: Response, adminUserId: string) => Promise<void>) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -42,7 +43,9 @@ const query = (req: Request) => req.query as Record<string, unknown>;
 
 export const courierChecksOverviewHandler = adminOnly(async (_req, res) => {
   const [status, settings, receipts] = await Promise.all([getCourierIntegrationStatus(), getCourierSettings(), listWebhookReceipts(20)]);
-  sendSuccess(res, { message: "Courier checks", data: { status, trackingSyncObserveOnly: settings.trackingSyncObserveOnly, receipts } });
+  // Milestone 206.11: the status words the sync understands, so observe-only
+  // receipts can show whether each one would be recognised once applied.
+  sendSuccess(res, { message: "Courier checks", data: { status, trackingSyncObserveOnly: settings.trackingSyncObserveOnly, receipts, knownStatuses: Object.keys(KNOWN_STATUS_STAGE) } });
 });
 
 export const courierCheckPickupPointsHandler = adminOnly(async (req, res, adminUserId) => {

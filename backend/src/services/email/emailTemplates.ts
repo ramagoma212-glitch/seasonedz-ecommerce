@@ -611,7 +611,7 @@ export function renderCourierCollectedEmail(order: OrderEmailData): RenderedEmai
   const subject = `Order ${order.orderNumber} Is On Its Way`;
   const body = `Hi ${order.customerFirstName},
 
-Your Seasonedz Group order ${order.orderNumber} has been collected by ${formatDeliveryMethodLabel(order.deliveryMethod)} and is on its way to you.${trackingLines(order.orderNumber, order.trackingNumber, order.trackingUrl)}
+Your Seasonedz Group order ${order.orderNumber} has been collected by ${formatDeliveryMethodLabel(order.deliveryMethod)} and is on its way to you.${trackingLines(order.orderNumber, order.trackingNumber, order.trackingUrl, (order.trackingNumberCount ?? 1) > 1)}
 
 You're welcome to check its progress any time using your order number.
 
@@ -627,7 +627,7 @@ export function renderOutForDeliveryEmail(order: OrderEmailData): RenderedEmail 
   const subject = `Order ${order.orderNumber} Is Out for Delivery`;
   const body = `Hi ${order.customerFirstName},
 
-Your Seasonedz Group order ${order.orderNumber} is out for delivery today.${trackingLines(order.orderNumber, order.trackingNumber, order.trackingUrl)}
+Your Seasonedz Group order ${order.orderNumber} is out for delivery today.${trackingLines(order.orderNumber, order.trackingNumber, order.trackingUrl, (order.trackingNumberCount ?? 1) > 1)}
 
 ${CONTACT_LINE}
 

@@ -102,6 +102,7 @@ export async function courierGuyTrackingWebhookHandler(req: Request, res: Respon
       candidateIdentifiers: parsed.candidateIdentifiers,
       rawStatus: parsed.rawStatus,
       providerEventAt: parsed.providerEventAt,
+      mentionedReferences: parsed.mentionedReferences,
     });
 
     if (result.outcome === "unresolved_shipment") {
@@ -117,7 +118,13 @@ export async function courierGuyTrackingWebhookHandler(req: Request, res: Respon
       );
     } else if (result.outcome === "informational") {
       // eslint-disable-next-line no-console
-      console.log(`[courier-status-sync] order=${result.orderNumber} stage=${result.stage} (informational only — needs admin attention)`);
+      console.log(`[courier-status-sync] order=${result.orderNumber} stage=${result.stage} (informational only, needs admin attention)`);
+    } else if (result.outcome === "parcel_delivered") {
+      // eslint-disable-next-line no-console
+      console.log(`[courier-status-sync] order=${result.orderNumber} ${result.deliveredParcels} of ${result.totalParcels} parcels delivered; order waits for the rest`);
+    } else if (result.outcome === "shipment_updated") {
+      // eslint-disable-next-line no-console
+      console.log(`[courier-status-sync] order=${result.orderNumber} shipment ${result.shipment} stage=${result.stage}; ${result.shipmentsAtStage} of ${result.totalShipments} shipments there`);
     }
 
     const outcomeMap: Record<string, WebhookReceiptOutcome> = {
@@ -125,6 +132,8 @@ export async function courierGuyTrackingWebhookHandler(req: Request, res: Respon
       unresolved_shipment: "UNRESOLVED",
       unmapped_status: "UNMAPPED",
       informational: "INFORMATIONAL",
+      parcel_delivered: "APPLIED",
+      shipment_updated: "APPLIED",
     };
     await recordWebhookReceipt({
       outcome: outcomeMap[result.outcome] ?? "NOT_APPLIED",

@@ -146,7 +146,15 @@ export function renderLockerSelectionPreview(result, picked) {
 
 // --- Webhook log ---------------------------------------------------------------------------
 
-function renderReceipts(receipts) {
+// Milestone 206.11: whether a status word would be understood once
+// tracking is applied (unknown words are never acted on).
+function statusWordNote(rawStatus, knownStatuses) {
+  if (!rawStatus || !Array.isArray(knownStatuses)) return "";
+  const known = knownStatuses.includes(String(rawStatus).trim().toLowerCase());
+  return ` <span class="admin-badge ${known ? "admin-badge--neutral" : "admin-badge--danger"}" data-courier-check-status-known="${known}">${known ? "recognised" : "not recognised"}</span>`;
+}
+
+function renderReceipts(receipts, knownStatuses) {
   if (!receipts.length) return `<p class="admin-empty" data-courier-check-no-receipts>No tracking messages received yet.</p>`;
   return `
     <div class="admin-table-wrap">
@@ -159,7 +167,7 @@ function renderReceipts(receipts) {
           <tr>
             <td data-label="Received">${formatDateTime(r.receivedAt)}</td>
             <td data-label="Result">${escapeHtml(OUTCOME_LABELS[r.outcome] || r.outcome)}</td>
-            <td data-label="Status word">${escapeHtml(r.rawStatus || "")}</td>
+            <td data-label="Status word">${escapeHtml(r.rawStatus || "")}${statusWordNote(r.rawStatus, knownStatuses)}</td>
             <td data-label="References">${escapeHtml(r.references || "")}</td>
             <td data-label="Order">${r.orderNumber ? `<a href="/admin/orders/${encodeURIComponent(r.orderNumber)}">${escapeHtml(r.orderNumber)}</a>` : "None"}</td>
             <td data-label="Fields"><small>${escapeHtml(r.payloadShape || "")}</small></td>
@@ -171,7 +179,7 @@ function renderReceipts(receipts) {
     </div>`;
 }
 
-function renderTrackingSection(status, observeOnly, receipts) {
+function renderTrackingSection(status, observeOnly, receipts, knownStatuses) {
   const webhook = status.webhook || {};
   const syncOn = Boolean(status.flags?.statusSync);
   return `
@@ -195,13 +203,13 @@ function renderTrackingSection(status, observeOnly, receipts) {
       </ol>
     </div>
     <h3>Last 20 tracking messages</h3>
-    ${renderReceipts(receipts)}`;
+    ${renderReceipts(receipts, knownStatuses)}`;
 }
 
 export async function renderAdminCourierChecks() {
   try {
     const [response, fees] = await Promise.all([getCourierChecks(), getPublicDeliverySettings().then((r) => r.data).catch(() => null)]);
-    const { status, trackingSyncObserveOnly, receipts = [] } = response.data;
+    const { status, trackingSyncObserveOnly, receipts = [], knownStatuses = [] } = response.data;
     const successMessage = consumePendingAdminMessage();
     const connected = status.connected && status.flags.quotes;
     const lockerFee = fees?.courierLockerFee ?? "";
@@ -254,7 +262,7 @@ export async function renderAdminCourierChecks() {
         </form>
         <div data-courier-check-tracking-output></div>
 
-        ${renderTrackingSection(status, trackingSyncObserveOnly, receipts)}
+        ${renderTrackingSection(status, trackingSyncObserveOnly, receipts, knownStatuses)}
 
         <h2 class="admin-section-title">5. Checkout locker choice (preview)</h2>
         <p class="admin-product-form__hint">Runs checkout's own locker search and list while the picker is still off for customers. Pick a locker to see exactly what an order would save for it. No order is created and nothing is saved.</p>

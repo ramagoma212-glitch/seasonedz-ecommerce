@@ -580,6 +580,11 @@ export interface FulfilmentShipmentPart {
   parcelReferences: string[];
   bookedAt: Date | null;
   error: string | null;
+  // Milestone 206.11: this shipment's own courier tracking.
+  lastCourierStatus: string | null;
+  lastCourierStatusAt: Date | null;
+  trackingStage: string | null;
+  deliveredAt: Date | null;
 }
 
 export interface FulfilmentDetail {
@@ -590,6 +595,8 @@ export interface FulfilmentDetail {
   shipmentGroups: number[][];
   shipments: FulfilmentShipmentPart[];
   courierParcelReferences: string[];
+  // Milestone 206.11: parcels of a one-shipment order reported delivered so far.
+  courierParcelsDelivered: string[];
   // What staff can move between parcels (empty when not possible).
   allocation: { available: boolean; reason: string | null; items: { key: string; label: string; partOf: string | null; quantity: number }[] };
   // Cheapest bookable quoted total against the delivery fee collected.
@@ -681,12 +688,17 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
           parcelReferences: true,
           bookedAt: true,
           error: true,
+          lastCourierStatus: true,
+          lastCourierStatusAt: true,
+          trackingStage: true,
+          deliveredAt: true,
         },
       },
       shipping: {
         select: {
           parcelPlan: true,
           courierParcelReferences: true,
+          courierParcelsDelivered: true,
           courierShipmentId: true,
           courierBookedAt: true,
           parcelWeightKg: true,
@@ -745,8 +757,13 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
       parcelReferences: Array.isArray(p.parcelReferences) ? (p.parcelReferences as unknown[]).map(String) : [],
       bookedAt: p.bookedAt,
       error: p.error,
+      lastCourierStatus: p.lastCourierStatus,
+      lastCourierStatusAt: p.lastCourierStatusAt,
+      trackingStage: p.trackingStage,
+      deliveredAt: p.deliveredAt,
     })),
     courierParcelReferences: Array.isArray(s.courierParcelReferences) ? (s.courierParcelReferences as unknown[]).map(String) : [],
+    courierParcelsDelivered: Array.isArray(s.courierParcelsDelivered) ? (s.courierParcelsDelivered as unknown[]).map(String) : [],
     allocation: isCourier ? await allocationFor(order.id, s, parts) : { available: false, reason: "Not sent with a courier.", items: [] },
     quoteCheck: { cheapestTotal, exceedsDeliveryFee: cheapestTotal !== null && cheapestTotal + (num(s.packagingCost) ?? 0) > deliveryFee },
     lockerParcelsPerShipment: settings.lockerParcelsPerShipment,

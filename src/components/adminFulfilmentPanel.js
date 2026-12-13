@@ -23,6 +23,14 @@ function renderLatestCourierStatus(s) {
   `;
 }
 
+// Milestone 206.11: one shipment's own latest courier status (split orders).
+function renderPartCourierStatus(p) {
+  if (!p.lastCourierStatus) return "";
+  const needsAttention = COURIER_STATUS_NEEDS_ATTENTION.includes(p.lastCourierStatus);
+  const label = humanizeEnum(String(p.lastCourierStatus).replace(/-/g, "_"));
+  return `<br><span class="admin-badge ${needsAttention ? "admin-badge--danger" : "admin-badge--neutral"}" data-fulfilment-shipment-courier-status>${escapeHtml(label)}</span>${p.lastCourierStatusAt ? `<br><span class="admin-fulfilment__muted">${formatDateTime(p.lastCourierStatusAt)}</span>` : ""}`;
+}
+
 function isAutomatic(f) {
   return f.parcelSource === "AUTO_STANDARD" || f.parcelSource === "AUTO_CAPACITY" || f.parcelSource === "STAFF_ALLOCATION";
 }
@@ -539,7 +547,7 @@ function renderShipmentsStep(order, f) {
       <tr data-fulfilment-shipment="${p.partIndex}">
         <td>${p.partIndex}</td>
         <td>${p.parcels.join(", ")}</td>
-        <td>${SHIPMENT_STATUS[p.status] || escapeHtml(p.status)}${p.error && p.status !== "BOOKED" ? `<br><span class="admin-fulfilment__muted">${escapeHtml(p.error)}</span>` : ""}</td>
+        <td>${SHIPMENT_STATUS[p.status] || escapeHtml(p.status)}${p.error && p.status !== "BOOKED" ? `<br><span class="admin-fulfilment__muted">${escapeHtml(p.error)}</span>` : ""}${renderPartCourierStatus(p)}</td>
         <td>${p.trackingNumber ? escapeHtml(p.trackingNumber) : ""}${p.trackingUrl ? `<br><a href="${escapeHtml(p.trackingUrl)}" target="_blank" rel="noopener noreferrer">Track</a>` : ""}${p.parcelReferences && p.parcelReferences.length ? `<br><span class="admin-fulfilment__muted">${p.parcelReferences.map((r) => escapeHtml(r)).join(", ")}</span>` : ""}</td>
         <td>${p.courierCost !== null && p.courierCost !== undefined ? formatCurrency(p.courierCost) : p.quotedCost !== null && p.quotedCost !== undefined ? `${formatCurrency(p.quotedCost)} quoted` : ""}</td>
         <td>${p.status === "BOOKED" ? `<button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-waybill" data-part="${p.partIndex}" ${f.courier.connected ? "" : "disabled"}>Waybill ${p.partIndex}</button>` : ""}</td>
@@ -556,7 +564,7 @@ function renderShipmentsStep(order, f) {
         </table>
       </div>
       <div class="order-confirmation__row"><span>Booked so far</span><span>${bookedShipments(f).length} of ${shipments.length}, ${formatCurrency(total)}</span></div>
-      ${booked ? `<p class="admin-fulfilment__muted">Follow each shipment in the Courier Guy portal. Automatic status updates don't change split orders, so mark this order shipped and delivered yourself.</p>` : ""}
+      ${booked ? `<p class="admin-fulfilment__muted">Each shipment shows its own latest Courier Guy status. When automatic tracking is set to apply updates, the order moves on only once every shipment has reached that stage, so it is marked delivered only when all of them are delivered. While tracking is observe only, mark this order shipped and delivered yourself.</p>` : ""}
     </div>
   `;
 }
@@ -574,6 +582,7 @@ function renderBookedStep(order, f) {
       ${s.trackingUrl ? `<div class="order-confirmation__row"><span>Tracking link</span><a href="${escapeHtml(s.trackingUrl)}" target="_blank" rel="noopener noreferrer">Track shipment</a></div>` : ""}
       ${s.courierBookedAt ? `<div class="order-confirmation__row"><span>Booked</span><span>${formatDateTime(s.courierBookedAt)}</span></div>` : ""}
       ${renderLatestCourierStatus(s)}
+      ${(f.courierParcelsDelivered || []).length && (f.courierParcelReferences || []).length > 1 && s.status !== "DELIVERED" ? `<div class="order-confirmation__row" data-fulfilment-parcels-delivered><span>Parcels delivered</span><span>${f.courierParcelsDelivered.length} of ${f.courierParcelReferences.length}. The order is marked delivered once every parcel is.</span></div>` : ""}
       ${s.courierShipmentId ? `<button type="button" class="btn btn--primary btn--sm" data-action="fulfilment-waybill" ${f.courier.connected ? "" : "disabled"}>Open waybill to print</button>` : `<p class="admin-fulfilment__muted">This booking was recorded by hand, so print the waybill from the Courier Guy portal.</p>`}
     </div>
   `;

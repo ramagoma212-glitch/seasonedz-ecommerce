@@ -100,11 +100,40 @@ export interface ParsedCourierWebhookEvent {
   candidateIdentifiers: string[];
   rawStatus: string | null;
   providerEventAt: Date | null;
+  // Milestone 206.11: every short string or number anywhere in the
+  // payload (bounded), so a message naming particular parcels of a
+  // multi-parcel shipment can be told apart from one about the whole
+  // shipment. Compared only against parcel references this backend
+  // stored at booking; never logged.
+  mentionedReferences: string[];
+}
+
+const MENTION_MAX_DEPTH = 5;
+const MENTION_MAX_VALUES = 300;
+
+function collectMentionedReferences(value: unknown, depth: number, out: Set<string>): void {
+  if (out.size >= MENTION_MAX_VALUES || depth > MENTION_MAX_DEPTH) return;
+  if (typeof value === "string") {
+    const text = value.trim();
+    if (text.length >= 3 && text.length <= 100) out.add(text);
+    return;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    out.add(String(value));
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, 100)) collectMentionedReferences(item, depth + 1, out);
+    return;
+  }
+  if (isRecord(value)) {
+    for (const item of Object.values(value)) collectMentionedReferences(item, depth + 1, out);
+  }
 }
 
 export function parseCourierWebhookPayload(rawPayload: unknown): ParsedCourierWebhookEvent {
   if (!isRecord(rawPayload)) {
-    return { candidateIdentifiers: [], rawStatus: null, providerEventAt: null };
+    return { candidateIdentifiers: [], rawStatus: null, providerEventAt: null, mentionedReferences: [] };
   }
 
   const body = unwrapEnvelope(rawPayload);
@@ -126,7 +155,10 @@ export function parseCourierWebhookPayload(rawPayload: unknown): ParsedCourierWe
     if (isPlausible) providerEventAt = parsed;
   }
 
-  return { candidateIdentifiers, rawStatus, providerEventAt };
+  const mentioned = new Set<string>();
+  collectMentionedReferences(rawPayload, 0, mentioned);
+
+  return { candidateIdentifiers, rawStatus, providerEventAt, mentionedReferences: [...mentioned] };
 }
 
 // Safe-to-log summary of a webhook payload's shape (top-level key
