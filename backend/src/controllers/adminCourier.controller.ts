@@ -9,9 +9,11 @@ import {
   CourierBookingError,
   CourierLockerError,
   CourierQuoteError,
+  CourierTestQuoteError,
   bookCourierShipment,
   getCourierQuote,
   getCourierWaybill,
+  getTestQuote,
   searchCourierLockers,
 } from "../services/courierGuy.service.js";
 import {
@@ -186,6 +188,29 @@ export const courierWaybillHandler = handler(async (req, res, actor) => {
   res.setHeader("Content-Disposition", `inline; filename="waybill-${orderNumber}${part ? `-shipment-${part}` : ""}.pdf"`);
   res.setHeader("Cache-Control", "no-store");
   res.send(waybill.data);
+});
+
+// Milestone 206.5: owner/admin test quote. Prices a test route without any
+// order; nothing is booked, stored or emailed. Courier Guy failures are
+// returned as 4xx/5xx with a "kind" so the page can explain them (never
+// 401, which the admin pages treat as "signed out").
+export const courierTestQuoteHandler = handler(async (req, res, actor) => {
+  if (actor.role !== "ADMIN") {
+    sendError(res, { message: "Only an admin can run a courier test quote.", statusCode: 403 });
+    return;
+  }
+  try {
+    const result = await getTestQuote(body(req));
+    console.info(`[courier-guy] test quote by admin=${actor.adminUserId}: ${result.parcels.length} parcel(s) to ${result.deliveryAddress.zone}, ${result.options.length} option(s)`);
+    sendSuccess(res, { message: "Test quote retrieved. Nothing was booked or saved.", data: result });
+  } catch (error) {
+    if (error instanceof CourierTestQuoteError) {
+      console.warn(`[courier-guy] test quote failed (${error.kind}) for admin=${actor.adminUserId}`);
+      sendError(res, { message: error.message, statusCode: error.statusCode, errors: [{ field: "kind", message: error.kind }, ...error.fieldErrors] });
+      return;
+    }
+    throw error;
+  }
 });
 
 export const getCourierSettingsHandler = handler(async (_req, res) => {

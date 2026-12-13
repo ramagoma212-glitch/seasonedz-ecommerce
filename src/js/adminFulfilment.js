@@ -8,6 +8,7 @@ import { isUnauthenticated, redirectToAdminLogin, setPendingAdminMessage } from 
 import { rerenderCurrentRoute } from "./router.js";
 import { escapeHtml } from "./search.js";
 import { renderQuoteOptionList } from "../components/adminFulfilmentPanel.js";
+import { TEST_QUOTE_PRESETS, renderTestQuoteError, renderTestQuoteResults } from "../pages/adminCourierTestQuote.js";
 
 function panelFor(element) {
   return element.closest("[data-fulfilment-order]");
@@ -221,8 +222,131 @@ function setupCourierSettingsForms() {
   });
 }
 
+// --- Milestone 206.5: courier test quote ---------------------------------------
+// Prices only: the backend calls Courier Guy's rates endpoint and stores
+// nothing. The numbers typed here are never saved anywhere.
+
+function testQuoteParcelCount(form) {
+  return Math.max(1, Number(form.querySelector("[data-test-quote-parcel-count]")?.value) || 1);
+}
+
+function showTestQuoteParcels(form) {
+  const count = testQuoteParcelCount(form);
+  form.querySelectorAll("[data-test-quote-parcel]").forEach((group) => {
+    group.hidden = Number(group.dataset.testQuoteParcel) > count;
+  });
+}
+
+function testQuoteProfileOption(form) {
+  const select = form.querySelector("[data-test-quote-profile]");
+  return select && select.value ? select.selectedOptions[0] : null;
+}
+
+function readTestQuotePayload(form) {
+  const data = new FormData(form);
+  const text = (name) => String(data.get(name) || "").trim();
+  const parcels = [];
+  for (let n = 1; n <= testQuoteParcelCount(form); n += 1) {
+    parcels.push({
+      weightKg: text(`p${n}_weightKg`),
+      lengthCm: text(`p${n}_lengthCm`),
+      widthCm: text(`p${n}_widthCm`),
+      heightCm: text(`p${n}_heightCm`),
+    });
+  }
+  return {
+    destination: {
+      streetAddress: text("streetAddress"),
+      suburb: text("suburb"),
+      city: text("city"),
+      province: text("province"),
+      postalCode: text("postalCode"),
+      type: text("type") || "residential",
+    },
+    parcels,
+  };
+}
+
+function setupCourierTestQuote() {
+  document.addEventListener("change", (event) => {
+    const countSelect = event.target.closest("[data-test-quote-parcel-count]");
+    if (countSelect) showTestQuoteParcels(countSelect.closest("form"));
+  });
+
+  document.addEventListener("click", (event) => {
+    const preset = event.target.closest("[data-action='test-quote-preset']");
+    if (preset) {
+      const form = preset.closest("form");
+      const values = TEST_QUOTE_PRESETS[preset.dataset.preset];
+      if (!form || !values) return;
+      for (const name of ["streetAddress", "suburb", "city", "province", "postalCode", "type"]) {
+        const field = form.querySelector(`[name="${name}"]`);
+        if (field) field.value = values[name];
+      }
+      return;
+    }
+    const fill = event.target.closest("[data-action='test-quote-fill-profile']");
+    if (fill) {
+      const form = fill.closest("form");
+      const option = form && testQuoteProfileOption(form);
+      if (!option) return;
+      for (let n = 1; n <= testQuoteParcelCount(form); n += 1) {
+        const set = (name, value) => {
+          const input = form.querySelector(`[name="p${n}_${name}"]`);
+          if (input && value) input.value = value;
+        };
+        set("lengthCm", option.dataset.length);
+        set("widthCm", option.dataset.width);
+        set("heightCm", option.dataset.height);
+      }
+    }
+  });
+
+  document.addEventListener("submit", async (event) => {
+    const form = event.target;
+    if (!form.matches("[data-courier-test-quote-form]")) return;
+    event.preventDefault();
+    const button = form.querySelector("[data-test-quote-submit]");
+    const errorBox = form.querySelector("[data-test-quote-error]");
+    const results = form.querySelector("[data-test-quote-results]");
+    const feeOption = form.querySelector("[data-test-quote-fee]")?.selectedOptions[0] || null;
+    const profile = testQuoteProfileOption(form);
+    const parcelCount = testQuoteParcelCount(form);
+    const packagingCost = profile && profile.dataset.cost ? Number(profile.dataset.cost) * parcelCount : 0;
+
+    if (button) {
+      button.disabled = true;
+      button.textContent = "Asking Courier Guy...";
+    }
+    errorBox.hidden = true;
+    errorBox.innerHTML = "";
+    results.innerHTML = "";
+    try {
+      const response = await api.courierTestQuote(readTestQuotePayload(form));
+      results.innerHTML = renderTestQuoteResults(response.data, {
+        fee: feeOption && feeOption.dataset.fee !== "" ? Number(feeOption.dataset.fee) : null,
+        feeLabel: feeOption?.dataset.label || "",
+        packagingCost,
+      });
+    } catch (error) {
+      if (isUnauthenticated(error)) {
+        redirectToAdminLogin();
+        return;
+      }
+      errorBox.innerHTML = renderTestQuoteError(error instanceof ApiError ? error : { message: "Could not reach the Seasonedz server. Check your connection and try again." });
+      errorBox.hidden = false;
+    } finally {
+      if (button && button.isConnected) {
+        button.disabled = false;
+        button.textContent = "Get test quote";
+      }
+    }
+  });
+}
+
 export function setupAdminFulfilment() {
   setupCourierSettingsForms();
+  setupCourierTestQuote();
   document.addEventListener("change", (event) => {
     const typeSelect = event.target.closest("[data-packaging-type-select]");
     if (typeSelect) {

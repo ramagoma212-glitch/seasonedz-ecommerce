@@ -25,6 +25,8 @@ export const listPackagingProfiles = () => adminRequest("/admin/courier/packagin
 export const createPackagingProfile = (payload) => post("/admin/courier/packaging-profiles", payload);
 export const updatePackagingProfile = (id, payload) =>
   adminRequest(`/admin/courier/packaging-profiles/${encodeURIComponent(id)}`, { method: "PUT", body: JSON.stringify(payload) });
+// Milestone 206.5: owner test quote (prices only, nothing booked or saved).
+export const courierTestQuote = (payload) => post("/admin/courier/test-quote", payload);
 export const getCourierCosts = (month) => adminRequest(`/admin/courier/costs${month ? `?month=${encodeURIComponent(month)}` : ""}`, { method: "GET" });
 
 // The waybill may come back as a PDF or as a JSON link, so this one call

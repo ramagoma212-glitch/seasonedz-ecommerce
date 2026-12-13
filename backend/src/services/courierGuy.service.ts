@@ -29,7 +29,7 @@ import { isProduction } from "../config/env.js";
 import { prisma } from "../config/prisma.js";
 import * as notificationEngine from "./notificationEngine.service.js";
 import { renderShipmentDispatchedEmail } from "./email/emailTemplates.js";
-import { canApproveDispatch, getCourierSettings, recordCourierEvent, type CourierEventActor, type CourierSettingsOutput, type ServiceParcelLimit } from "./courierSettings.service.js";
+import { PARCEL_LIMITS, canApproveDispatch, getCourierSettings, recordCourierEvent, type CourierEventActor, type CourierSettingsOutput, type ServiceParcelLimit } from "./courierSettings.service.js";
 import { isParcelComplete, planShipments, readParcelPlan } from "./parcelPacking.js";
 
 export class CourierQuoteError extends Error {
@@ -86,6 +86,8 @@ export interface QuoteOption {
   etaFrom: string | number | null;
   etaTo: string | number | null;
   providerReference: string | null;
+  // Milestone 206.5: price before VAT, when Courier Guy gives it.
+  priceExVat?: number;
   rawProvider?: unknown;
   // Milestone 206.3: the courier shipments this price covers (one for
   // door delivery; one per locker shipment when an order must be split),
@@ -411,8 +413,8 @@ function mapRateEntry(entry: unknown): QuoteOption | null {
 
   const serviceLevelCodeRaw = pickFirst(obj, ["service_level.code", "serviceLevelCode", "code"]);
   const serviceLevelIdRaw = pickFirst(obj, ["service_level.id", "serviceLevelId", "id"]);
-  const etaFromRaw = pickFirst(obj, ["transit_days_min", "eta_from", "min_transit_days", "delivery_date_from"]);
-  const etaToRaw = pickFirst(obj, ["transit_days_max", "eta_to", "max_transit_days", "delivery_date_to", "transit_days"]);
+  const etaFromRaw = pickFirst(obj, ["transit_days_min", "eta_from", "min_transit_days", "delivery_date_from", "service_level.delivery_date_from"]);
+  const etaToRaw = pickFirst(obj, ["transit_days_max", "eta_to", "max_transit_days", "delivery_date_to", "transit_days", "service_level.delivery_date_to"]);
   const referenceRaw = pickFirst(obj, ["reference", "rate_id", "service_level.id", "id"]);
 
   const option: QuoteOption = {
@@ -424,6 +426,9 @@ function mapRateEntry(entry: unknown): QuoteOption | null {
     etaTo: typeof etaToRaw === "string" || typeof etaToRaw === "number" ? etaToRaw : null,
     providerReference: referenceRaw !== undefined ? String(referenceRaw) : null,
   };
+  const exVatRaw = pickFirst(obj, ["rate_excluding_vat", "price_excluding_vat", "total_excluding_vat"]);
+  const exVat = typeof exVatRaw === "number" ? exVatRaw : Number(exVatRaw);
+  if (exVatRaw !== undefined && Number.isFinite(exVat)) option.priceExVat = exVat;
   if (!isProduction) option.rawProvider = entry;
   return option;
 }
@@ -446,14 +451,40 @@ export interface GetCourierQuoteInput {
   declaredValue?: unknown;
 }
 
-async function requestRates(order: CourierOrder, parcels: StoredParcel[], declaredValue?: number): Promise<QuoteResult> {
-  const body: Record<string, unknown> = {
-    collection_address: buildCollectionAddress(),
-    ...buildDestination(order, CourierQuoteError),
-    parcels: buildParcels(parcels),
-  };
-  if (declaredValue !== undefined) body.declared_value = declaredValue;
+// Milestone 206.5: the one Courier Guy rates call, shared by order quotes
+// and the owner's test quote tool. POST {baseUrl}/rates only: read-only,
+// it never creates a shipment or a charge.
+class RatesHttpError extends Error {
+  constructor(
+    readonly kind: "unreachable" | "status" | "unreadable",
+    readonly status: number | null,
+    readonly providerMessage: string | null
+  ) {
+    super(kind);
+    this.name = "RatesHttpError";
+  }
+}
 
+// A short, safe summary of Courier Guy's error body: never HTML, never
+// the API key or an Authorization header, at most 300 characters.
+export function providerErrorMessage(raw: string): string | null {
+  if (!raw) return null;
+  let text = raw;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    const picked = parsed && typeof parsed === "object" ? pickFirst(parsed as Record<string, unknown>, ["message", "error.message", "error", "errors", "detail", "title"]) : parsed;
+    text = typeof picked === "string" ? picked : JSON.stringify(picked ?? parsed);
+  } catch {
+    // Plain text body.
+  }
+  if (/<html|<!doctype/i.test(text)) return null;
+  const key = courierGuyConfig.apiKey;
+  if (key) text = text.split(key).join("[hidden]");
+  text = text.replace(/Bearer\s+\S+/gi, "Bearer [hidden]").replace(/\s+/g, " ").trim();
+  return text ? text.slice(0, 300) : null;
+}
+
+async function postRates(body: Record<string, unknown>): Promise<unknown> {
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   let response: Response;
@@ -465,22 +496,226 @@ async function requestRates(order: CourierOrder, parcels: StoredParcel[], declar
       signal: controller.signal,
     });
   } catch {
-    throw new CourierQuoteError("Could not reach Courier Guy. Please try again shortly.", 502);
+    throw new RatesHttpError("unreachable", null, null);
   } finally {
     clearTimeout(timeoutId);
   }
 
   if (!response.ok) {
-    throw new CourierQuoteError(`Courier Guy rate request failed (${response.status}).`, 502);
+    let text = "";
+    try {
+      text = await response.text();
+    } catch {
+      text = "";
+    }
+    throw new RatesHttpError("status", response.status, providerErrorMessage(text));
   }
+
+  try {
+    return await response.json();
+  } catch {
+    throw new RatesHttpError("unreadable", response.status, null);
+  }
+}
+
+async function requestRates(order: CourierOrder, parcels: StoredParcel[], declaredValue?: number): Promise<QuoteResult> {
+  const body: Record<string, unknown> = {
+    collection_address: buildCollectionAddress(),
+    ...buildDestination(order, CourierQuoteError),
+    parcels: buildParcels(parcels),
+  };
+  if (declaredValue !== undefined) body.declared_value = declaredValue;
 
   let json: unknown;
   try {
-    json = await response.json();
-  } catch {
-    throw new CourierQuoteError("Courier Guy returned a response that could not be read.", 502);
+    json = await postRates(body);
+  } catch (error) {
+    if (error instanceof RatesHttpError) {
+      if (error.kind === "unreachable") throw new CourierQuoteError("Could not reach Courier Guy. Please try again shortly.", 502);
+      if (error.kind === "status") throw new CourierQuoteError(`Courier Guy rate request failed (${error.status}).`, 502);
+      throw new CourierQuoteError("Courier Guy returned a response that could not be read.", 502);
+    }
+    throw error;
   }
   return normalizeQuoteResponse(json);
+}
+
+// --- Owner test quote (Milestone 206.5) ---------------------------------------
+// Prices a test route and test parcels without any order. Calls POST
+// /rates only (through postRates above) and stores nothing: no order,
+// shipment, courier event, email, product or packaging measurement is
+// created or changed.
+
+export const TEST_QUOTE_MAX_PARCELS = 10;
+export const SA_PROVINCES = ["Eastern Cape", "Free State", "Gauteng", "KwaZulu-Natal", "Limpopo", "Mpumalanga", "Northern Cape", "North West", "Western Cape"] as const;
+
+export type TestQuoteErrorKind = "NOT_CONNECTED" | "VALIDATION" | "AUTHENTICATION" | "ADDRESS" | "UNAVAILABLE" | "UNREADABLE" | "PROVIDER";
+
+export class CourierTestQuoteError extends CourierQuoteError {
+  kind: TestQuoteErrorKind;
+  fieldErrors: { field: string; message: string }[];
+
+  constructor(kind: TestQuoteErrorKind, message: string, statusCode: number, fieldErrors: { field: string; message: string }[] = []) {
+    super(message, statusCode);
+    this.name = "CourierTestQuoteError";
+    this.kind = kind;
+    this.fieldErrors = fieldErrors;
+  }
+}
+
+export interface TestQuoteAddress {
+  company: string;
+  street_address: string;
+  local_area: string;
+  city: string;
+  zone: string;
+  country: string;
+  code: string;
+  type: string;
+}
+
+export interface TestQuoteResult {
+  options: QuoteOption[];
+  message?: string;
+  parcels: StoredParcel[];
+  totalWeightKg: number;
+  collectionAddress: Record<string, unknown>;
+  deliveryAddress: TestQuoteAddress;
+  quotedAt: string;
+}
+
+const provinceKey = (value: string) => value.toLowerCase().replace(/[^a-z]/g, "");
+
+export function parseTestQuoteInput(input: unknown): { deliveryAddress: TestQuoteAddress; parcels: StoredParcel[]; declaredValue?: number } {
+  const raw = (input && typeof input === "object" ? input : {}) as Record<string, unknown>;
+  const dest = (raw.destination && typeof raw.destination === "object" ? raw.destination : {}) as Record<string, unknown>;
+  const errors: { field: string; message: string }[] = [];
+
+  const text = (field: string, label: string, max: number): string => {
+    const value = typeof dest[field] === "string" ? (dest[field] as string).replace(/\s+/g, " ").trim() : "";
+    if (!value) errors.push({ field: `destination.${field}`, message: `${label} is required.` });
+    else if (value.length > max) errors.push({ field: `destination.${field}`, message: `${label} must be at most ${max} characters.` });
+    return value.slice(0, max);
+  };
+
+  const streetAddress = text("streetAddress", "Street address", 120);
+  const suburb = text("suburb", "Suburb", 80);
+  const city = text("city", "City", 80);
+  const provinceRaw = typeof dest.province === "string" ? dest.province.trim() : "";
+  const province = SA_PROVINCES.find((p) => provinceKey(p) === provinceKey(provinceRaw));
+  if (!province) errors.push({ field: "destination.province", message: "Choose a South African province." });
+  const postalCode = typeof dest.postalCode === "string" ? dest.postalCode.trim() : "";
+  if (!/^\d{4}$/.test(postalCode)) errors.push({ field: "destination.postalCode", message: "Postal code must be 4 digits." });
+  const type = dest.type === "business" ? "business" : "residential";
+
+  const parcelsRaw = Array.isArray(raw.parcels) ? raw.parcels : [];
+  if (parcelsRaw.length === 0) errors.push({ field: "parcels", message: "Enter at least one parcel." });
+  if (parcelsRaw.length > TEST_QUOTE_MAX_PARCELS) errors.push({ field: "parcels", message: `At most ${TEST_QUOTE_MAX_PARCELS} parcels can be quoted.` });
+  const parcels: StoredParcel[] = [];
+  parcelsRaw.slice(0, TEST_QUOTE_MAX_PARCELS).forEach((entry, i) => {
+    const p = (entry && typeof entry === "object" ? entry : {}) as Record<string, unknown>;
+    const num = (field: string, label: string, min: number, max: number, digits: number): number => {
+      const value = typeof p[field] === "number" ? (p[field] as number) : Number(p[field]);
+      if (p[field] === "" || p[field] === null || p[field] === undefined || !Number.isFinite(value) || value < min || value > max) {
+        errors.push({ field: `parcels.${i}.${field}`, message: `Parcel ${i + 1}: ${label} must be between ${min} and ${max}.` });
+        return 0;
+      }
+      return Number(value.toFixed(digits));
+    };
+    parcels.push({
+      // Same limits as a parcel recorded on an order.
+      weightKg: num("weightKg", "weight (kg)", PARCEL_LIMITS.minWeightKg, PARCEL_LIMITS.maxWeightKg, 3),
+      lengthCm: num("lengthCm", "length (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm, 1),
+      widthCm: num("widthCm", "width (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm, 1),
+      heightCm: num("heightCm", "height (cm)", PARCEL_LIMITS.minDimensionCm, PARCEL_LIMITS.maxDimensionCm, 1),
+    });
+  });
+
+  let declaredValue: number | undefined;
+  if (raw.declaredValue !== undefined && raw.declaredValue !== null && raw.declaredValue !== "") {
+    const value = Number(raw.declaredValue);
+    if (!Number.isFinite(value) || value < 0 || value > 1_000_000) errors.push({ field: "declaredValue", message: "Declared value must be between 0 and 1000000." });
+    else declaredValue = value;
+  }
+
+  if (errors.length > 0) {
+    throw new CourierTestQuoteError("VALIDATION", "Check the highlighted test quote details.", 400, errors);
+  }
+
+  return {
+    deliveryAddress: { company: "Test quote", street_address: streetAddress, local_area: suburb, city, zone: province!, country: "ZA", code: postalCode, type },
+    parcels,
+    ...(declaredValue !== undefined ? { declaredValue } : {}),
+  };
+}
+
+function testQuoteFailure(error: RatesHttpError): CourierTestQuoteError {
+  const detail = error.providerMessage ? ` Courier Guy said: "${error.providerMessage}"` : "";
+  if (error.kind === "unreachable") {
+    return new CourierTestQuoteError("UNAVAILABLE", "Courier Guy could not be reached (no answer within 10 seconds). Nothing was charged. Try again shortly.", 502);
+  }
+  if (error.kind === "unreadable") {
+    return new CourierTestQuoteError("UNREADABLE", "Courier Guy answered, but the answer could not be read. Nothing was charged.", 502);
+  }
+  const status = error.status ?? 0;
+  if (status === 401 || status === 403) {
+    return new CourierTestQuoteError(
+      "AUTHENTICATION",
+      `Courier Guy rejected the API key (HTTP ${status}). Check COURIER_GUY_API_KEY and COURIER_GUY_BASE_URL in Render.${detail}`,
+      502
+    );
+  }
+  if (status === 400 || status === 404 || status === 422) {
+    return new CourierTestQuoteError("ADDRESS", `Courier Guy could not price this address or parcel (HTTP ${status}). Check the street, suburb, city, province and postal code.${detail}`, 422);
+  }
+  if (status === 429 || status >= 500) {
+    return new CourierTestQuoteError("UNAVAILABLE", `Courier Guy is busy or having problems (HTTP ${status}). Nothing was charged. Try again in a few minutes.${detail}`, 502);
+  }
+  return new CourierTestQuoteError("PROVIDER", `Courier Guy refused the quote request (HTTP ${status}).${detail}`, 502);
+}
+
+export async function getTestQuote(input: unknown): Promise<TestQuoteResult> {
+  if (!courierGuyConfig.enabled) {
+    throw new CourierTestQuoteError("NOT_CONNECTED", "Courier quotes are switched off. COURIER_GUY_ENABLED must be true in Render.", 503);
+  }
+  const missing = missingConnectionConfig();
+  if (missing.length > 0) {
+    throw new CourierTestQuoteError("NOT_CONNECTED", `Courier Guy is not fully configured in Render. Missing: ${missing.join(", ")}.`, 503);
+  }
+
+  const { deliveryAddress, parcels, declaredValue } = parseTestQuoteInput(input);
+  const collectionAddress = buildCollectionAddress();
+  const body: Record<string, unknown> = { collection_address: collectionAddress, delivery_address: deliveryAddress, parcels: buildParcels(parcels) };
+  if (declaredValue !== undefined) body.declared_value = declaredValue;
+
+  let json: unknown;
+  try {
+    json = await postRates(body);
+  } catch (error) {
+    if (error instanceof RatesHttpError) throw testQuoteFailure(error);
+    throw error;
+  }
+
+  let result: QuoteResult;
+  try {
+    result = normalizeQuoteResponse(json);
+  } catch {
+    throw new CourierTestQuoteError("UNREADABLE", "Courier Guy answered in a format this tool doesn't recognise. Nothing was charged.", 502);
+  }
+
+  const settings = await getCourierSettings();
+  const options = applyServiceLimits(result.options, parcels, settings.serviceParcelLimits)
+    .map(({ rawProvider: _raw, ...rest }) => rest)
+    .sort((a, b) => a.price - b.price);
+  return {
+    options,
+    ...(options.length === 0 ? { message: result.message ?? "Courier Guy returned no services for this route and parcel." } : {}),
+    parcels,
+    totalWeightKg: Number(parcels.reduce((sum, p) => sum + p.weightKg, 0).toFixed(3)),
+    collectionAddress,
+    deliveryAddress,
+    quotedAt: new Date().toISOString(),
+  };
 }
 
 function parseDeclaredValue(raw: unknown): number | undefined {

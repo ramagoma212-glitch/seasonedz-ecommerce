@@ -640,3 +640,31 @@ whether one locker booking can take several parcels (then raise
 **Parcels per locker shipment**), each service's real per-parcel weight
 limit, and whether the label endpoint returns every parcel's label for a
 multi-parcel shipment.
+
+### Milestone 206.5: Courier test quote (prices without an order)
+
+**Admin, then Courier, then Test quote** (`/admin/courier-test-quote`).
+Only admins can use it (staff are refused). It asks Courier Guy what a
+delivery would cost, using the API key and dispatch address already stored
+in Render. It calls Courier Guy's rates endpoint (`POST /rates`) and
+nothing else. No order, shipment, courier event, email, product or
+packaging measurement is created or changed, and nothing is charged.
+
+- **From:** the dispatch address from Render, shown as is.
+- **To:** any South African address, or the Sandton and Cape Town examples.
+- **Parcels:** 1 to 10, each with its own weight and size. "Start from
+  packaging" fills in the length and width of a saved packaging profile
+  (such as the A4 flyer); type the packed weight and thickness. These test
+  numbers are never saved or marked verified.
+- **Results:** each service's name, code, price including VAT, the price
+  excluding VAT when Courier Guy gives it, the delivery estimate, and the
+  cheapest total.
+- **Customer fee comparison:** pick door delivery, locker delivery or free
+  delivery to see the profit or shortfall against what the customer pays
+  (minus the packaging's cost when a packaging with a cost is chosen).
+  Customer prices never change from here. Locker deliveries can't be priced
+  yet (that needs the locker details Courier Guy still has to confirm), so
+  the locker fee is compared with a door price.
+- **Errors** are named: Courier Guy rejected the API key, could not use the
+  address or parcel, is not answering, or the details need fixing.
+- **Limit:** 30 test quotes per 15 minutes.

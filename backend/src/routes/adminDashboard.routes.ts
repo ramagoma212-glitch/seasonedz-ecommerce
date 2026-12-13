@@ -22,6 +22,7 @@
 
 import { Router } from "express";
 import { requireAdminAuth } from "../middleware/requireAdminAuth.middleware.js";
+import { courierTestQuoteRateLimiter } from "../middleware/rateLimit.middleware.js";
 import {
   getDashboardHandler,
   getLowStockProductsHandler,
@@ -37,6 +38,7 @@ import {
   bookCourierShipmentHandler,
   courierCostReportHandler,
   courierWaybillHandler,
+  courierTestQuoteHandler,
   createPackagingProfileHandler,
   getCourierQuoteHandler,
   getCourierSettingsHandler,
@@ -125,6 +127,8 @@ router.post("/orders/:orderNumber/courier/reconcile", reconcileBookingHandler);
 router.post("/orders/:orderNumber/courier/locker", setOrderLockerHandler);
 router.get("/orders/:orderNumber/courier/waybill", courierWaybillHandler);
 router.get("/courier/lockers", adminLockerSearchHandler);
+// Milestone 206.5: owner/admin test quote (POST /rates only, nothing stored).
+router.post("/courier/test-quote", courierTestQuoteRateLimiter, courierTestQuoteHandler);
 router.get("/courier/settings", getCourierSettingsHandler);
 router.put("/courier/settings", updateCourierSettingsHandler);
 router.get("/courier/packaging-profiles", listPackagingProfilesHandler);

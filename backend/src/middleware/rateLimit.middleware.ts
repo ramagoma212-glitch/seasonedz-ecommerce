@@ -389,6 +389,17 @@ export const outreachUnsubscribeRateLimiter = rateLimit({
 
 // Milestone 206: public checkout locker search calls Courier Guy on every
 // request, so it is capped per IP.
+// Milestone 206.5: the admin courier test quote. Each request is one
+// read-only Courier Guy rate call; enough for a testing session, not for
+// hammering the courier's API.
+export const courierTestQuoteRateLimiter = rateLimit({
+  windowMs: FIFTEEN_MINUTES_MS,
+  limit: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+
 export const lockerSearchRateLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 20,
