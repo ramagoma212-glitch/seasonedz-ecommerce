@@ -5,6 +5,8 @@ import { calculateDeliveryFee, calculateGiftWrapFee } from "../utils/money.js";
 import { generateOrderNumber } from "../utils/orderNumber.js";
 import { GIFT_WRAP_FEE_PER_ITEM } from "../config/giftWrap.js";
 import { lockerColumnsFor, type ValidatedOrderInput } from "../validators/order.validator.js";
+import { LOCKER_CHOICE_MESSAGES, checkLockerChoice } from "../utils/lockerChoiceToken.js";
+import { courierGuyConfig } from "../config/courierGuy.js";
 import { verifyReferralCapture, captureAgeInDays } from "../utils/referralAttributionToken.js";
 import { getReferralProgrammeSettings } from "./referralProgrammeSettings.service.js";
 import { getDeliveryRates } from "./deliverySettings.service.js";
@@ -803,7 +805,23 @@ export async function previewPreorderDiscount(customerId: string | null, items: 
 // everything else about this function (physical-only subtotal, gift
 // wrap/digital exclusion, discount-after-delivery ordering) is
 // unchanged.
+// Milestone 206.9: a locker order may only save a locker that came from
+// this site's own locker search (signed there; hidden and offline lockers
+// are never listed). With the checkout picker on, a locker order must name
+// one. Checked before anything is written.
+export function assertLockerChoice(input: Pick<ValidatedOrderInput, "deliveryMethod" | "lockerPickupPoint">, pickerOn: boolean, now: number = Date.now()): void {
+  if (input.deliveryMethod !== "COURIER_LOCKER") return;
+  const point = input.lockerPickupPoint;
+  if (!point) {
+    if (pickerOn) throw new OrderError(LOCKER_CHOICE_MESSAGES.missing);
+    return;
+  }
+  const result = checkLockerChoice(point, point.token, now);
+  if (result !== "ok") throw new OrderError(LOCKER_CHOICE_MESSAGES[result]);
+}
+
 export async function createOrder(input: ValidatedOrderInput, customerId: string | null = null): Promise<OrderOutput> {
+  assertLockerChoice(input, courierGuyConfig.enabled && courierGuyConfig.lockerPickerEnabled && Boolean(courierGuyConfig.apiKey));
   const verifiedItems = await verifyItems(input.items);
 
   const subtotal = verifiedItems.reduce((sum, item) => sum.plus(item.lineTotal), new Prisma.Decimal(0));

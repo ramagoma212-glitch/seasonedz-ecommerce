@@ -18,6 +18,8 @@
 
 import { prisma } from "../config/prisma.js";
 import { lockerColumnsFor, validateLockerPickupPoint } from "../validators/order.validator.js";
+import { assertLockerChoice } from "./order.service.js";
+import { checkLockerChoice } from "../utils/lockerChoiceToken.js";
 import { courierGuyConfig } from "../config/courierGuy.js";
 import {
   CourierLockerError,
@@ -282,11 +284,25 @@ export async function previewCheckoutLockers(rawQuery: unknown): Promise<{ locke
 export interface LockerSelectionPreview {
   valid: boolean;
   errors: string[];
+  // The same signature check order creation runs.
+  choiceCheck: "ok" | "missing" | "invalid" | "expired" | null;
   // Exactly what an order would store in its locker columns.
   wouldSave: ReturnType<typeof lockerColumnsFor> | null;
 }
 
 export function previewLockerSelection(raw: unknown): LockerSelectionPreview {
   const { point, errors } = validateLockerPickupPoint(raw);
-  return { valid: Boolean(point) && errors.length === 0, errors: errors.map((e) => e.message), wouldSave: point ? lockerColumnsFor(point) : null };
+  const messages = errors.map((e) => e.message);
+  let choiceCheck: LockerSelectionPreview["choiceCheck"] = null;
+  if (point) {
+    try {
+      assertLockerChoice({ deliveryMethod: "COURIER_LOCKER", lockerPickupPoint: point }, true);
+      choiceCheck = "ok";
+    } catch (error) {
+      choiceCheck = checkLockerChoice(point, point.token);
+      messages.push(error instanceof Error ? error.message : "Locker refused.");
+    }
+  }
+  const valid = Boolean(point) && messages.length === 0;
+  return { valid, errors: messages, choiceCheck, wouldSave: valid && point ? lockerColumnsFor(point) : null };
 }

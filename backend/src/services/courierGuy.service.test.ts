@@ -520,7 +520,10 @@ test("locker search validates the query and returns cleaned results", async () =
   fakeFetch({ "/pickup-points": { json: [{ id: "LKR-9", name: "Sunnypark Locker", address: "Esselen St, Sunnyside" }] } });
   await assert.rejects(searchCourierLockers("a"), CourierLockerError);
   const lockers = await searchCourierLockers("Sunny");
-  assert.deepEqual(lockers, [{ id: "LKR-9", provider: null, name: "Sunnypark Locker", address: "Esselen St, Sunnyside" }]);
+  const { token, ...locker } = lockers[0]!;
+  assert.deepEqual([locker], [{ id: "LKR-9", provider: null, name: "Sunnypark Locker", address: "Esselen St, Sunnyside" }]);
+  // Milestone 206.9: each result carries the search's signature.
+  assert.match(String(token), /^\d+\.[a-f0-9]{64}$/);
 });
 
 // --- Milestone 206.9: locker compartments and checkout locker search ---------------------

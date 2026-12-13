@@ -50,8 +50,8 @@ const LOCKER_QUOTE = {
 
 const CHECKOUT_LOCKERS = {
   lockers: [
-    { id: "CG01", provider: "tcg-locker", name: "Willowrock Value Centre", address: "Bendeman Boulevard, Equestria, Pretoria, 0081" },
-    { id: "CG1079", provider: "tcg-locker", name: "Erasmia Crossing", address: "517 Helena Street, Erasmia, Centurion, 0183" },
+    { id: "CG01", provider: "tcg-locker", name: "Willowrock Value Centre", address: "Bendeman Boulevard, Equestria, Pretoria, 0081", token: "1765648800000.cccc" },
+    { id: "CG1079", provider: "tcg-locker", name: "Erasmia Crossing", address: "517 Helena Street, Erasmia, Centurion, 0183", token: "1765648800000.dddd" },
   ],
 };
 
@@ -78,7 +78,7 @@ async function openChecks(page, { role = "ADMIN", observeOnly = true, receipts =
       const p = body.lockerPickupPoint;
       const data = selectionReply
         ? selectionReply(p)
-        : { valid: true, errors: [], wouldSave: { lockerPickupPointId: p.id, lockerPickupPointProvider: p.provider ?? null, lockerPickupPointName: p.name, lockerPickupPointAddress: p.address ?? null } };
+        : { valid: true, errors: [], choiceCheck: "ok", wouldSave: { lockerPickupPointId: p.id, lockerPickupPointProvider: p.provider ?? null, lockerPickupPointName: p.name, lockerPickupPointAddress: p.address ?? null } };
       return route.fulfill({ status: 200, contentType: "application/json", body: envelope(data) });
     }
     if (url.pathname.endsWith("/admin/courier/checks/tracking")) return trackingReply(route);
@@ -218,7 +218,8 @@ test.describe("Admin courier checks (Milestone 206.8)", () => {
 
     await page.locator("[data-courier-check-checkout-results] .locker-option", { hasText: "Erasmia Crossing" }).click();
     await expect(page.locator("[data-courier-check-selection-match]")).toHaveText("Yes");
-    expect(calls.selections[0]).toEqual({ lockerPickupPoint: { id: "CG1079", name: "Erasmia Crossing", provider: "tcg-locker", address: "517 Helena Street, Erasmia, Centurion, 0183" } });
+    expect(calls.selections[0]).toEqual({ lockerPickupPoint: { id: "CG1079", name: "Erasmia Crossing", provider: "tcg-locker", address: "517 Helena Street, Erasmia, Centurion, 0183", token: "1765648800000.dddd" } });
+    await expect(page.locator("[data-courier-check-selection-signature]")).toHaveText("Passed");
     await expect(page.locator('[data-saved-field="lockerPickupPointId"]')).toHaveText("CG1079");
     await expect(page.locator('[data-saved-field="lockerPickupPointProvider"]')).toHaveText("tcg-locker");
     // Nothing that could create an order or a shipment was called.

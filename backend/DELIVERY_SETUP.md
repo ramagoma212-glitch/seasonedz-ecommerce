@@ -859,3 +859,26 @@ To switch the picker on for customers: set `COURIER_GUY_LOCKER_PICKER_ENABLED=tr
 ### Tracking webhook
 
 Tracking messages are logged only (observe only) by default. See Milestone 206.8 for registering the webhook in the Courier Guy portal and switching on `COURIER_GUY_STATUS_SYNC_ENABLED`.
+
+### Locker limits and checkout locker checks (13 December 2026, later the same day)
+
+Published compartment limits (owner supplied, from Courier Guy's published locker material) are now stored in Courier settings:
+
+| Service | Max weight | Max size (cm) |
+|---|---|---|
+| D2LS - ECO (Small) | 5 kg | 60 x 41 x 8 |
+| D2LM - ECO (Medium) | 10 kg | 60 x 41 x 19 |
+| D2LL - ECO (Large) | 15 kg | 60 x 41 x 41 |
+
+- The production rate responses carry no compartment size or weight limits of their own (only charged, actual and volumetric weight), so these published limits are the ones applied. The A4 flyer keeps its own stricter 2 kg packed limit.
+- Courier Guy's terms allow one package per locker compartment, so `Parcels per locker shipment` stays at 1: a locker order with several parcels is booked as separate shipments until the API confirms one shipment can reserve several compartments.
+- The locker docs site (api-docs.tcglocker.co.za) only renders in a browser and the terms page refuses automated readers, so these figures could not be cross-checked automatically.
+
+Checkout now only accepts a locker that came from its own locker search: the search signs each locker it lists (hidden and offline lockers are never listed), and order creation refuses a locker that is missing that signature, edited, or older than 48 hours. With the picker on, a locker order must name a locker. The signature uses the existing `REFERRAL_ATTRIBUTION_SECRET`, so no new setting is needed. Rotating that secret only means customers mid-checkout pick their locker again.
+
+#### Switching the checkout locker picker on
+
+1. Courier checks, section 5: search a few towns, pick lockers, and confirm "Came from the locker search" says Passed and "Saved id matches" says Yes.
+2. In Render set `COURIER_GUY_LOCKER_PICKER_ENABLED=true` and let the backend redeploy.
+3. Checkout then shows "Choose your Courier Guy locker" for locker delivery. The R60 locker fee and free delivery from R350 are unchanged. Booking stays off: staff see the chosen locker on the order and book it themselves once booking is authorised.
+4. To switch it off again, set the variable back to false. Locker orders then go back to "we arrange the nearest locker".

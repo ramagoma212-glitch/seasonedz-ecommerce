@@ -31,6 +31,7 @@ import * as notificationEngine from "./notificationEngine.service.js";
 import { renderShipmentDispatchedEmail } from "./email/emailTemplates.js";
 import { PARCEL_LIMITS, canApproveDispatch, getCourierSettings, normalizeServiceCode, recordCourierEvent, type CourierEventActor, type CourierSettingsOutput, type ServiceParcelLimit } from "./courierSettings.service.js";
 import { isParcelComplete, planShipments, readParcelPlan } from "./parcelPacking.js";
+import { signLockerChoice } from "../utils/lockerChoiceToken.js";
 
 export class CourierQuoteError extends Error {
   statusCode: number;
@@ -1989,6 +1990,9 @@ export interface LockerOption {
   provider: string | null;
   name: string;
   address: string;
+  // Milestone 206.9: set only by checkout's locker search (see
+  // utils/lockerChoiceToken.ts).
+  token?: string;
 }
 
 const LOCKER_SEARCH_MIN = 2;
@@ -2090,7 +2094,10 @@ export async function fetchCheckoutLockers(rawQuery: unknown): Promise<LockerOpt
   } catch {
     throw new CourierLockerError("Locker search is temporarily unavailable.", 502);
   }
-  return mapLockerResponse(json, LOCKER_RESULTS_MAX, true);
+  // Each locker carries the search's signature; order creation only
+  // accepts a locker that comes back with it (Milestone 206.9).
+  const now = Date.now();
+  return mapLockerResponse(json, LOCKER_RESULTS_MAX, true).map((locker) => ({ ...locker, token: signLockerChoice(locker, now) }));
 }
 
 // Picks the first approved code (in priority order) present in the quote,

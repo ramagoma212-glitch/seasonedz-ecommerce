@@ -10,7 +10,7 @@ export function renderLockerChoices(lockers) {
       (locker) => `
       <li>
         <label class="locker-option">
-          <input type="radio" name="lockerChoice" value="${escapeHtml(locker.id)}" data-name="${escapeHtml(locker.name)}" data-provider="${escapeHtml(locker.provider || "")}" data-address="${escapeHtml(locker.address || "")}" />
+          <input type="radio" name="lockerChoice" value="${escapeHtml(locker.id)}" data-name="${escapeHtml(locker.name)}" data-provider="${escapeHtml(locker.provider || "")}" data-address="${escapeHtml(locker.address || "")}" data-token="${escapeHtml(locker.token || "")}" />
           <span class="locker-option__text">
             <strong>${escapeHtml(locker.name)}</strong>
             ${locker.address ? `<span class="locker-option__address">${escapeHtml(locker.address)}</span>` : ""}
@@ -28,10 +28,13 @@ export function lockerFieldsFromChoice(choice) {
     lockerName: choice.dataset.name || "",
     lockerProvider: choice.dataset.provider || "",
     lockerAddress: choice.dataset.address || "",
+    // The locker search's signature: the server only accepts a locker
+    // that comes back with it (Milestone 206.9).
+    lockerToken: choice.dataset.token || "",
   };
 }
 
 // The lockerPickupPoint an order sends, from those fields.
 export function lockerPickupPointFromFields(data) {
-  return { id: data.lockerId, name: data.lockerName, provider: data.lockerProvider || undefined, address: data.lockerAddress || undefined };
+  return { id: data.lockerId, name: data.lockerName, provider: data.lockerProvider || undefined, address: data.lockerAddress || undefined, token: data.lockerToken || undefined };
 }

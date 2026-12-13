@@ -105,6 +105,9 @@ export interface ValidatedLockerPickupPoint {
   provider: string | null;
   name: string;
   address: string | null;
+  // Milestone 206.9: the locker search's signature for this locker. Checked
+  // in order creation; never saved.
+  token: string | null;
 }
 
 function cleanLockerText(raw: unknown, max: number): string | null {
@@ -143,7 +146,8 @@ function extractLockerPickupPoint(raw: unknown, errors: ValidationErrorDetail[])
     errors.push({ field: "lockerPickupPoint", message: "Please choose a Courier Guy locker from the list." });
     return null;
   }
-  return { id, provider: cleanLockerText(record.provider, 60), name, address: cleanLockerText(record.address, 200) };
+  const token = typeof record.token === "string" && record.token.length <= 200 ? record.token.trim() : null;
+  return { id, provider: cleanLockerText(record.provider, 60), name, address: cleanLockerText(record.address, 200), token: token || null };
 }
 
 export interface ValidatedReferralAttribution {

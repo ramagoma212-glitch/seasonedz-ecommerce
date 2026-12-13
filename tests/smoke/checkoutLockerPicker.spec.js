@@ -4,8 +4,8 @@ import { test, expect } from "@playwright/test";
 
 const SLUG = "abc-colouring-book-for-kids-with-fun-facts";
 const LOCKERS = [
-  { id: "LKR-01", provider: "tcg-locker", name: "Menlyn Maine Locker", address: "Aramist Ave, Waterkloof Glen, Pretoria, 0181" },
-  { id: "LKR-02", provider: "tcg-locker", name: "Hatfield Plaza Locker", address: "Burnett St, Hatfield, Pretoria, 0083" },
+  { id: "LKR-01", provider: "tcg-locker", name: "Menlyn Maine Locker", address: "Aramist Ave, Waterkloof Glen, Pretoria, 0181", token: "1765648800000.aaaa" },
+  { id: "LKR-02", provider: "tcg-locker", name: "Hatfield Plaza Locker", address: "Burnett St, Hatfield, Pretoria, 0083", token: "1765648800000.bbbb" },
 ];
 
 async function setup(page, { available = true } = {}) {
@@ -88,7 +88,8 @@ test.describe("Checkout locker picker", () => {
 
     await expect(page).toHaveURL(/order-confirmation/);
     expect(calls.orders).toHaveLength(1);
-    expect(calls.orders[0].lockerPickupPoint).toEqual({ id: "LKR-02", name: "Hatfield Plaza Locker", provider: "tcg-locker", address: "Burnett St, Hatfield, Pretoria, 0083" });
+    // Milestone 206.9: the search's signature goes back with the chosen locker.
+    expect(calls.orders[0].lockerPickupPoint).toEqual({ id: "LKR-02", name: "Hatfield Plaza Locker", provider: "tcg-locker", address: "Burnett St, Hatfield, Pretoria, 0083", token: "1765648800000.bbbb" });
     expect(calls.orders[0].deliveryAddress).toBeUndefined();
   });
 

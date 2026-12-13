@@ -139,6 +139,7 @@ export function renderLockerSelectionPreview(result, picked) {
       ${Object.entries(result.wouldSave)
         .map(([key, value]) => `<div class="order-confirmation__row"><span>${escapeHtml(SAVED_LABELS[key] || key)}</span><span data-saved-field="${escapeHtml(key)}">${escapeHtml(value ?? "None")}</span></div>`)
         .join("")}
+      <div class="order-confirmation__row"><span>Came from the locker search (signature check)</span><span data-courier-check-selection-signature>${result.choiceCheck === "ok" ? "Passed" : escapeHtml(String(result.choiceCheck || "Not checked"))}</span></div>
       <div class="order-confirmation__row admin-total-row"><span>Saved id matches the locker picked</span><span data-courier-check-selection-match>${matches ? "Yes" : "No"}</span></div>
     </div>`;
 }

@@ -51,6 +51,7 @@ function renderLockerPicker() {
       <input type="hidden" name="lockerName" value="" />
       <input type="hidden" name="lockerProvider" value="" />
       <input type="hidden" name="lockerAddress" value="" />
+      <input type="hidden" name="lockerToken" value="" />
       <span class="form-field__error" data-error-for="lockerId"></span>
     </div>
   `;

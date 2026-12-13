@@ -217,18 +217,37 @@ test("206.9 checkout preview: Courier Guy failures are reported without HTTP 401
   await assert.rejects(previewCheckoutLockers("Sandton"), (error: unknown) => error instanceof CourierCheckError && error.statusCode !== 401);
 });
 
-test("206.9 locker choice preview: shows exactly the Order columns checkout would save, and refuses a bad choice", () => {
-  const ok = previewLockerSelection({ id: "CG10", provider: "tcg-locker", name: "Woodmead Retail Park", address: "1 Waterval Crescent South, Sandton, 2191" });
+test("206.9 locker choice preview: a signed locker from the search shows exactly the Order columns checkout would save", async () => {
+  enable({ lockerPickerEnabled: false });
+  mockFetch(() => ({ status: 200, json: { pickup_points: [{ pickup_point_id: "CG10", pickup_point_provider: "tcg-locker", name: "Woodmead Retail Park", address: { street_address: "1 Waterval Crescent South", local_area: "Sandton", code: "2191" }, status: "online" }] } }));
+  const [locker] = (await previewCheckoutLockers("Sandton")).lockers;
+  assert.match(String(locker!.token), /^\d+\.[a-f0-9]{64}$/);
+  const ok = previewLockerSelection({ ...locker });
   assert.equal(ok.valid, true);
+  assert.equal(ok.choiceCheck, "ok");
   assert.deepEqual(ok.wouldSave, {
     lockerPickupPointId: "CG10",
     lockerPickupPointProvider: "tcg-locker",
     lockerPickupPointName: "Woodmead Retail Park",
-    lockerPickupPointAddress: "1 Waterval Crescent South, Sandton, 2191",
+    lockerPickupPointAddress: locker!.address,
   });
+  // The signature never ends up in the saved fields.
+  assert.doesNotMatch(JSON.stringify(ok.wouldSave), /token|[a-f0-9]{64}/);
+});
+
+test("206.9 locker choice preview: an edited, unsigned or malformed locker is refused, as checkout would", async () => {
+  enable({ lockerPickerEnabled: false });
+  mockFetch(() => ({ status: 200, json: { pickup_points: [{ pickup_point_id: "CG10", pickup_point_provider: "tcg-locker", name: "Woodmead Retail Park", status: "online" }] } }));
+  const [locker] = (await previewCheckoutLockers("Sandton")).lockers;
+  const edited = previewLockerSelection({ ...locker, id: "CG11" });
+  assert.equal(edited.valid, false);
+  assert.equal(edited.choiceCheck, "invalid");
+  assert.equal(edited.wouldSave, null);
+  const unsigned = previewLockerSelection({ id: "CG10", name: "Woodmead Retail Park", provider: "tcg-locker" });
+  assert.equal(unsigned.choiceCheck, "missing");
+  assert.match(unsigned.errors.join(" "), /from the locker search/);
   const bad = previewLockerSelection({ id: "CG 10 <x>", name: "X" });
   assert.equal(bad.valid, false);
-  assert.equal(bad.wouldSave, null);
   assert.match(bad.errors.join(" "), /choose a Courier Guy locker/);
   assert.equal(previewLockerSelection(undefined).valid, false);
 });
