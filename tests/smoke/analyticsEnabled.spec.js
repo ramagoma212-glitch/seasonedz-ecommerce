@@ -399,7 +399,7 @@ test.describe("GA4 ecommerce events (Milestone 183, Part E/F)", () => {
     await page.locator('[data-action="add-to-cart"]').click();
     await page.goto("/checkout");
 
-    await page.locator("#firstName").fill("Zanele");
+    await page.locator("#fullName").fill("Zanele Dube");
     await page.locator("#email").fill("zanele.private@example.com");
     await page.locator("#phone").fill("0831112222");
     await page.locator('input[name="deliveryMethod"][value="COURIER_DOOR"]').check();
@@ -413,7 +413,7 @@ test.describe("GA4 ecommerce events (Milestone 183, Part E/F)", () => {
     const [payment] = await getGtagEvents(page, "add_payment_info");
     expect(payment.payment_type).toBe("bank-transfer");
     const [validation] = await getGtagEvents(page, "checkout_validation_error");
-    expect(validation.error_fields).toBe("city,lastName,postalCode,province,suburb");
+    expect(validation.error_fields).toBe("city,postalCode,province,suburb");
 
     const everything = JSON.stringify(await page.evaluate(() => Array.from(window.dataLayer || [], (entry) => Array.from(entry))));
     for (const secret of ["Zanele", "zanele.private", "0831112222", "7 Secret Avenue"]) {

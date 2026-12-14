@@ -146,7 +146,7 @@ const PROVINCES = [
 // `conditional` fields are required whenever they are visible, but only
 // get the `required` attribute from js/app.js's
 // updateCheckoutDeliveryMethodUI() once their delivery method is chosen.
-function renderField({ id, label, type = "text", required = true, conditional = false, placeholder = "", span = "", value = "", autocomplete = "", inputmode = "", hint = "" }) {
+function renderField({ id, label, type = "text", required = true, conditional = false, placeholder = "", span = "", value = "", autocomplete = "", inputmode = "", hint = "", autocapitalize = "", maxlength = "" }) {
   const showsRequired = required || conditional;
   return `
     <div class="form-field ${span}">
@@ -163,6 +163,8 @@ function renderField({ id, label, type = "text", required = true, conditional = 
         value="${escapeHtml(value)}"
         ${autocomplete ? `autocomplete="${autocomplete}"` : ""}
         ${inputmode ? `inputmode="${inputmode}"` : ""}
+        ${autocapitalize ? `autocapitalize="${autocapitalize}"` : ""}
+        ${maxlength ? `maxlength="${maxlength}"` : ""}
         ${hint ? `aria-describedby="${id}-hint"` : ""}
         ${required ? "required" : ""}
       />
@@ -305,11 +307,23 @@ function renderPaymentTrustPanel() {
   `;
 }
 
+// Milestone 207: PayFast is listed first and already selected, so most
+// customers never touch this section. Bank transfer stays available as a
+// plain second option. If PayFast is unavailable, bank transfer is
+// selected instead.
+export function defaultPaymentMethod() {
+  return PAYMENT_METHODS.find((method) => method.value === "payfast" && !method.disabled) ? "payfast" : "bank-transfer";
+}
+
+const PAYMENT_DISPLAY_ORDER = ["payfast", "bank-transfer"];
+
 function renderPaymentMethods() {
+  const selected = defaultPaymentMethod();
+  const methods = PAYMENT_DISPLAY_ORDER.map((value) => PAYMENT_METHODS.find((method) => method.value === value)).filter(Boolean);
   return `
     <fieldset class="payment-methods" data-field-group="paymentMethod">
-      <legend class="checkout-section__label">3. Payment <span class="form-field__required" aria-hidden="true">*</span></legend>
-      ${PAYMENT_METHODS.map(
+      <legend class="checkout-section__label">3. Payment</legend>
+      ${methods.map(
         (method) => `
           <label class="payment-method ${method.disabled ? "payment-method--disabled" : ""}">
             <input
@@ -317,6 +331,7 @@ function renderPaymentMethods() {
               name="paymentMethod"
               value="${method.value}"
               class="payment-method__radio"
+              ${method.value === selected ? "checked" : ""}
               ${method.disabled ? "disabled" : ""}
             />
             <span class="payment-method__content">
@@ -396,6 +411,13 @@ function renderUnavailableItemsNotice(unavailableItems) {
       </div>
     </div>
   `;
+}
+
+// One clear action. A fully discounted (R0) order needs no payment, so it
+// is simply placed. The backend still decides the real total.
+export function checkoutSubmitLabel(paymentMethod, estimatedTotal) {
+  if (estimatedTotal !== null && estimatedTotal !== undefined && Number(estimatedTotal) <= 0) return "Place order";
+  return paymentMethod === "payfast" ? "Pay securely with PayFast" : "Place order";
 }
 
 export async function renderCheckoutPage() {
@@ -515,7 +537,7 @@ export async function renderCheckoutPage() {
     <section class="stub-page container checkout-page">
       <h1 class="stub-page__title">Checkout</h1>
       <p class="stub-page__text">
-        Three quick steps. No account needed.
+        No account needed. Choose delivery, add your contact details, then pay securely.
       </p>
 
       ${renderAccountNote(customer)}
@@ -559,11 +581,11 @@ export async function renderCheckoutPage() {
               </p>
 
               <div data-address-full-only hidden>
-                ${renderField({ id: "street", label: "Street address", span: "form-field--full", placeholder: "12 Colouring Lane, Unit 4", required: false, conditional: true, autocomplete: "street-address" })}
-                ${renderField({ id: "suburb", label: "Suburb", placeholder: "Sunnyside", required: false, conditional: true, autocomplete: "address-level3" })}
+                ${renderField({ id: "street", label: "Street address", span: "form-field--full", placeholder: "12 Colouring Lane, Unit 4", required: false, conditional: true, autocomplete: "address-line1", autocapitalize: "words" })}
+                ${renderField({ id: "suburb", label: "Suburb", placeholder: "Sunnyside", required: false, conditional: true, autocomplete: "address-level3", autocapitalize: "words" })}
               </div>
 
-              ${renderField({ id: "city", label: "City or town", placeholder: "Pretoria", required: false, conditional: true, autocomplete: "address-level2" })}
+              ${renderField({ id: "city", label: "City or town", placeholder: "Pretoria", required: false, conditional: true, autocomplete: "address-level2", autocapitalize: "words" })}
 
               <div class="form-field">
                 <label class="form-field__label" for="province">
@@ -577,31 +599,30 @@ export async function renderCheckoutPage() {
               </div>
 
               <div data-address-full-only hidden>
-                ${renderField({ id: "postalCode", label: "Postal code", placeholder: "0001", required: false, conditional: true, autocomplete: "postal-code", inputmode: "numeric" })}
+                ${renderField({ id: "postalCode", label: "Postal code", placeholder: "0001", required: false, conditional: true, autocomplete: "postal-code", inputmode: "numeric", maxlength: "4" })}
               </div>
 
-              <div class="form-field form-field--full">
-                <label class="form-field__label" for="deliveryNotes">
-                  Delivery Notes <span class="form-field__optional">(optional)</span>
-                </label>
+              <details class="form-field form-field--full checkout-optional" data-delivery-notes-toggle>
+                <summary class="checkout-optional__summary">Add delivery notes (optional)</summary>
+                <label class="visually-hidden" for="deliveryNotes">Delivery notes</label>
                 <textarea
                   id="deliveryNotes"
                   name="deliveryNotes"
                   class="form-field__input form-field__textarea"
                   rows="3"
+                  maxlength="500"
                   placeholder="e.g. Gate code, landmark, preferred delivery time"
                 ></textarea>
-              </div>
+              </details>
             </div>
           </div>
 
           <fieldset class="checkout-section checkout-details">
             <legend class="checkout-section__label">2. Your details</legend>
             <div class="form-grid">
-              ${renderField({ id: "firstName", label: "First name", placeholder: "Thandiwe", value: customer?.firstName || "", autocomplete: "given-name" })}
-              ${renderField({ id: "lastName", label: "Last name", placeholder: "Nkosi", value: customer?.lastName || "", autocomplete: "family-name" })}
+              ${renderField({ id: "fullName", label: "Full name", placeholder: "Thandiwe Nkosi", span: "form-field--full", value: [customer?.firstName, customer?.lastName].filter(Boolean).join(" "), autocomplete: "name", autocapitalize: "words", maxlength: "120" })}
               ${renderField({ id: "email", label: "Email address", type: "email", placeholder: "you@example.com", value: customer?.email || "", autocomplete: "email", inputmode: "email", hint: "For your order confirmation." })}
-              ${renderField({ id: "phone", label: "Phone number", type: "tel", placeholder: "082 123 4567", value: customer?.phone || "", autocomplete: "tel", inputmode: "tel", hint: "So we can reach you about collection or delivery." })}
+              ${renderField({ id: "phone", label: "Mobile number", type: "tel", placeholder: "082 123 4567", value: customer?.phone || "", autocomplete: "tel", inputmode: "tel", hint: "For delivery or collection updates." })}
             </div>
           </fieldset>
 
@@ -613,7 +634,7 @@ export async function renderCheckoutPage() {
 
           <p class="checkout-form__total" aria-live="polite">Order total: <strong data-checkout-total>${deliveryFee === null ? "select a delivery option" : `R${(subtotal + giftWrapTotal + deliveryFee - discountTotal).toFixed(2)}`}</strong></p>
 
-          <button type="submit" class="btn btn--primary btn--block" data-checkout-submit ${hasUnavailableItems ? "disabled" : ""}>Place Order</button>
+          <button type="submit" class="btn btn--primary btn--block" data-checkout-submit ${hasUnavailableItems ? "disabled" : ""}>${checkoutSubmitLabel(defaultPaymentMethod(), deliveryFee === null ? null : subtotal + giftWrapTotal + deliveryFee - discountTotal)}</button>
 
           ${renderDemoNotice()}
         </form>

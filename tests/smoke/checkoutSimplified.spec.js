@@ -32,8 +32,7 @@ async function goToCheckout(page) {
 }
 
 async function fillContact(page) {
-  await page.locator("#firstName").fill("Thandiwe");
-  await page.locator("#lastName").fill("Nkosi");
+  await page.locator("#fullName").fill("Thandiwe Nkosi");
   await page.locator("#email").fill("thandiwe@example.com");
   await page.locator("#phone").fill("0821234567");
 }
@@ -86,7 +85,7 @@ test.describe("Simplified checkout", () => {
     );
     const calls = await mockOrders(page);
     await goToCheckout(page);
-    await expect(page.locator("#firstName")).toHaveValue("Lerato");
+    await expect(page.locator("#fullName")).toHaveValue("Lerato Mokoena");
     await expect(page.locator("#email")).toHaveValue("lerato@example.com");
 
     await page.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();
@@ -124,7 +123,7 @@ test.describe("Simplified checkout", () => {
     const calls = await mockOrders(page);
     await goToCheckout(page);
     await page.locator('input[name="deliveryMethod"][value="COURIER_DOOR"]').check();
-    await expect(page.locator("#street")).toHaveAttribute("autocomplete", "street-address");
+    await expect(page.locator("#street")).toHaveAttribute("autocomplete", "address-line1");
     await expect(page.locator("#postalCode")).toHaveAttribute("inputmode", "numeric");
     await expect(page.locator('label[for="street"] .form-field__required')).toBeVisible();
     await expect(page.locator('label[for="street"] .form-field__optional')).toHaveCount(0);
@@ -196,17 +195,20 @@ test.describe("Simplified checkout", () => {
     await expect(page.locator("[data-collection-fields]")).toBeVisible();
   });
 
-  test("submit button says Continue to PayFast when PayFast is chosen", async ({ page }) => {
+  test("one clear button: Pay securely with PayFast, or Place order for bank transfer", async ({ page }) => {
     await mockDeliverySettings(page);
     await goToCheckout(page);
     const button = page.locator("[data-checkout-submit]");
-    await expect(button).toHaveText("Place Order");
     const payfast = page.locator('input[name="paymentMethod"][value="payfast"]');
+    // PayFast is listed first; with PayFast switched off in this build, bank transfer is pre-selected.
+    await expect(page.locator('input[name="paymentMethod"]').first()).toHaveAttribute("value", "payfast");
+    await expect(page.locator('input[name="paymentMethod"][value="bank-transfer"]')).toBeChecked();
+    await expect(button).toHaveText("Place order");
     await payfast.evaluate((el) => { el.disabled = false; });
     await payfast.check();
-    await expect(button).toHaveText("Continue to PayFast");
+    await expect(button).toHaveText("Pay securely with PayFast");
     await page.locator('input[name="paymentMethod"][value="bank-transfer"]').check();
-    await expect(button).toHaveText("Place Order");
+    await expect(button).toHaveText("Place order");
   });
 
   test("discount code sits behind a Have a discount code? toggle", async ({ page }) => {

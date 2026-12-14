@@ -165,13 +165,10 @@ export async function updateCheckoutSettings(raw: unknown, adminEmail: string): 
   const current = await getCheckoutSettings();
   const now = new Date();
 
-  if (value.provisionalCheckoutEnabled === true && !current.provisionalCheckoutEnabled && !current.payfastLookupVerifiedAt) {
-    throw new CheckoutLifecycleError(
-      "Verify the PayFast transaction lookup first. Without it, a payment attempt with no PayFast notification can never be confirmed as unpaid, so customers could not safely try again.",
-      409
-    );
-  }
-
+  // The PayFast transaction lookup is optional. Without it, a payment is
+  // still confirmed only by PayFast's verified ITN, a customer who presses
+  // PayFast's cancel button can try again, and any other unanswered
+  // attempt waits for an ITN or an admin decision.
   const data: Prisma.CheckoutSettingsUncheckedUpdateInput = { updatedByAdminEmail: adminEmail };
   if (value.reservationMinutes !== undefined) data.reservationMinutes = value.reservationMinutes;
   if (value.bankTransferReminderDays !== undefined) data.bankTransferReminderDays = value.bankTransferReminderDays;
@@ -261,6 +258,10 @@ export interface RetryState {
   reason: string;
 }
 
+// Shown while PayFast has not yet told us whether a payment went through.
+export const UNCONFIRMED_PAYMENT_MESSAGE =
+  "If you completed the payment, your confirmation email will follow shortly and there is nothing more to do. If you did not pay, please contact Seasonedz Group and we will reopen checkout for you. This keeps you from being charged twice.";
+
 export function retryStateFor(
   order: { checkoutState: CheckoutState | null; paymentStatus: PaymentStatus; status: OrderStatus },
   latestAttempt: { status: PaymentAttemptStatus } | null
@@ -283,7 +284,7 @@ export function retryStateFor(
   }
   return {
     canStartNewPayment: false,
-    reason: "We are still confirming your payment with PayFast. This can take up to 10 minutes after you leave PayFast. Please check again then, so you are never charged twice.",
+    reason: UNCONFIRMED_PAYMENT_MESSAGE,
   };
 }
 
@@ -555,12 +556,32 @@ export async function getCheckoutStatus(orderNumber: string, token: unknown, ret
   let latest = await latestAttemptFor(order.id);
 
   if (latest && returned) {
-    // Informational only: a return through either URL never settles anything.
     const field = returned === "cancel" ? "cancelReturnedAt" : "returnedAt";
     if (!latest[field]) {
       await prisma.paymentAttempt.update({ where: { id: latest.id }, data: { [field]: new Date() } });
       await recordCheckoutEvent(prisma, { orderId: order.id, type: returned === "cancel" ? "RETURNED_CANCEL" : "RETURNED_SUCCESS", message: returned === "cancel" ? "Customer came back through the PayFast cancel link." : "Customer came back through the PayFast return link.", attemptReference: latest.reference });
     }
+    // PayFast only sends a customer to the cancel link when they press its
+    // cancel button, so that attempt has ended and they may try again. A
+    // success return never settles anything. If PayFast still confirms a
+    // payment for this attempt, the ITN confirms the order while it is
+    // open, or raises a payment exception for review once it was replaced.
+    if (
+      returned === "cancel" &&
+      !latest.returnedAt &&
+      latest.status === PaymentAttemptStatus.INITIATED &&
+      order.checkoutState === CheckoutState.AWAITING_PAYMENT &&
+      order.paymentStatus !== PaymentStatus.PAID
+    ) {
+      const cancelled = await prisma.paymentAttempt.updateMany({
+        where: { id: latest.id, status: PaymentAttemptStatus.INITIATED },
+        data: { status: PaymentAttemptStatus.CANCELLED, resolvedAt: new Date(), resolvedBy: "CUSTOMER_CANCELLED_AT_PAYFAST" },
+      });
+      if (cancelled.count > 0) {
+        await recordCheckoutEvent(prisma, { orderId: order.id, type: "CUSTOMER_CANCELLED", message: "Customer cancelled on PayFast. They may try again.", attemptReference: latest.reference });
+      }
+    }
+    latest = await latestAttemptFor(order.id);
   }
 
   if (order.checkoutState === CheckoutState.AWAITING_PAYMENT && latest?.status === PaymentAttemptStatus.INITIATED && isProductionRuntime()) {
@@ -625,7 +646,7 @@ export async function prepareForNewProvisionalCheckout(customerEmail: string): P
     }
     if (!retry.canStartNewPayment) {
       throw new CheckoutLifecycleError(
-        `A payment for your earlier order ${order.orderNumber} is still being confirmed with PayFast. To make sure you are never charged twice, please check again in about 10 minutes, or contact Seasonedz Group.`,
+        `Your earlier order ${order.orderNumber} has a PayFast payment we are still waiting to hear about. ${UNCONFIRMED_PAYMENT_MESSAGE}`,
         409
       );
     }

@@ -47,6 +47,7 @@ import {
   validateAdminSetPasswordForm,
   isValidEmail,
 } from "./validation.js";
+import { checkoutSubmitLabel } from "../pages/checkoutPage.js";
 import { ApiError, ApiUnavailableError } from "./apiClient.js";
 import { buildOrderPayload, createOrder } from "./api/ordersApi.js";
 import { previewCouponCode } from "./api/couponApi.js";
@@ -64,7 +65,7 @@ import { clearReferralAttribution, markReferralAttributionPendingOrder } from ".
 import { submitEnquiry } from "./api/enquiriesApi.js";
 import { subscribeToNewsletter } from "./api/newsletterApi.js";
 import { retryPayfastPayment } from "./payfastRetry.js";
-import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalCheckout, saveCheckoutDraft, loadCheckoutDraft, CHECKOUT_DRAFT_FIELDS } from "./provisionalCheckout.js";
+import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalCheckout, saveCheckoutDraft, loadCheckoutDraft, clearCheckoutDraft, CHECKOUT_DRAFT_FIELDS } from "./provisionalCheckout.js";
 import { releaseCheckout } from "./api/checkoutApi.js";
 import { setupAdminCheckoutActions } from "./adminCheckoutActions.js";
 import {
@@ -1444,9 +1445,8 @@ function setupCheckoutForm() {
     const form = event.target.closest("#checkout-form");
     if (!form || event.target.name !== "paymentMethod") return;
     clearFieldError(form, "paymentMethod");
-    const submitButton = form.querySelector("[data-checkout-submit]");
-    if (submitButton) submitButton.textContent = event.target.value === "payfast" ? "Continue to PayFast" : "Place Order";
-    trackAddPaymentInfo(event.target.value);
+    updateCheckoutSubmitLabel(form);
+    trackPaymentInfoOnce(form, event.target.value);
   });
 
   document.addEventListener("change", (event) => {
@@ -1650,8 +1650,32 @@ function updateCheckoutDeliveryMethodUI(form, method) {
 function syncCheckoutFormTotal(form) {
   const target = form.querySelector("[data-checkout-total]");
   const source = document.querySelector(".order-summary [data-order-summary-total-value]");
-  if (!target || !source || !form.querySelector('input[name="deliveryMethod"]:checked')) return;
-  target.textContent = source.textContent;
+  if (target && source && form.querySelector('input[name="deliveryMethod"]:checked')) target.textContent = source.textContent;
+  updateCheckoutSubmitLabel(form);
+}
+
+// Milestone 207: one clear action, "Pay securely with PayFast", or "Place
+// order" for bank transfer and for an order the discounts bring to R0.
+function updateCheckoutSubmitLabel(form) {
+  const button = form.querySelector("[data-checkout-submit]");
+  if (!button) return;
+  const method = form.querySelector('input[name="paymentMethod"]:checked')?.value || "";
+  const totalText = form.querySelector('input[name="deliveryMethod"]:checked') ? form.querySelector("[data-checkout-total]")?.textContent || "" : "";
+  const total = Number.parseFloat(totalText.replace(/[^0-9.]/g, ""));
+  button.textContent = checkoutSubmitLabel(method, Number.isFinite(total) ? total : null);
+}
+
+function trackPaymentInfoOnce(form, method) {
+  if (form.dataset.paymentInfoTracked === method) return;
+  form.dataset.paymentInfoTracked = method;
+  trackAddPaymentInfo(method);
+}
+
+// "Thandiwe van der Merwe" -> first "Thandiwe", last "van der Merwe".
+// Validation has already made sure there are at least two words.
+function splitFullName(fullName) {
+  const words = String(fullName || "").trim().split(/\s+/);
+  return { firstName: words[0] || "", lastName: words.slice(1).join(" ") };
 }
 
 function refreshCheckoutDiscountDisplay(form) {
@@ -1898,8 +1922,8 @@ function clearCheckoutFormBanner(form) {
 // `name` attributes, so a backend validation error can highlight the
 // same field a matching client-side error would have.
 const BACKEND_TO_CHECKOUT_FIELD = {
-  "customer.firstName": "firstName",
-  "customer.lastName": "lastName",
+  "customer.firstName": "fullName",
+  "customer.lastName": "fullName",
   "customer.email": "email",
   "customer.phone": "phone",
   deliveryMethod: "deliveryMethod",
@@ -1945,6 +1969,9 @@ async function handleCheckoutSubmit(form) {
   clearAllCheckoutErrors(form);
 
   const data = Object.fromEntries(new FormData(form).entries());
+  // The payment method is pre-selected, so a customer who keeps it never
+  // fires a change event. Record it here instead, once per method.
+  if (data.paymentMethod) trackPaymentInfoOnce(form, data.paymentMethod);
   const { isValid, errors } = validateCheckoutForm(data);
 
   if (!isValid) {
@@ -1962,10 +1989,11 @@ async function handleCheckoutSubmit(form) {
   const requiresFullAddress = data.deliveryMethod === "COURIER_DOOR";
   const lockerChosen = data.deliveryMethod === "COURIER_LOCKER" && data.lockerPickerAvailable === "true" && Boolean(data.lockerId);
   const requiresAreaOnly = data.deliveryMethod === "COURIER_LOCKER" && !lockerChosen;
+  const { firstName, lastName } = splitFullName(data.fullName);
   const payload = buildOrderPayload({
     customer: {
-      firstName: data.firstName.trim(),
-      lastName: data.lastName.trim(),
+      firstName,
+      lastName,
       email: data.email.trim(),
       phone: data.phone.trim(),
     },
@@ -2000,6 +2028,9 @@ async function handleCheckoutSubmit(form) {
   try {
     const response = await createOrder(payload);
     const orderNumber = response.data.orderNumber;
+    // Milestone 207: remembered on this device, so a failed or cancelled
+    // payment, or the next visit, never means typing everything again.
+    saveCheckoutDraft(data, form.dataset.couponCode || null);
 
     // Milestone 207: a provisional PayFast checkout keeps the cart, the
     // locker and the form details until the backend confirms payment (see
@@ -2008,13 +2039,13 @@ async function handleCheckoutSubmit(form) {
     const checkout = response.data.checkout;
     if (checkout?.provisional && checkout.token) {
       saveProvisionalCheckout({ orderNumber, token: checkout.token, reservationExpiresAt: checkout.reservationExpiresAt });
-      saveCheckoutDraft(data, form.dataset.couponCode || null);
       markReferralAttributionPendingOrder(orderNumber);
       await redirectToPayfast(orderNumber, form, { provisional: true });
       return;
     }
 
     clearCart();
+    clearCheckoutDraft();
     // Milestone 206.10: the order holds the locker now; a later checkout
     // in this tab starts fresh.
     clearCheckoutLocker();
@@ -2155,9 +2186,11 @@ async function handleProvisionalTryAgain(buttonEl) {
   }
 }
 
-// Milestone 207: on the checkout page, bring back the details saved before
-// a provisional PayFast attempt (this tab only), and point out a payment
-// that is still in progress so the customer checks it before paying again.
+// Milestone 207: on the checkout page, bring back the details saved on
+// this device (after a failed or cancelled payment, or from the last
+// order), and point out a payment that is still in progress so the
+// customer checks it before paying again. Fields already filled (for
+// example from a signed-in account) are never overwritten.
 function restoreCheckoutAfterPayment() {
   const form = document.getElementById("checkout-form");
   if (!form) return;
@@ -2192,6 +2225,8 @@ function restoreCheckoutAfterPayment() {
       first.dispatchEvent(new Event("change", { bubbles: true }));
     }
   }
+  const notesToggle = form.querySelector("[data-delivery-notes-toggle]");
+  if (notesToggle && form.querySelector("#deliveryNotes")?.value) notesToggle.open = true;
   if (draft.couponCode && !form.dataset.couponCode) {
     const applyForm = document.querySelector("[data-coupon-apply-form]");
     const codeInput = applyForm?.querySelector("#couponCodeInput");

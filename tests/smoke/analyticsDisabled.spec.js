@@ -66,8 +66,7 @@ test.describe("GA4 stays off without a Measurement ID (Milestone 183)", () => {
       route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ success: true, message: "OK", data: { orderNumber: "SZ-TEST-GA-OFF-1" } }) })
     );
 
-    await page.locator("#firstName").fill("Thandiwe");
-    await page.locator("#lastName").fill("Nkosi");
+    await page.locator("#fullName").fill("Thandiwe Nkosi");
     await page.locator("#email").fill("thandiwe@example.com");
     await page.locator("#phone").fill("0821234567");
     await page.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();

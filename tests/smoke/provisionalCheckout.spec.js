@@ -75,8 +75,7 @@ async function checkoutWithPayfast(page) {
   await page.goto(`/product/${SLUG}`);
   await page.locator('[data-action="add-to-cart"]').click();
   await page.goto("/checkout");
-  await page.locator("#firstName").fill("Thandiwe");
-  await page.locator("#lastName").fill("Nkosi");
+  await page.locator("#fullName").fill("Thandiwe Nkosi");
   await page.locator("#email").fill("thandiwe@example.com");
   await page.locator("#phone").fill("0821234567");
   await page.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();
@@ -134,7 +133,7 @@ test.describe("Provisional PayFast checkout (Milestone 207)", () => {
     await page.locator('[data-action="provisional-try-again"]').click();
     await expect(page).toHaveURL(/\/checkout$/);
     expect(calls.release).toEqual([{ checkoutToken: TOKEN }]);
-    await expect(page.locator("#firstName")).toHaveValue("Thandiwe");
+    await expect(page.locator("#fullName")).toHaveValue("Thandiwe Nkosi");
     await expect(page.locator("#email")).toHaveValue("thandiwe@example.com");
     await expect(page.locator("[data-provisional-banner]")).toHaveCount(0);
   });

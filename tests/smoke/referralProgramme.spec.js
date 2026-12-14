@@ -226,8 +226,7 @@ test.describe("Checkout: referral discount preview and submission", () => {
       route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ success: true, message: "OK", data: { orderNumber: "SZ-TEST-REF-1" } }) });
     });
 
-    await page.locator("#firstName").fill("Thandiwe");
-    await page.locator("#lastName").fill("Nkosi");
+    await page.locator("#fullName").fill("Thandiwe Nkosi");
     await page.locator("#email").fill("thandiwe@example.com");
     await page.locator("#phone").fill("0821234567");
     await page.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();

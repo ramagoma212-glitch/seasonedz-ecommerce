@@ -1,12 +1,11 @@
 // Milestone 207: the payment result for a provisional PayFast checkout,
 // shared by the payment success, cancelled and failed pages.
 //
-// The page a customer lands on proves nothing (PayFast's return and cancel
-// links are only navigation). What is shown here always comes from the
-// backend's own checkout status, which only a verified PayFast
-// notification, a PayFast lookup or an admin can change. "Try again" is
-// only offered once the backend says the last attempt is settled as not
-// paid, so a customer can never be charged twice.
+// What is shown here always comes from the backend's own checkout status.
+// Only a verified PayFast notification (or an admin) can confirm payment.
+// Coming back through PayFast's cancel button ends that attempt, so the
+// customer can try again. Any other unconfirmed attempt blocks a second
+// payment, so a customer can never be charged twice.
 
 import { getCheckoutStatus } from "../js/api/checkoutApi.js";
 import { ApiError } from "../js/apiClient.js";

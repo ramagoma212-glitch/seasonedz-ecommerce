@@ -57,8 +57,7 @@ async function fillCheckout(page, { delivery = "COLLECTION", payment = "payfast"
   await page.goto(`/product/${SLUG}`);
   await page.locator('[data-action="add-to-cart"]').click();
   await page.goto("/checkout");
-  await page.locator("#firstName").fill("Thandiwe");
-  await page.locator("#lastName").fill("Nkosi");
+  await page.locator("#fullName").fill("Thandiwe Nkosi");
   await page.locator("#email").fill("thandiwe@example.com");
   await page.locator("#phone").fill("0821234567");
   await page.locator(`input[name="deliveryMethod"][value="${delivery}"]`).check();

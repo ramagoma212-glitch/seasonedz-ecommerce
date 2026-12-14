@@ -2,22 +2,42 @@
 
 How the provisional PayFast checkout works, how to switch it on, how to switch it off, and how to check the database afterwards.
 
-Nothing in this document has been applied to production yet. Each step below needs the owner's approval first.
+Status (14 December 2026): migration applied, code deployed. The owner approved simplifying the checkout so it no longer depends on PayFast's transaction history API (which PayFast refuses with HTTP 403 for this account), and approved switching provisional checkout on once the payment safety checks pass.
 
 ## What changes for a customer
 
 - **PayFast checkout (when switched on).** Placing an order creates a *provisional* order. It holds the stock and coupon for 60 minutes (configurable from 30 to 1440). The cart is **not** cleared and no "order placed" email is sent. The order becomes a real, confirmed order only when PayFast sends a verified payment notification (ITN). Only then do the customer email, the admin new-order email, courier preparation, affiliate commission and the abandoned-cart recovery mark happen, each exactly once.
-- **Unsuccessful payment.** The customer keeps their cart, delivery choice, locker and details. "Try again" appears only once the backend knows the last attempt was not paid. It starts a fresh checkout, so stock, prices, discounts and the locker are all checked again.
-- **Uncertain payment.** If PayFast has not answered either way, the customer cannot pay again for that order. Instead they see "We are confirming your payment".
+- **Unsuccessful or cancelled payment.** The customer keeps their cart, delivery choice, locker, coupon and details (kept on their device for 30 days). "Try again" appears once the last attempt has ended: PayFast reported it FAILED or CANCELLED, the customer pressed PayFast's cancel button, or an admin confirmed it not paid. It starts a fresh checkout, so stock, prices, discounts and the locker are all checked again.
+- **Uncertain payment.** If the customer closed the PayFast page, or came back through the success link, and PayFast has not answered either way, the customer cannot pay again for that order. They see a short message: if they paid, the confirmation email follows; if not, they contact the store, which can use "Confirm not paid". A timer alone never allows a second charge.
 - **Bank transfer, cash on delivery, zero-total orders.** These are unchanged. They are never provisional.
 - **Switched off (the default).** Everything behaves exactly as before Milestone 207.
 
+## Customer checkout form (simplified 14 December 2026)
+
+One page, no account needed: choose delivery, add contact details, pay. Then PayFast, then the result page.
+
+| Delivery | Required answers before | After |
+| --- | --- | --- |
+| Collection | 7 (method, location, first name, last name, email, phone, payment method) | 5 (method, location, full name, email, mobile) |
+| Locker | 7 (method, locker, first name, last name, email, phone, payment method) | 5 (method, locker, full name, email, mobile) |
+| Door | 11 (method, street, suburb, city, province, postal code, first name, last name, email, phone, payment method) | 9 (method, street, suburb, city, province, postal code, full name, email, mobile) |
+
+- **Full name** is one field, split on submit into first name (first word) and last name (the rest). The courier label and PayFast need both, so a single word is refused.
+- **Payment** is pre-selected: PayFast first, bank transfer as a plain second option. The button reads "Pay securely with PayFast", or "Place order" for bank transfer and for an order discounts bring to R0.
+- **Door delivery** still asks for street, suburb, city, province and postal code. The Courier Guy needs all five to quote and book. Browser autofill tokens (`address-line1`, `address-level3/2/1`, `postal-code`, `name`, `email`, `tel`) and phone keyboards are set.
+- **Locker** needs only the locker picked from the search; its address comes from the signed locker result.
+- **Folded away:** discount code and delivery notes.
+- **Remembered on this device for 30 days:** name, contact, delivery method and address, so a failed or cancelled payment (even one PayFast returns in a new tab) and the next visit are pre-filled. Coupon and notes are dropped once an order is paid or placed. Signed-in customers get their account details first.
+
 ## Payment safety rules built in
 
-- **10-minute reconciliation period.** For 10 minutes after a customer leaves for PayFast, nothing may treat the attempt as unpaid. PayFast is not asked, and neither a retry nor a new checkout by the same customer is allowed. After that, a lookup that finds no payment may settle it as not paid.
+- **PayFast confirms every payment.** Only a verified ITN (or an admin accepting a payment exception) can mark an order paid. The transaction history lookup is optional and switched off while PayFast refuses it.
+- **Cancel button.** PayFast sends a customer to the cancel link only when they press its cancel button, so that attempt ends (`resolvedBy CUSTOMER_CANCELLED_AT_PAYFAST`) and the customer may try again straight away. This deliberately replaces the earlier rule that a cancel return proves nothing. It is safe because a real payment can never be lost: if PayFast still confirms that attempt, the ITN confirms the order while it is open, or records a "Paid after expiry" exception if a new checkout has replaced it. A cancel return after a success return changes nothing.
+- **10-minute reconciliation period (lookup only).** When the lookup is in use, it never asks PayFast about an attempt younger than 10 minutes.
 
 - Every PayFast attempt has its own reference, `<orderNumber>-A<n>`, sent as `m_payment_id`. An ITN carrying a bare order number (every older order, or a notification still in flight during deployment) is still accepted.
-- Returning through the cancel link, closing the browser or passing the reservation time never marks a payment as failed. Only a FAILED or CANCELLED ITN, a PayFast lookup that finds no payment, or an admin's "Confirm not paid" can do that.
+- Closing the browser, coming back through the success link or passing the reservation time never marks a payment as failed. Only a FAILED or CANCELLED ITN, PayFast's cancel button, a PayFast lookup that finds no payment (when in use), or an admin's "Confirm not paid" can do that.
+- An attempt nobody answers keeps its stock held until 24 hours after the reservation ends, then the order is released as expired. Its attempt stays unconfirmed, so any later payment for it becomes a payment exception, never a lost payment.
 - A repeated ITN for the same PayFast payment is ignored. A *different* PayFast payment for an already paid order becomes a "Separate duplicate payment" exception for the owner. Nothing is refunded automatically.
 - A payment that arrives after expiry or after an admin cancellation is recorded and held as a payment exception. It is never confirmed automatically. In Admin, "Accept payment" takes the stock again (and refuses if the stock is gone). It also honours the coupon even if it has since run out, and restores the commission. "Resolve" closes the exception without confirming the order.
 - Expiry gives stock, the coupon use, the preorder discount and the pending commission back exactly once, using conditional updates. Historical orders never get stock back automatically: an admin cancel only releases stock for provisional orders.
@@ -50,7 +70,7 @@ Nothing in this document has been applied to production yet. Each step below nee
    ```
    Then re-run the read-only count check (section "Integrity checks").
 3. **Push to `main`.** Render redeploys the backend and GitHub Pages redeploys the frontend. In the Render log, look for `[checkout-housekeeping] started (every 5 minutes)`. If it says "not started", `RENDER` is not `true` on that service, and expiry will not run. Do not switch on in that case.
-4. **Admin > Checkout > Run lookup check.** This reads PayFast's transaction history (read only) from the oldest payment it checks until tomorrow. It passes only if PayFast agrees with the store on every payment it already knows the answer to: each known paid PayFast payment must be found, with the same PayFast payment id, and each payment that went to PayFast but was never paid must be absent. Admin shows a row per order. On 14 December 2026 the evidence was 5 paid orders (S4F8, AMSS, NWZ6, PMWW, WS9S) and 4 unpaid ones (7GYX, UTQV, 8Q37, KPG8). Provisional checkout cannot be switched on until this passes. If any row disagrees, keep it off and check those orders in the PayFast dashboard.
+4. **Optional: Admin > Checkout > Run lookup check.** Not needed to switch on. This reads PayFast's transaction history (read only) from the oldest payment it checks until tomorrow. It passes only if PayFast agrees with the store on every payment it already knows the answer to: each known paid PayFast payment must be found, with the same PayFast payment id, and each payment that went to PayFast but was never paid must be absent. Admin shows a row per order. On 14 December 2026 the evidence was 5 paid orders (S4F8, AMSS, NWZ6, PMWW, WS9S) and 4 unpaid ones (7GYX, UTQV, 8Q37, KPG8). If any row disagrees, leave the lookup unused and check those orders in the PayFast dashboard.
 
    What the history is: one CSV row per payment received ("M Payment ID", "PF Payment ID", Gross, Type FUNDS_RECEIVED). Failed or cancelled payments never appear, so "absent" means no money arrived. An empty period is HTTP 204. Anything that cannot be read completely counts as "still uncertain", never as "not paid". This was confirmed on 14 December 2026 against PayFast's public SDK test merchant, which also accepted this code's request signing.
    **If the check says HTTP 403 (found 14 December 2026).** PayFast's live transaction history endpoint is refused by PayFast's own gateway (a Google load balancer, `via: 1.1 google`). The refusal comes before any credentials are checked: it happens even for a made-up merchant id, and from any computer tested. Every other live PayFast API endpoint (for example `/ping`) reaches PayFast normally. PayFast documents only 401 and 404 errors for its API, so this 403 is account or network access on PayFast's side, not this code and not the credentials. The check's Diagnostics box shows whether PayFast accepted the credentials through its signed `/ping`. If it says "Accepted" while history says "Refused (HTTP 403)", ask PayFast support to enable transaction history API access:
@@ -59,7 +79,7 @@ Nothing in this document has been applied to production yet. Each step below nee
    - Never send PayFast (or anyone) the passphrase.
    - When PayFast confirms, run the check again.
 
-5. **Switch on provisional checkout** (Admin > Checkout). Optionally adjust the reservation minutes first.
+5. **Switch on provisional checkout** (Admin > Checkout). Optionally adjust the reservation minutes first. The lookup does not have to be verified. Switched on 14 December 2026 after the deploy was verified.
 6. **First real order.** Watch it in Payment attempts. It should move to Confirmed when the ITN arrives, with one customer email, one admin email and courier preparation once.
 7. **Optional:** switch on the bank transfer follow-up and choose the number of days.
 

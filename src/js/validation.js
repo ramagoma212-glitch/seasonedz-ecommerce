@@ -29,8 +29,13 @@ export function isValidPostalCode(postalCode) {
 export function validateCheckoutForm(data) {
   const errors = {};
 
-  if (!isRequired(data.firstName)) errors.firstName = "First name is required.";
-  if (!isRequired(data.lastName)) errors.lastName = "Last name is required.";
+  // One "Full name" field, split into first and last name on submit. The
+  // courier label and PayFast both need a first and a last name.
+  if (!isRequired(data.fullName)) {
+    errors.fullName = "Please enter your full name.";
+  } else if (data.fullName.trim().split(/\s+/).length < 2) {
+    errors.fullName = "Please enter your first and last name.";
+  }
 
   if (!isRequired(data.email)) {
     errors.email = "Email address is required.";

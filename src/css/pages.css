@@ -2107,6 +2107,17 @@
   color: var(--color-text-light);
 }
 
+.checkout-optional > summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--color-primary);
+  padding-block: var(--space-xs);
+}
+
+.checkout-optional[open] > textarea {
+  margin-top: var(--space-xs);
+}
+
 .order-summary__coupon-toggle > summary {
   cursor: pointer;
   font-weight: 600;

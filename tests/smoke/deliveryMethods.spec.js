@@ -330,8 +330,7 @@ test.describe("Checkout: three delivery methods", () => {
   test("submitting checkout with Collection selected but no city chosen shows a client-side validation error, never creates an order", async ({ page }) => {
     await addPhysicalItemAndGoToCheckout(page);
 
-    await page.locator("#firstName").fill("Thandiwe");
-    await page.locator("#lastName").fill("Nkosi");
+    await page.locator("#fullName").fill("Thandiwe Nkosi");
     await page.locator("#email").fill("thandiwe@example.com");
     await page.locator("#phone").fill("0821234567");
     await page.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();
@@ -362,8 +361,7 @@ test.describe("Checkout: three delivery methods", () => {
       });
     });
 
-    await page.locator("#firstName").fill("Thandiwe");
-    await page.locator("#lastName").fill("Nkosi");
+    await page.locator("#fullName").fill("Thandiwe Nkosi");
     await page.locator("#email").fill("thandiwe@example.com");
     await page.locator("#phone").fill("0821234567");
     await page.locator('input[name="deliveryMethod"][value="COURIER_LOCKER"]').check();
@@ -435,8 +433,9 @@ test.describe("Checkout and footer payment trust (Milestone 168E)", () => {
 
     const radios = page.locator('fieldset.payment-methods input[type="radio"][name="paymentMethod"]');
     await expect(radios).toHaveCount(2);
-    await expect(radios.nth(0)).toHaveValue("bank-transfer");
-    await expect(radios.nth(1)).toHaveValue("payfast");
+    // Milestone 207: PayFast is listed first, bank transfer second.
+    await expect(radios.nth(0)).toHaveValue("payfast");
+    await expect(radios.nth(1)).toHaveValue("bank-transfer");
 
     // No individual payment-method logo introduces a new selectable choice.
     await expect(page.locator('input[value*="visa" i], input[value*="mastercard" i], input[value*="applepay" i], input[value*="googlepay" i], input[value*="samsungpay" i], input[value*="snapscan" i], input[value*="zapper" i], input[value*="payflex" i]')).toHaveCount(0);

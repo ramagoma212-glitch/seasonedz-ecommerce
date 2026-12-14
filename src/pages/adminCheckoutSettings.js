@@ -1,6 +1,7 @@
-// Milestone 207: checkout payment lifecycle settings. Provisional checkout
-// can only be switched on once the PayFast transaction lookup has been
-// verified against the real account (the backend enforces this too).
+// Milestone 207: checkout payment lifecycle settings. The PayFast
+// transaction lookup is optional: payment is always confirmed by PayFast's
+// verified ITN, and the lookup only adds an automatic "not paid" answer
+// for attempts that never got one.
 
 import { getCheckoutSettings } from "../js/api/adminCheckoutApi.js";
 import { consumePendingAdminMessage, isBackendUnavailable, isUnauthenticated, redirectToAdminLogin, renderAdminConnectionError, renderAdminRedirecting } from "../js/adminGuard.js";
@@ -21,23 +22,14 @@ export async function renderAdminCheckoutSettings() {
         ${message ? `<div class="form-banner form-banner--success">${escapeHtml(message)}</div>` : ""}
         ${s.openExceptions ? `<div class="form-banner form-banner--error"><a href="/admin/payment-exceptions">${s.openExceptions} payment exception${s.openExceptions === 1 ? "" : "s"} need review.</a></div>` : ""}
 
-        <h2 class="admin-section-title">1. PayFast transaction lookup</h2>
-        <p>
-          Status: <strong>${lookupVerified ? `Verified ${formatDate(s.payfastLookupVerifiedAt)}` : "Not verified"}</strong>.
-          The lookup lets the site confirm that an unanswered payment attempt was not paid, so a customer can safely try again.
-          It reads PayFast's transaction history only. It never charges or refunds anything.
-        </p>
-        <p><button type="button" class="btn btn--secondary" data-action="verify-payfast-lookup">Run lookup check</button></p>
-        <div data-payfast-lookup-result></div>
-
-        <h2 class="admin-section-title">2. Checkout lifecycle</h2>
+        <h2 class="admin-section-title">1. Checkout lifecycle</h2>
         <form class="admin-product-form" data-admin-checkout-settings-form novalidate>
           <div class="form-field">
             <label class="form-field__label">
-              <input type="checkbox" id="checkoutProvisionalEnabled" ${s.provisionalCheckoutEnabled ? "checked" : ""} ${!lookupVerified && !s.provisionalCheckoutEnabled ? "disabled" : ""} />
+              <input type="checkbox" id="checkoutProvisionalEnabled" ${s.provisionalCheckoutEnabled ? "checked" : ""} />
               Provisional PayFast checkout ${s.provisionalCheckoutEnabled ? `(on since ${s.provisionalCheckoutActivatedAt ? formatDate(s.provisionalCheckoutActivatedAt) : "earlier"})` : "(off)"}
             </label>
-            <p class="admin-product-form__hint">When on, a PayFast order is only a provisional payment record until PayFast confirms payment. Customers keep their cart until then. ${lookupVerified ? "" : "Verify the PayFast lookup first."}</p>
+            <p class="admin-product-form__hint">When on, a PayFast order is only a provisional payment record until PayFast confirms payment. Customers keep their cart until then, and can try again after pressing cancel on PayFast.</p>
           </div>
           <div class="admin-product-form__row">
             <div class="form-field">
@@ -47,7 +39,7 @@ export async function renderAdminCheckoutSettings() {
             </div>
           </div>
 
-          <h2 class="admin-section-title">3. Bank transfer follow-up</h2>
+          <h2 class="admin-section-title">2. Bank transfer follow-up</h2>
           <div class="form-field">
             <label class="form-field__label">
               <input type="checkbox" id="checkoutBankRemindersEnabled" ${s.bankTransferRemindersEnabled ? "checked" : ""} />
@@ -67,6 +59,15 @@ export async function renderAdminCheckoutSettings() {
         </form>
         <p class="admin-page__subtitle">Abandoned checkout reminder emails to customers are switched off. ${s.updatedByAdminEmail ? `Last changed by ${escapeHtml(s.updatedByAdminEmail)}.` : ""}</p>
         <p><a href="/admin/abandoned-checkouts">Abandoned checkouts</a> &middot; <a href="/admin/payment-exceptions">Payment exceptions</a></p>
+
+        <h2 class="admin-section-title">3. PayFast transaction lookup (optional)</h2>
+        <p>
+          Status: <strong>${lookupVerified ? `Verified ${formatDate(s.payfastLookupVerifiedAt)}` : "Not in use"}</strong>.
+          Not needed for checkout. When PayFast enables transaction history access for this account, the lookup can confirm that a payment attempt with no PayFast notification was not paid, so the customer can try again without waiting for you.
+          It reads PayFast's transaction history only. It never charges or refunds anything.
+        </p>
+        <p><button type="button" class="btn btn--secondary" data-action="verify-payfast-lookup">Run lookup check</button></p>
+        <div data-payfast-lookup-result></div>
       </section>
     `;
   } catch (error) {

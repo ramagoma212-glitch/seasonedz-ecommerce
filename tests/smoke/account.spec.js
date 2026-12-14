@@ -243,8 +243,7 @@ test.describe("Customer account smoke checks", () => {
     await page.goto("/checkout");
 
     await expect(page.getByText("Signed in as mock-smoke-test@example.com")).toBeVisible();
-    await expect(page.locator("#firstName")).toHaveValue("Mock");
-    await expect(page.locator("#lastName")).toHaveValue("Smoke");
+    await expect(page.locator("#fullName")).toHaveValue("Mock Smoke");
     await expect(page.locator("#email")).toHaveValue("mock-smoke-test@example.com");
     await expect(page.locator("#phone")).toHaveValue("0821234567");
     // Deliberately stops here — never submits the form or creates an order.

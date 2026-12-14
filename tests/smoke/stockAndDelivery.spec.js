@@ -230,8 +230,7 @@ test.describe("Checkout Order Summary: no delivery fee before selection (Milesto
   test("physical checkout cannot submit without a delivery method — clear validation message, never a silent default", async ({ page }) => {
     await addPhysicalItemAndGoToCheckout(page);
 
-    await page.locator("#firstName").fill("Thandiwe");
-    await page.locator("#lastName").fill("Nkosi");
+    await page.locator("#fullName").fill("Thandiwe Nkosi");
     await page.locator("#email").fill("thandiwe@example.com");
     await page.locator("#phone").fill("0821234567");
     // Deliberately never selects a delivery method.

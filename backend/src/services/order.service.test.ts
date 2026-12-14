@@ -2156,6 +2156,11 @@ test("ZERO TOTAL C (security): a client directly submitting paymentMethod=MANUAL
 });
 
 test("ZERO TOTAL D: a normal non-zero PayFast order is completely unaffected by this milestone — still PENDING, still PAYFAST", async () => {
+  // Milestone 207: this covers the non-provisional PayFast path, so the
+  // checkout setting is pinned off here rather than read from whatever
+  // database the suite runs against (provisional checkout is covered by
+  // src/integration/checkoutLifecycle.integration.ts).
+  const checkoutSettings = stub(prisma.checkoutSettings, "findUnique", async () => null);
   const findUnique = stub(prisma.product, "findUnique", async () => ({ ...PHYSICAL_PRODUCT_BASE, isPreorderEnabled: false, stockQuantity: 10, price: new Prisma.Decimal(400) }));
   const transactionStub = stub(prisma, "$transaction", async (callback: (tx: typeof prisma) => unknown) => callback(prisma));
   const updateMany = stub(prisma.product, "updateMany", async () => ({ count: 1 }));
@@ -2170,6 +2175,7 @@ test("ZERO TOTAL D: a normal non-zero PayFast order is completely unaffected by 
   assert.equal(order.paymentMethod, "PAYFAST");
   assert.equal(order.paymentStatus, "PENDING", "exactly as before this milestone — PayFast's own ITN is still the only thing that can ever mark this PAID");
 
+  checkoutSettings.restore();
   findUnique.restore();
   transactionStub.restore();
   updateMany.restore();

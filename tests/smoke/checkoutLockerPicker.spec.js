@@ -63,8 +63,7 @@ async function setup(page, { available = true, lockers = LOCKERS, orderResult = 
 }
 
 async function fillDetails(page, { payment = "bank-transfer" } = {}) {
-  await page.locator("#firstName").fill("Thandiwe");
-  await page.locator("#lastName").fill("Nkosi");
+  await page.locator("#fullName").fill("Thandiwe Nkosi");
   await page.locator("#email").fill("thandiwe@example.com");
   await page.locator("#phone").fill("0821234567");
   const radio = page.locator(`input[name="paymentMethod"][value="${payment}"]`);

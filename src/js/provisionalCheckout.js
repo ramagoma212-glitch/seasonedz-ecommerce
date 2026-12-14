@@ -8,8 +8,12 @@
 //
 // The checkout token is the customer's key to their own checkout status.
 // It lives only in this browser and is sent only to the Seasonedz API.
-// The checkout form draft (name, contact and address details) is kept in
-// sessionStorage, so it disappears when the tab is closed.
+// The checkout form draft (name, contact, delivery and address details)
+// is kept on this device for 30 days, so a failed or cancelled payment
+// (even one PayFast returns in a new tab) and the customer's next visit
+// never mean typing everything again. Once an order is paid or placed,
+// only the contact and delivery details are kept; the coupon and notes
+// are dropped.
 
 import { getStorageItem, setStorageItem, removeStorageItem } from "./storage.js";
 import { getCart, saveCart } from "./cart.js";
@@ -80,37 +84,47 @@ export function settlePaidOrderInCart(orderNumber, purchasedItems) {
   return true;
 }
 
-const DRAFT_FIELDS = ["firstName", "lastName", "email", "phone", "street", "suburb", "city", "province", "postalCode", "deliveryMethod", "collectionCity", "deliveryNotes", "paymentMethod"];
+const DRAFT_FIELDS = ["fullName", "email", "phone", "street", "suburb", "city", "province", "postalCode", "deliveryMethod", "collectionCity", "deliveryNotes", "paymentMethod"];
+// Kept after an order is paid or placed, for the customer's next visit.
+const REMEMBERED_FIELDS = ["fullName", "email", "phone", "street", "suburb", "city", "province", "postalCode", "deliveryMethod", "collectionCity"];
+const DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+
+function writeDraft(draft) {
+  if (Object.keys(draft).length === 0) {
+    removeStorageItem(DRAFT_KEY);
+    return;
+  }
+  setStorageItem(DRAFT_KEY, { ...draft, savedAt: new Date().toISOString() });
+}
 
 export function saveCheckoutDraft(data, couponCode) {
-  try {
-    const draft = {};
-    for (const field of DRAFT_FIELDS) {
-      if (typeof data?.[field] === "string" && data[field]) draft[field] = data[field].slice(0, 500);
-    }
-    if (couponCode) draft.couponCode = String(couponCode).slice(0, 64);
-    sessionStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
-  } catch {
-    // Storage blocked: the customer simply fills the form in again.
+  const draft = {};
+  for (const field of DRAFT_FIELDS) {
+    if (typeof data?.[field] === "string" && data[field].trim()) draft[field] = data[field].slice(0, 500);
   }
+  if (couponCode) draft.couponCode = String(couponCode).slice(0, 64);
+  writeDraft(draft);
 }
 
 export function loadCheckoutDraft() {
-  try {
-    const raw = sessionStorage.getItem(DRAFT_KEY);
-    const draft = raw ? JSON.parse(raw) : null;
-    return draft && typeof draft === "object" ? draft : null;
-  } catch {
+  const draft = getStorageItem(DRAFT_KEY, null);
+  if (!draft || typeof draft !== "object") return null;
+  const savedAt = Date.parse(draft.savedAt);
+  if (Number.isNaN(savedAt) || Date.now() - savedAt > DRAFT_MAX_AGE_MS) {
+    removeStorageItem(DRAFT_KEY);
     return null;
   }
+  return draft;
 }
 
+// After a paid or placed order: keep who the customer is and where they
+// get their parcels, forget the coupon, notes and payment choice.
 export function clearCheckoutDraft() {
-  try {
-    sessionStorage.removeItem(DRAFT_KEY);
-  } catch {
-    // Nothing stored, or storage blocked.
-  }
+  const draft = loadCheckoutDraft();
+  if (!draft) return;
+  const kept = {};
+  for (const field of REMEMBERED_FIELDS) if (draft[field]) kept[field] = draft[field];
+  writeDraft(kept);
 }
 
 export const CHECKOUT_DRAFT_FIELDS = DRAFT_FIELDS;
