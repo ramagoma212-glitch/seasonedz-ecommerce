@@ -246,7 +246,7 @@ test("an unconfirmed attempt holds the reservation past expiry until the grace p
   const { p, order, token } = await provisionalOrder(3, 1);
   await initiatePayfastPayment(order.orderNumber, "checkout", token);
   await prisma.order.update({ where: { orderNumber: order.orderNumber }, data: { reservationExpiresAt: new Date(Date.now() - 60_000) } });
-  await prisma.paymentAttempt.updateMany({ where: { reference: `${order.orderNumber}-A1` }, data: { initiatedAt: new Date(Date.now() - 10 * 60_000) } });
+  await prisma.paymentAttempt.updateMany({ where: { reference: `${order.orderNumber}-A1` }, data: { initiatedAt: new Date(Date.now() - 11 * 60_000) } });
 
   // Lookup not verified: keep holding.
   let sweep = await lifecycle.runExpirySweep();
@@ -264,11 +264,44 @@ test("an unconfirmed attempt holds the reservation past expiry until the grace p
   await setSettings({ payfastLookupVerifiedAt: null });
 });
 
+test("10-minute reconciliation period: an attempt cannot be called unpaid, nor paid again, until it has passed", async () => {
+  const email = `${uid("tenmin")}@example.invalid`;
+  const { order, token } = await provisionalOrder(3, 1, { email });
+  await initiatePayfastPayment(order.orderNumber, "checkout", token);
+  const stored = await orderRow(order.orderNumber);
+  const attempt = stored.paymentAttempts[0]!;
+  const ref = { id: stored.id, orderNumber: stored.orderNumber };
+  await setSettings({ payfastLookupVerifiedAt: new Date() });
+  let asked = 0;
+  const notFound = async () => {
+    asked += 1;
+    return { kind: "not_found" as const };
+  };
+
+  // 9 minutes after leaving for PayFast: PayFast is not even asked, the
+  // attempt stays uncertain, and neither a retry nor a new checkout is allowed.
+  const at9 = new Date(attempt.initiatedAt.getTime() + 9 * 60_000);
+  assert.deepEqual(await lifecycle.settleUncertainAttempt(ref, attempt, { now: at9, lookup: notFound, force: true }), { outcome: "skipped" });
+  assert.equal(asked, 0);
+  assert.equal((await orderRow(order.orderNumber)).paymentAttempts[0]?.status, PaymentAttemptStatus.INITIATED);
+  assert.equal((await lifecycle.getCheckoutStatus(order.orderNumber, token)).canStartNewPayment, false);
+  await assert.rejects(initiatePayfastPayment(order.orderNumber, "checkout", token), (e: unknown) => e instanceof PaymentError && e.statusCode === 409);
+  const q = await product(3);
+  await assert.rejects(createOrder(orderInput(q.slug, 1, { email })), (e: unknown) => e instanceof OrderError && e.statusCode === 409);
+
+  // After 10 minutes a lookup that finds no payment may settle it.
+  const at11 = new Date(attempt.initiatedAt.getTime() + 11 * 60_000);
+  assert.deepEqual(await lifecycle.settleUncertainAttempt(ref, attempt, { now: at11, lookup: notFound, force: true }), { outcome: "not_paid" });
+  assert.equal(asked, 1);
+  assert.equal((await lifecycle.getCheckoutStatus(order.orderNumber, token)).canStartNewPayment, true);
+  await setSettings({ payfastLookupVerifiedAt: null });
+});
+
 test("a lookup that finds a payment without an ITN holds the order as a payment exception (never auto-confirmed)", async () => {
   const { p, order, token } = await provisionalOrder(3, 1);
   await initiatePayfastPayment(order.orderNumber, "checkout", token);
   await prisma.order.update({ where: { orderNumber: order.orderNumber }, data: { reservationExpiresAt: new Date(Date.now() - 60_000) } });
-  await prisma.paymentAttempt.updateMany({ where: { reference: `${order.orderNumber}-A1` }, data: { initiatedAt: new Date(Date.now() - 10 * 60_000) } });
+  await prisma.paymentAttempt.updateMany({ where: { reference: `${order.orderNumber}-A1` }, data: { initiatedAt: new Date(Date.now() - 11 * 60_000) } });
   await setSettings({ payfastLookupVerifiedAt: new Date() });
   await lifecycle.runExpirySweep(new Date(), async () => ({ kind: "found", pfPaymentId: "PF-FOUND", amountGross: "100.00", status: "COMPLETE" }));
   await setSettings({ payfastLookupVerifiedAt: null });

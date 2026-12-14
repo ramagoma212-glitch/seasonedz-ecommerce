@@ -14,6 +14,8 @@ Nothing in this document has been applied to production yet. Each step below nee
 
 ## Payment safety rules built in
 
+- **10-minute reconciliation period.** For 10 minutes after a customer leaves for PayFast, nothing may treat the attempt as unpaid. PayFast is not asked, and neither a retry nor a new checkout by the same customer is allowed. After that, a lookup that finds no payment may settle it as not paid.
+
 - Every PayFast attempt has its own reference, `<orderNumber>-A<n>`, sent as `m_payment_id`. An ITN carrying a bare order number (every older order, or a notification still in flight during deployment) is still accepted.
 - Returning through the cancel link, closing the browser or passing the reservation time never marks a payment as failed. Only a FAILED or CANCELLED ITN, a PayFast lookup that finds no payment, or an admin's "Confirm not paid" can do that.
 - A repeated ITN for the same PayFast payment is ignored. A *different* PayFast payment for an already paid order becomes a "Separate duplicate payment" exception for the owner. Nothing is refunded automatically.
@@ -41,7 +43,7 @@ Nothing in this document has been applied to production yet. Each step below nee
    cd backend
    npx prisma migrate diff --from-url "$DIRECT_URL" --to-migrations prisma/migrations --shadow-database-url <a throwaway local database> --script
    ```
-   Expected: only `20261221000000_checkout_lifecycle_m207`. It adds 4 enums, 4 tables and 10 nullable or defaulted `Order` columns, and enables RLS with grants revoked on the new tables. It drops and rewrites nothing.
+   Expected: only `20261221000000_checkout_lifecycle_m207`. (Applied to production 14 December 2026 after a verified backup.) It adds 4 enums, 4 tables and 10 nullable or defaulted `Order` columns, and enables RLS with grants revoked on the new tables. It drops and rewrites nothing.
 2. **Apply the migration before pushing code.** The new code reads the new `Order` columns, so pushing first would break checkout.
    ```
    npx prisma migrate deploy
@@ -51,6 +53,12 @@ Nothing in this document has been applied to production yet. Each step below nee
 4. **Admin > Checkout > Run lookup check.** This reads PayFast's transaction history (read only) from the oldest payment it checks until tomorrow. It passes only if PayFast agrees with the store on every payment it already knows the answer to: each known paid PayFast payment must be found, with the same PayFast payment id, and each payment that went to PayFast but was never paid must be absent. Admin shows a row per order. On 14 December 2026 the evidence was 5 paid orders (S4F8, AMSS, NWZ6, PMWW, WS9S) and 4 unpaid ones (7GYX, UTQV, 8Q37, KPG8). Provisional checkout cannot be switched on until this passes. If any row disagrees, keep it off and check those orders in the PayFast dashboard.
 
    What the history is: one CSV row per payment received ("M Payment ID", "PF Payment ID", Gross, Type FUNDS_RECEIVED). Failed or cancelled payments never appear, so "absent" means no money arrived. An empty period is HTTP 204. Anything that cannot be read completely counts as "still uncertain", never as "not paid". This was confirmed on 14 December 2026 against PayFast's public SDK test merchant, which also accepted this code's request signing.
+   **If the check says HTTP 403 (found 14 December 2026).** PayFast's live transaction history endpoint is refused by PayFast's own gateway (a Google load balancer, `via: 1.1 google`). The refusal comes before any credentials are checked: it happens even for a made-up merchant id, and from any computer tested. Every other live PayFast API endpoint (for example `/ping`) reaches PayFast normally. PayFast documents only 401 and 404 errors for its API, so this 403 is account or network access on PayFast's side, not this code and not the credentials. The check's Diagnostics box shows whether PayFast accepted the credentials through its signed `/ping`. If it says "Accepted" while history says "Refused (HTTP 403)", ask PayFast support to enable transaction history API access:
+   - Find Render's outbound IP addresses: in Render, open the backend service, click **Connect** (top right), then the **Outbound** tab. PayFast may ask for these.
+   - Contact PayFast support from the merchant dashboard and ask: "Please enable Transaction History API access (GET https://api.payfast.co.za/transactions/history) for merchant ID [your merchant ID]. Our server's signed requests to /ping succeed, but /transactions/history returns an HTML 403 from your gateway before authentication. If an IP allowlist is required, our server's outbound IPs are [Render outbound IPs]."
+   - Never send PayFast (or anyone) the passphrase.
+   - When PayFast confirms, run the check again.
+
 5. **Switch on provisional checkout** (Admin > Checkout). Optionally adjust the reservation minutes first.
 6. **First real order.** Watch it in Payment attempts. It should move to Confirmed when the ITN arrives, with one customer email, one admin email and courier preparation once.
 7. **Optional:** switch on the bank transfer follow-up and choose the number of days.

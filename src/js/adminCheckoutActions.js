@@ -54,7 +54,20 @@ async function runLookupCheck(button) {
           .map((c) => `<tr><td>${escapeHtml(c.orderNumber)}</td><td>${c.expected === "paid" ? "Paid" : "Not paid"}</td><td>${escapeHtml(outcomeText[c.outcome] || c.outcome)}</td><td>${c.passed ? "Yes" : "<strong>No</strong>"}</td></tr>`)
           .join("")}</tbody></table>`
       : "";
-    if (out) out.innerHTML = `<div class="form-banner ${data.verified ? "form-banner--success" : "form-banner--error"}">${escapeHtml(data.message)}</div>${checks}${columns}`;
+    const d = data.diagnostics;
+    const resultText = { accepted: "Accepted", refused: "Refused", unreachable: "Could not reach PayFast", readable: "Readable", not_run: "Not checked" };
+    const diagnostics = d
+      ? `<details class="admin-diagnostics"${data.verified ? "" : " open"}><summary>Diagnostics (safe to share)</summary><dl>
+          <dt>PayFast mode</dt><dd>${escapeHtml(d.mode)}</dd>
+          <dt>API host</dt><dd>${escapeHtml(d.apiHost)}</dd>
+          <dt>Merchant ID</dt><dd>${escapeHtml(d.merchantIdEnding || "not set")}</dd>
+          <dt>Passphrase configured</dt><dd>${d.passphraseConfigured ? "Yes" : "No"}</dd>
+          <dt>Timestamp format</dt><dd>${escapeHtml(d.timestampFormat)}</dd>
+          <dt>Credentials (PayFast ping)</dt><dd>${escapeHtml(resultText[d.credentials.result] || d.credentials.result)}${d.credentials.httpStatus ? ` (HTTP ${d.credentials.httpStatus})` : ""}. ${escapeHtml(d.credentials.detail)}</dd>
+          <dt>Transaction history</dt><dd>${escapeHtml(resultText[d.history.result] || d.history.result)}${d.history.httpStatus ? ` (HTTP ${d.history.httpStatus})` : ""}. ${escapeHtml(d.history.detail)}</dd>
+        </dl></details>`
+      : "";
+    if (out) out.innerHTML = `<div class="form-banner ${data.verified ? "form-banner--success" : "form-banner--error"}">${escapeHtml(data.message)}</div>${checks}${diagnostics}${columns}`;
     if (data.verified) {
       setPendingAdminMessage(data.message);
       rerenderCurrentRoute();

@@ -176,6 +176,34 @@ export type FetchLike = (url: string, init: { method: string; headers: Record<st
 const PAGE_LIMIT = 1000;
 const MAX_PAGES = 10;
 
+async function safeText(response: { text: () => Promise<string> }): Promise<string> {
+  try {
+    return (await response.text()).slice(0, 2000);
+  } catch {
+    return "";
+  }
+}
+
+// Turns a refusal into a message that is safe to show in Admin: PayFast's
+// own short error text (it never contains credentials), or a description
+// of an HTML error page. Never the request, the signature or a row.
+export function describeRefusal(status: number, body: string): string {
+  const trimmed = body.trim();
+  if (trimmed.startsWith("{")) {
+    try {
+      const json = JSON.parse(trimmed) as { data?: { response?: unknown } };
+      const text = typeof json.data?.response === "string" ? json.data.response.replace(/[^\x20-\x7E]/g, "").slice(0, 160) : "";
+      if (text) return `PayFast answered with HTTP ${status}: ${text}`;
+    } catch {
+      // Fall through.
+    }
+  }
+  if (status === 403 && trimmed.startsWith("<")) {
+    return "PayFast answered with HTTP 403: its gateway refused the transaction history request before checking the merchant's credentials.";
+  }
+  return `PayFast answered with HTTP ${status}.`;
+}
+
 type PageResult = { ok: true; status: number; text: string } | { ok: false; reason: string };
 
 async function fetchHistoryPage(from: Date, to: Date, offset: number, fetchImpl: FetchLike): Promise<PageResult> {
@@ -190,7 +218,7 @@ async function fetchHistoryPage(from: Date, to: Date, offset: number, fetchImpl:
   try {
     const response = await fetchImpl(url, { method: "GET", headers: { ...headers, signature }, signal: controller.signal });
     if (response.status === 204) return { ok: true, status: 204, text: "" };
-    if (response.status !== 200) return { ok: false, reason: `PayFast answered with HTTP ${response.status}.` };
+    if (response.status !== 200) return { ok: false, reason: describeRefusal(response.status, await safeText(response)) };
     return { ok: true, status: 200, text: await response.text() };
   } catch (error) {
     return { ok: false, reason: error instanceof Error && error.name === "AbortError" ? "PayFast did not answer in time." : "Could not reach PayFast." };
@@ -237,6 +265,56 @@ export async function lookupPaymentByReference(reference: string, initiatedAt: D
   return { kind: "found", pfPaymentId: match.pfPaymentId, amountGross: match.amountGross, status: match.status };
 }
 
+// --- Safe diagnostics ---------------------------------------------------------
+
+export interface PayfastLookupDiagnostics {
+  mode: "live" | "sandbox";
+  apiHost: string;
+  merchantIdEnding: string | null;
+  passphraseConfigured: boolean;
+  timestampFormat: string;
+  // PayFast's signed /ping: proves the merchant id, passphrase and signing
+  // are accepted on this mode, independently of the history endpoint.
+  credentials: { httpStatus: number | null; result: "accepted" | "refused" | "unreachable"; detail: string };
+  history: { httpStatus: number | null; result: "readable" | "refused" | "unreachable" | "not_run"; detail: string };
+}
+
+export async function pingPayfast(fetchImpl: FetchLike = fetch as unknown as FetchLike): Promise<PayfastLookupDiagnostics["credentials"]> {
+  if (!payfastConfig.enabled || !payfastConfig.merchantId) return { httpStatus: null, result: "unreachable", detail: "PayFast is not configured on this server." };
+  const headers: Record<string, string> = { "merchant-id": payfastConfig.merchantId, version: API_VERSION, timestamp: payfastApiTimestamp() };
+  const signature = payfastApiSignature(headers, payfastConfig.passphrase);
+  const url = `${API_BASE}/ping${payfastConfig.mode === "sandbox" ? "?testing=true" : ""}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const response = await fetchImpl(url, { method: "GET", headers: { ...headers, signature }, signal: controller.signal });
+    if (response.status === 200) return { httpStatus: 200, result: "accepted", detail: "PayFast accepted this server's merchant id, passphrase and signature." };
+    return { httpStatus: response.status, result: "refused", detail: describeRefusal(response.status, await safeText(response)) };
+  } catch (error) {
+    return { httpStatus: null, result: "unreachable", detail: error instanceof Error && error.name === "AbortError" ? "PayFast did not answer in time." : "Could not reach PayFast." };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function baseDiagnostics(credentials: PayfastLookupDiagnostics["credentials"]): PayfastLookupDiagnostics {
+  const id = payfastConfig.merchantId ?? "";
+  return {
+    mode: payfastConfig.mode === "sandbox" ? "sandbox" : "live",
+    apiHost: new URL(API_BASE).host,
+    merchantIdEnding: id.length >= 3 ? `...${id.slice(-3)}` : null,
+    passphraseConfigured: Boolean(payfastConfig.passphrase),
+    timestampFormat: "UTC, YYYY-MM-DDTHH:MM:SS+0000",
+    credentials,
+    history: { httpStatus: null, result: "not_run", detail: "" },
+  };
+}
+
+function statusFromReason(reason: string): number | null {
+  const match = /HTTP (\d{3})/.exec(reason);
+  return match ? Number(match[1]) : null;
+}
+
 // --- Verification against the store's own known payments -------------------
 
 export interface LookupEvidence {
@@ -264,6 +342,7 @@ export interface LookupVerificationResult {
   columns: string[];
   rowCount: number;
   checks: LookupCheck[];
+  diagnostics?: PayfastLookupDiagnostics;
 }
 
 const EVIDENCE_PER_KIND = 5;
@@ -327,19 +406,29 @@ export async function loadLookupEvidence(now: Date = new Date()): Promise<Lookup
 // real account.
 export async function verifyPayfastLookup(options: { fetchImpl?: FetchLike; evidence?: LookupEvidence[]; now?: Date } = {}): Promise<LookupVerificationResult> {
   const now = options.now ?? new Date();
+  const diagnostics = baseDiagnostics(await pingPayfast(options.fetchImpl));
   const evidence = options.evidence ?? (await loadLookupEvidence(now));
   const paidCount = evidence.filter((e) => e.expected === "paid").length;
   if (paidCount === 0) {
-    return { verified: false, message: "There is no PayFast payment confirmed by PayFast's own notification to check the lookup against yet.", columns: [], rowCount: 0, checks: [] };
+    return { verified: false, message: "There is no PayFast payment confirmed by PayFast's own notification to check the lookup against yet.", columns: [], rowCount: 0, checks: [], diagnostics };
   }
   const earliest = Math.min(...evidence.map((e) => e.at.getTime()));
   const from = new Date(earliest - 24 * 60 * 60 * 1000);
   const to = new Date(now.getTime() + 24 * 60 * 60 * 1000);
   const result = await fetchPayfastHistory(from, to, options.fetchImpl);
-  if (!result.ok) return { verified: false, message: result.reason, columns: [], rowCount: 0, checks: [] };
+  if (!result.ok) {
+    const unreachable = !result.reason.startsWith("PayFast answered");
+    diagnostics.history = { httpStatus: statusFromReason(result.reason), result: unreachable ? "unreachable" : "refused", detail: result.reason };
+    const hint =
+      diagnostics.credentials.result === "accepted" && diagnostics.history.httpStatus === 403
+        ? " PayFast accepted this server's credentials, so the refusal is specific to the transaction history API on this account. Ask PayFast to enable transaction history API access for this merchant (see the runbook)."
+        : "";
+    return { verified: false, message: `${result.reason}${hint}`, columns: [], rowCount: 0, checks: [], diagnostics };
+  }
+  diagnostics.history = { httpStatus: 200, result: "readable", detail: `${result.parsed.rows.length} history row(s) read.` };
   const { parsed } = result;
   if (!parsed.recognised) {
-    return { verified: false, message: "PayFast answered, but no payment reference column was found in the response.", columns: parsed.columns.slice(0, 40), rowCount: 0, checks: [] };
+    return { verified: false, message: "PayFast answered, but no payment reference column was found in the response.", columns: parsed.columns.slice(0, 40), rowCount: 0, checks: [], diagnostics };
   }
 
   const checks: LookupCheck[] = evidence.map((e) => {
@@ -351,7 +440,7 @@ export async function verifyPayfastLookup(options: { fetchImpl?: FetchLike; evid
   });
   const failed = checks.filter((c) => !c.passed);
   const notPaidCount = checks.length - paidCount;
-  const base = { columns: parsed.columns.slice(0, 40), rowCount: parsed.rows.length, checks };
+  const base = { columns: parsed.columns.slice(0, 40), rowCount: parsed.rows.length, checks, diagnostics };
   if (failed.length > 0) {
     const list = failed.map((c) => `${c.orderNumber} (expected ${c.expected === "paid" ? "paid" : "not paid"}, PayFast: ${c.outcome.replace(/_/g, " ")})`).join("; ");
     return { ...base, verified: false, message: `PayFast's history does not agree with the store's records for: ${list}. Do not switch on provisional checkout; check these in the PayFast dashboard.` };

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { payfastConfig } from "../config/payfast.js";
 import {
+  describeRefusal,
   fetchPayfastHistory,
   lookupPaymentByReference,
   parsePayfastHistory,
@@ -82,26 +83,61 @@ test("the real PayFast CSV layout is recognised", () => {
 });
 
 type Seen = { url: string; headers: Record<string, string> };
-function fakePayfast(pages: Array<{ status: number; body?: string }>, seen: Seen[] = []): FetchLike {
-  let i = 0;
-  return async (url, init) => {
-    seen.push({ url, headers: init.headers });
-    const page = pages[Math.min(i++, pages.length - 1)]!;
-    return { status: page.status, text: async () => page.body ?? "" };
-  };
-}
-
 const evidence = [
   { orderNumber: "SG-2026-WS9S", reference: "SG-2026-WS9S", expected: "paid" as const, pfPaymentId: "2550001", at: new Date("2026-09-10T10:00:00Z") },
   { orderNumber: "SG-2026-8Q37", reference: "SG-2026-8Q37", expected: "not_paid" as const, pfPaymentId: null, at: new Date("2026-09-10T09:00:00Z") },
 ];
 const now = new Date("2026-12-14T12:00:00Z");
 
+// History pages are served in order; /ping answers separately (accepted
+// unless told otherwise), as PayFast does.
+function fakePayfast(pages: Array<{ status: number; body?: string }>, seen: Seen[] = [], ping: { status: number; body?: string } = { status: 200, body: '"PayFast API"' }): FetchLike {
+  let i = 0;
+  return async (url, init) => {
+    if (url.includes("/ping")) return { status: ping.status, text: async () => ping.body ?? "" };
+    seen.push({ url, headers: init.headers });
+    const page = pages[Math.min(i++, pages.length - 1)]!;
+    return { status: page.status, text: async () => page.body ?? "" };
+  };
+}
+
+const GATEWAY_403 = '<!doctype html><meta charset="utf-8"><title>403</title>403 Forbidden';
+const AUTH_401 = '{"code":401,"status":"failed","data":{"response":"Merchant authorization failed.","message":false}}';
+
+test("refusals are described safely, using PayFast's own short error text", () => {
+  assert.equal(describeRefusal(401, AUTH_401), "PayFast answered with HTTP 401: Merchant authorization failed.");
+  assert.equal(describeRefusal(403, GATEWAY_403), "PayFast answered with HTTP 403: its gateway refused the transaction history request before checking the merchant's credentials.");
+  assert.equal(describeRefusal(500, "Internal error"), "PayFast answered with HTTP 500.");
+  assert.equal(describeRefusal(401, "{not json"), "PayFast answered with HTTP 401.");
+});
+
+test("diagnostics: credentials accepted but history blocked points at PayFast account access, and never exposes secrets", async () => {
+  await withPayfastConfig(async () => {
+    const result = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 403, body: GATEWAY_403 }]), evidence, now });
+    assert.equal(result.verified, false);
+    assert.match(result.message, /gateway refused/);
+    assert.match(result.message, /Ask PayFast to enable transaction history API access/);
+    const d = result.diagnostics!;
+    assert.deepEqual([d.mode, d.apiHost, d.merchantIdEnding, d.passphraseConfigured], ["sandbox", "api.payfast.co.za", "...100", true]);
+    assert.deepEqual([d.credentials.result, d.credentials.httpStatus], ["accepted", 200]);
+    assert.deepEqual([d.history.result, d.history.httpStatus], ["refused", 403]);
+    const text = JSON.stringify(result);
+    assert.equal(text.includes("unit-test-passphrase"), false);
+    assert.equal(text.includes("10000100"), false, "the full merchant id is never shown");
+
+    const badCreds = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 401, body: AUTH_401 }], [], { status: 401, body: AUTH_401 }), evidence, now });
+    assert.deepEqual([badCreds.diagnostics!.credentials.result, badCreds.diagnostics!.credentials.detail], ["refused", "PayFast answered with HTTP 401: Merchant authorization failed."]);
+    assert.doesNotMatch(badCreds.message, /Ask PayFast to enable/);
+  });
+});
+
+
 test("verification passes only when PayFast agrees with every known paid and unpaid payment", async () => {
   await withPayfastConfig(async () => {
     const seen: Seen[] = [];
     const result = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 200, body: `${CSV_HEADER}\n${csvRow("SG-2026-WS9S", "2550001")}` }], seen), evidence, now });
     assert.equal(result.verified, true, result.message);
+    assert.equal(result.diagnostics?.history.result, "readable");
     assert.deepEqual(result.checks.map((c) => [c.orderNumber, c.outcome, c.passed]), [["SG-2026-WS9S", "found", true], ["SG-2026-8Q37", "not_found", true]]);
     assert.match(seen[0]!.url, /^https:\/\/api\.payfast\.co\.za\/transactions\/history\?from=2026-09-09&to=2026-12-15&offset=0&limit=1000&testing=true$/);
     assert.equal(seen[0]!.headers["merchant-id"], "10000100");

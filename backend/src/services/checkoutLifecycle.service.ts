@@ -58,9 +58,13 @@ export class CheckoutLifecycleError extends Error {
 
 export const EXPIRY_RELEASE_REASON = "Checkout expired without payment.";
 const UNCERTAIN_ATTEMPT_GRACE_MS = 24 * 60 * 60 * 1000;
-// A lookup that finds nothing is trusted only once the attempt is this old,
-// so a payment PayFast is still processing is never mistaken for unpaid.
-export const LOOKUP_SETTLE_MS = 2 * 60 * 1000;
+// The minimum payment reconciliation period (owner decision, 2026-12-14).
+// Until a payment attempt is this old, nothing may treat it as unpaid: a
+// lookup is not even asked, the attempt stays uncertain, and no new
+// payment can start. Only after it may a lookup that finds no payment
+// settle it as not paid. It protects against a payment PayFast is still
+// processing, or one its history has not shown yet.
+export const LOOKUP_SETTLE_MS = 10 * 60 * 1000;
 const LOOKUP_THROTTLE_MS = 20 * 1000;
 const HOUSEKEEPING_INTERVAL_MS = 5 * 60 * 1000;
 const OPPORTUNISTIC_THROTTLE_MS = 60 * 1000;
@@ -279,7 +283,7 @@ export function retryStateFor(
   }
   return {
     canStartNewPayment: false,
-    reason: "We are still confirming your payment with PayFast. Please wait a moment before trying again, so you are never charged twice.",
+    reason: "We are still confirming your payment with PayFast. This can take up to 10 minutes after you leave PayFast. Please check again then, so you are never charged twice.",
   };
 }
 
@@ -621,7 +625,7 @@ export async function prepareForNewProvisionalCheckout(customerEmail: string): P
     }
     if (!retry.canStartNewPayment) {
       throw new CheckoutLifecycleError(
-        `A payment for your earlier order ${order.orderNumber} is still being confirmed with PayFast. To make sure you are never charged twice, please wait a few minutes, or contact Seasonedz Group.`,
+        `A payment for your earlier order ${order.orderNumber} is still being confirmed with PayFast. To make sure you are never charged twice, please check again in about 10 minutes, or contact Seasonedz Group.`,
         409
       );
     }
