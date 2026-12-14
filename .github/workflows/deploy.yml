@@ -3,6 +3,11 @@ name: Deploy static content to Pages
 on:
   push:
     branches: ["main"]
+  # Milestone 209: every pull request into main runs the same build and
+  # smoke tests (the "build" check required by branch protection), but
+  # never deploys. Only a merge into main deploys.
+  pull_request:
+    branches: ["main"]
   workflow_dispatch:
 
 permissions:
@@ -13,8 +18,8 @@ permissions:
 # Only one deployment at a time; let in-progress runs finish rather
 # than cancelling a live deploy mid-way.
 concurrency:
-  group: "pages"
-  cancel-in-progress: false
+  group: ${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref) || 'pages' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -161,14 +166,17 @@ jobs:
         run: cp dist/index.html dist/404.html
 
       - name: Setup Pages
+        if: github.event_name != 'pull_request'
         uses: actions/configure-pages@v5
 
       - name: Upload artifact
+        if: github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@v3
         with:
           path: ./dist
 
   deploy:
+    if: github.event_name != 'pull_request'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
