@@ -1068,3 +1068,86 @@ Until these are entered and ticked as verified, automatic packaging stays an est
    - in Render set `COURIER_GUY_BOOKING_ENABLED=true` and `COURIER_GUY_AUTO_BOOKING_ENABLED=true`;
    - press **Release automatic booking**.
 4. From then on: staff pack, press **Pack and confirm**, print the waybill. Check Orders, Exceptions now and then. Press **Pause automatic booking** at any time to go back to approving every booking.
+
+## Milestone 206.14: courier limits and measurements (saved 2026-12-15)
+
+### Saved in production
+
+- **Per-order courier limit:** R200. **Daily courier limit:** R2,000. Automatic booking is still paused (not released) and tracking is still observe only.
+- **Books, verified:** ABC 108 g, 29.7 x 21 x 0.2 cm. Old Testament and New Testament 187 g, 29.7 x 21 x 0.4 cm. Mindfulness 260 g, 29.7 x 21 x 0.6 cm.
+- **Markers 60 colours (SG-0012), verified:** 473 g, 25 x 25 x 2.5 cm. They do not fit one A4 flyer (25 cm wide plus 2.5 cm thick is more than 25 cm), so every order with them goes to Exceptions and staff pack it in other packaging and enter the measured parcel.
+- **Markers 24 colours (SG-0011):** 250 g verified; size 15.5 x 12.5 x 1 cm saved but NOT verified, because an earlier entry said 20 x 18 x 3 cm.
+- **Crayons 12 colours (SG-0006):** size 17 x 14 x 1.3 cm verified; weight unknown ("too light for the scale").
+- **Bundles:** worked out from their parts; every bundle fits one flyer.
+
+### Owner-reported scale readings (not used for booking)
+
+The owner's own scale gave these readings. They are recorded here exactly as reported. They are not entered as weights in Admin because the weight fields hold whole grams, so 0.01 g could only be stored as 0 g, which would be a converted value, not the reading. Both are far lower than items of this kind normally weigh, so the scale's accuracy needs checking first.
+
+| Item | Owner-reported reading | Status |
+|---|---|---|
+| Empty Courier Guy A4 flyer | 0.01 g | Needs a scale accuracy check. Flyer weight stays unknown and the flyer stays not verified. |
+| Packaged set of 12 rotating crayons | 0.01 g | Needs a scale accuracy check. Weight stays unknown ("too light for the scale"). |
+
+Until a checked weight is entered, any parcel containing these is an estimate: automatic booking holds it for a person, and staff confirm the real packed parcel weight and size on the order (Fulfilment, measured parcel) before booking. That is how the first pilot shipment is weighed.
+
+To check the scale: weigh something of known weight first (for example a sealed 500 g or 1 kg pack from the shop). If the scale is accurate, weigh 10 empty flyers together and divide by 10, and weigh the boxed crayons again. Then enter the weights in Admin and tick Verified.
+
+## Milestone 206.15: automatic courier activation (production pilot)
+
+This replaces the "Controlled activation" steps and the **Release automatic booking** button of 206.13. There is no separate manually booked pilot. The owner authorised automatic fulfilment, so the first genuine eligible paid order books itself when staff press **Pack and confirm**, and that booking is the production pilot.
+
+### How the pilot works
+
+1. **Pilot ready.** Both Render switches are on, both limits are set and the owner's authorisation is saved. Courier Settings, Automatic booking shows "Pilot ready".
+2. **The first eligible order.** Staff pack it and press **Pack and confirm**. The site claims that order as the pilot (only one order can ever hold the claim), picks the cheapest approved service within the R200 limit, books it, and saves the shipment id, tracking number and the actual cost. Collection from the dispatch address is part of the same booking request.
+3. **Checks on the pilot.** Straight after booking the site fetches the waybill, then does one read-only tracking lookup.
+4. **Automatic release.** When the pilot is booked and its waybill is ready, automatic booking releases itself. Orders packed while the pilot was running show "Waiting to book" and now book themselves.
+5. **Tracking release.** Tracking stays observe only until the first signed tracking message that matches a booked order and has a status the site recognises. Then observe only switches off by itself and that message is applied (order status, customer email).
+
+### Automatic pause
+
+Automatic booking pauses itself and the administrator is emailed when:
+
+- the pilot booking is refused by Courier Guy;
+- any automatic booking ends without a clear answer (it is never retried; reconcile it on the order after checking the portal);
+- a split order is only partly booked;
+- the pilot's waybill can't be fetched.
+
+A refusal after the release only holds that one order (Exceptions). A failed tracking lookup and an unrecognised tracking message are emailed to the administrator but do not pause booking. While paused, packed orders show "Waiting to book". **Resume automatic booking** in Courier Settings clears the pause and books the waiting orders. If the pilot never reached Courier Guy, the next eligible order becomes the pilot.
+
+**Pause automatic booking** in Courier Settings stops every automatic booking at once. Staff can still approve bookings on each order.
+
+### Weighing at Pack and confirm
+
+Where the recorded measurements are not verified (the A4 flyer's empty weight, the crayons' weight, the 24 marker size), the order shows a short form at Pack and confirm: the actual packed weight of each flyer, with the sizes filled in from the plan. Pressing **Pack and confirm** saves those as staff-confirmed measurements and books automatically. Verified orders stay one click. Orders that don't fit a flyer (the 60 markers) use the measured parcel form, which also books automatically after Pack and confirm.
+
+### Safety (unchanged)
+
+- Never books unpaid, cancelled, collection or digital-only orders, or any of the 28 orders placed before this milestone.
+- One atomic claim per order and per shipment: no duplicates.
+- R200 per order and R2,000 per South African day, counting bookings in progress and bookings with an unknown outcome.
+- 2 kg packed limit per flyer; door services `LPF` and `ECO`; the smallest locker compartment the parcel fits.
+- Prices are untouched: collection free, locker R60, door R90, free delivery from R350.
+
+### Exact Render settings
+
+| Setting | Value |
+|---|---|
+| `COURIER_GUY_ENABLED` | `true` |
+| `COURIER_GUY_BOOKING_ENABLED` | `true` |
+| `COURIER_GUY_AUTO_BOOKING_ENABLED` | `true` |
+| `COURIER_GUY_AUTO_BOOKING_SERVICE_CODES` | `LPF,ECO` |
+| `COURIER_GUY_LOCKER_SERVICE_CODES` | not set (default `D2LS - ECO,D2LM - ECO,D2LL - ECO`) |
+| `COURIER_GUY_LOCKER_PICKER_ENABLED` | `true` |
+| `COURIER_GUY_STATUS_SYNC_ENABLED` | `true` |
+| `COURIER_GUY_WEBHOOK_SECRET` | set, matching the callback URL in the Courier Guy portal |
+| `ADMIN_NOTIFICATION_EMAIL` | set to the inbox that should receive pause and pilot alerts |
+
+### Not verified until the first real shipment
+
+- The real booking, waybill and tracking lookup responses.
+- Whether Courier Guy returns a collection date in the booking response (the field names the site reads are a best guess; if none comes back, the collection is still booked, only the date is not shown).
+- The tracking message format and that the webhook secret in the portal matches.
+
+None of these can be proven without a real shipment, and no test shipment is booked.

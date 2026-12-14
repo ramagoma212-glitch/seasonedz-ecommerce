@@ -31,6 +31,8 @@ export type EmailTemplateName =
   | "out-for-delivery"
   | "delivered"
   | "admin-delivery-exception"
+  // Milestone 206.15.
+  | "admin-courier-automation"
   | "affiliate-application-received"
   | "admin-new-affiliate"
   | "affiliate-approved"

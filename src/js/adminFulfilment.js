@@ -177,14 +177,14 @@ function setupCourierSettingsForms() {
   document.addEventListener("click", (event) => {
     const button = event.target.closest("[data-action='courier-automation']");
     if (!button) return;
-    const released = button.dataset.released === "true";
-    if (released && !window.confirm("Packed orders will then be booked and charged by The Courier Guy without a second approval, within your per-order and daily limits. Continue?")) return;
+    const paused = button.dataset.paused === "true";
+    if (!paused && !window.confirm("Packed orders will then be booked and charged by The Courier Guy without a second approval, within your per-order and daily limits. Continue?")) return;
     const card = button.closest("[data-courier-automation]");
     const banner = card?.querySelector("[data-courier-automation-banner]");
     if (banner) banner.hidden = true;
     button.disabled = true;
     api
-      .setAutomaticBooking(released)
+      .setAutomaticBookingPaused(paused)
       .then((response) => done(response.message || "Saved."))
       .catch((error) => {
         if (isUnauthenticated(error)) {
@@ -631,6 +631,23 @@ export function setupAdminFulfilment() {
       run(form.querySelector('button[type="submit"]'), panel, async () => {
         const response = await api.recordParcel(orderNumber, payload);
         done(response.message || "Parcel details saved.");
+      });
+      return;
+    }
+
+    // Milestone 206.15: Pack and confirm with the actual packed weights.
+    if (form.matches("[data-fulfilment-weigh-form]")) {
+      event.preventDefault();
+      if (!form.reportValidity()) return;
+      const data = new FormData(form);
+      const payload = {
+        packagingProfileId: data.get("packagingProfileId") || undefined,
+        ...manualParcelPayload(form, data),
+        confirmPacked: true,
+      };
+      run(form.querySelector('button[type="submit"]'), panel, async () => {
+        const response = await api.recordParcel(orderNumber, payload);
+        done(response.message || "Order confirmed packed.");
       });
       return;
     }

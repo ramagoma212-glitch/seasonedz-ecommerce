@@ -1351,11 +1351,23 @@ model CourierSettings {
   // South African calendar day (booked and in progress). Automatic booking
   // never runs without it; a manual booking above it needs a confirmation.
   dailyCourierSpendLimit           Decimal?          @db.Decimal(10, 2)
-  // Milestone 206.13: automatic booking stays a manual pilot until an admin
-  // releases it here, which is refused until a real booking, its waybill,
-  // a tracking lookup and a matched tracking message have all been seen.
+  // Milestone 206.13: when automatic booking was released for every
+  // eligible order. Milestone 206.15: set by the system once the first
+  // automatic (pilot) booking and its waybill are verified.
   autoBookingReleasedAt            DateTime?
   autoBookingReleasedByAdminUserId String?
+  // Milestone 206.15: the owner authorised the automatic production pilot.
+  // The first eligible paid order then books itself (its id is claimed
+  // here, once); every other order waits until the pilot is verified.
+  autoPilotAuthorisedAt            DateTime?
+  autoPilotOrderId                 String?
+  // Milestone 206.15: automatic booking stopped (by an admin, or by the
+  // system when a verification failed). Nothing books itself until resumed.
+  autoBookingPausedAt              DateTime?
+  autoBookingPausedReason          String?
+  // Milestone 206.15: when tracking left observe only on its own, after a
+  // genuine tracking message was authenticated, matched and recognised.
+  trackingReleasedAt               DateTime?
   // Milestone 206.2: packaging used for any product without its own default.
   defaultPackagingProfileId        String?
   defaultPackagingProfile          PackagingProfile? @relation("StoreDefaultPackaging", fields: [defaultPackagingProfileId], references: [id], onDelete: SetNull)

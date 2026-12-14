@@ -16,7 +16,7 @@ import {
 import { getCourierIntegrationStatus } from "../services/courierFulfilment.service.js";
 import { CourierSettingsError, getCourierSettings, setTrackingSyncObserveOnly } from "../services/courierSettings.service.js";
 import { KNOWN_STATUS_STAGE, findOrderNumberForTrackingReferences } from "../services/courierStatusSync.service.js";
-import { setAutomaticBookingReleased } from "../services/courierAutomation.service.js";
+import { getAutomationReadiness, setAutomaticBookingPaused } from "../services/courierAutomation.service.js";
 import { prisma } from "../config/prisma.js";
 import { recordCourierEvent, type CourierEventActor } from "../services/courierSettings.service.js";
 
@@ -130,13 +130,18 @@ async function recordTrackingLookup(reference: string, status: string | null, ac
   });
 }
 
-// Milestone 206.13: release automatic booking after the pilot shipment, or
-// pause it. Releasing is refused until the pilot evidence and both limits exist.
+// Milestone 206.15: the emergency Pause button, and Resume. Releasing is
+// automatic once the pilot booking and its waybill are verified.
 export const courierAutomationReleaseHandler = adminOnly(async (req, res, adminUserId) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
-  const automation = await setAutomaticBookingReleased(body.released, adminUserId, Object.keys(KNOWN_STATUS_STAGE));
+  await setAutomaticBookingPaused(body.paused, adminUserId);
+  const automation = await getAutomationReadiness(Object.keys(KNOWN_STATUS_STAGE));
   sendSuccess(res, {
-    message: automation.released ? "Automatic booking released. Packed orders now book themselves within your limits." : "Automatic booking paused. Every booking needs an approval again.",
+    message: automation.paused
+      ? "Automatic booking paused. Nothing books itself until you press Resume; bookings can still be approved on each order."
+      : automation.released
+        ? "Automatic booking resumed. Packed orders book themselves within your limits."
+        : "Automatic booking resumed. The next eligible packed order books itself as the pilot.",
     data: { automation },
   });
 });

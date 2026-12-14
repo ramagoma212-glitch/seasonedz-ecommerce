@@ -151,7 +151,7 @@ export const recordParcelHandler = handler(async (req, res, actor) => {
     result.automaticBooking === "BOOKED"
       ? "Packed and booked with The Courier Guy automatically. Print the waybill below."
       : result.automaticBooking === "HELD"
-        ? "Packed. Automatic booking needs a person for this order: see the note on the order."
+        ? "Packed. The courier is not booked yet: the note on the order says why (an order waiting for the pilot or a pause books itself later)."
         : result.packed
           ? "Order confirmed packed."
           : "Parcel details saved.";

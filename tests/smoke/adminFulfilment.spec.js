@@ -172,7 +172,7 @@ test.describe("Admin fulfilment panel", () => {
     expect(calls.parcel[0]).toEqual({ confirmPacked: true });
   });
 
-  test("Milestone 206.2: an unverified A4 flyer estimate shows what is unknown, can be packed in one click, and can't be booked", async ({ page }) => {
+  test("Milestone 206.15: an unverified A4 flyer estimate shows what is unknown and asks for the actual packed weight at Pack and confirm", async ({ page }) => {
     const note = "Standard packaging for all 1 item(s). Before booking: ABC Colouring Book: thickness unknown; Courier Guy A4 Flyer: empty weight unknown; Courier Guy A4 Flyer: packaging not verified yet.";
     const calls = await openOrder(
       page,
@@ -195,13 +195,26 @@ test.describe("Admin fulfilment panel", () => {
     await expect(parcel.locator(".order-confirmation__row").filter({ hasText: "Packed weight" })).toContainText("Unknown");
     await expect(parcel.locator(".order-confirmation__row").filter({ hasText: "Packed height" })).toContainText("Unknown");
     await expect(page.locator(".admin-fulfilment__warning").first()).toContainText("thickness unknown");
-    await expect(page.locator(".admin-fulfilment__stage")).toContainText("estimate until verified");
+    await expect(page.locator(".admin-fulfilment__stage")).toContainText("weigh it and press Pack and confirm");
     await expect(page.locator('[data-action="fulfilment-recalculate"]')).toBeVisible();
-    // Staff never type measurements for a standard order; the hand form stays folded away.
+    // The full hand form stays folded away; only the weigh form is shown.
     await expect(page.locator("#fulfilmentWeight")).toBeHidden();
-    await page.locator('[data-action="fulfilment-confirm-packed"]').click();
+    await expect(page.locator('[data-action="fulfilment-confirm-packed"]')).toHaveCount(0);
+    const weigh = page.locator("[data-fulfilment-weigh-form]");
+    await expect(weigh).toBeVisible();
+    // Sizes come from the plan; the weight is never prefilled from an estimate.
+    await expect(page.locator("#fulfilmentWeigh1lengthCm")).toHaveValue("35");
+    await expect(page.locator("#fulfilmentWeigh1widthCm")).toHaveValue("25");
+    await expect(page.locator("#fulfilmentWeigh1weightKg")).toHaveValue("");
+    // Nothing is sent until the actual weight and height are entered.
+    await weigh.locator('button[type="submit"]').click();
+    await page.waitForTimeout(200);
+    expect(calls.parcel.length).toBe(0);
+    await page.locator("#fulfilmentWeigh1weightKg").fill("0.13");
+    await page.locator("#fulfilmentWeigh1heightCm").fill("1.1");
+    await weigh.locator('button[type="submit"]').click();
     await expect.poll(() => calls.parcel.length).toBe(1);
-    expect(calls.parcel[0]).toEqual({ confirmPacked: true });
+    expect(calls.parcel[0]).toEqual({ weightKg: "0.13", lengthCm: "35", widthCm: "25", heightCm: "1.1", confirmPacked: true });
   });
 
   test("Milestone 206.2: a packed but unverified parcel says booking is blocked", async ({ page }) => {
@@ -425,7 +438,7 @@ test.describe("Admin fulfilment panel", () => {
     await expect(page.locator("[data-fulfilment-parcel-form]")).toHaveCount(0);
   });
 
-  test("Milestone 206.3: an order split over two flyers lists each parcel's contents, weight and size, and packs in one click", async ({ page }) => {
+  test("Milestone 206.3: an order split over two flyers lists each parcel's contents, weight and size, and staff weigh each flyer", async ({ page }) => {
     const calls = await openOrder(
       page,
       order({
@@ -458,9 +471,22 @@ test.describe("Admin fulfilment panel", () => {
     await expect(page.locator("[data-fulfilment-shipment-plan]")).toHaveCount(0);
     await expect(page.locator(".admin-fulfilment__step").first()).toContainText("Pack the items into 2 flyers as listed");
     await expect(page.locator("#fulfilmentWeight")).toBeHidden();
-    await page.locator('[data-action="fulfilment-confirm-packed"]').click();
+    // Milestone 206.15: an unverified plan is packed with the actual weight of each flyer.
+    const weigh = page.locator("[data-fulfilment-weigh-form]");
+    await expect(weigh.locator("[data-fulfilment-weigh-parcel]")).toHaveCount(2);
+    await page.locator("#fulfilmentWeigh1weightKg").fill("1.05");
+    await page.locator("#fulfilmentWeigh1heightCm").fill("2");
+    await page.locator("#fulfilmentWeigh2weightKg").fill("0.2");
+    await page.locator("#fulfilmentWeigh2heightCm").fill("1.5");
+    await weigh.locator('button[type="submit"]').click();
     await expect.poll(() => calls.parcel.length).toBe(1);
-    expect(calls.parcel[0]).toEqual({ confirmPacked: true });
+    expect(calls.parcel[0]).toEqual({
+      parcels: [
+        { weightKg: "1.05", lengthCm: "35", widthCm: "25", heightCm: "2" },
+        { weightKg: "0.2", lengthCm: "35", widthCm: "25", heightCm: "1.5" },
+      ],
+      confirmPacked: true,
+    });
   });
 
   test("Milestone 206.3: staff choose which items go in each flyer; every item must be placed exactly once", async ({ page }) => {
@@ -775,6 +801,26 @@ test.describe("Admin fulfilment panel", () => {
     await button.click();
     await expect.poll(() => calls.parcel.length).toBe(1);
     await expect(page.locator(".form-banner--success")).toContainText("Packed and booked with The Courier Guy automatically");
+  });
+
+  test("Milestone 206.15: an order waiting for the pilot says it will book itself later", async ({ page }) => {
+    await openOrder(
+      page,
+      order({
+        fulfilment: fulfilment({
+          parcel: { weightKg: 0.168, lengthCm: 32, widthCm: 24, heightCm: 4 },
+          parcelSource: "MANUAL",
+          parcelMeasurementsVerified: true,
+          packedAt: "2026-12-20T08:00:00.000Z",
+          autoBookingHeldReason: "Waiting for the first automatic booking to be verified (pilot order SG-2026-0001). This order books itself once it is.",
+          autoBookingHeldAt: "2026-12-20T08:00:05.000Z",
+        }),
+      })
+    );
+    const held = page.locator("[data-fulfilment-auto-held]");
+    await expect(held).toContainText("Waiting to book");
+    await expect(held).not.toContainText("Needs a person");
+    await expect(held).toContainText("pilot order SG-2026-0001");
   });
 
   test("Milestone 206.13: an order automatic booking left for a person says why; a booked order shows waybill ready and looks up tracking", async ({ page }) => {
@@ -1107,7 +1153,7 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
     await expect(markers).toContainText("Weight not measured");
   });
 
-  test("Milestone 206.13: Courier Settings shows the pilot checklist, keeps release locked until it is done, and saves the daily limit", async ({ page }) => {
+  test("Milestone 206.15: Courier Settings shows the pilot stage and checklist, pauses and resumes, and saves the daily limit", async ({ page }) => {
     await mockAdminAuth(page);
     const saved = [];
     const automationCalls = [];
@@ -1116,7 +1162,7 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
       apiKeyConfigured: true,
       mode: "production",
       baseUrlHost: "api.portal.thecourierguy.co.za",
-      flags: { quotes: true, booking: false, autoBooking: false, statusSync: true, lockerPicker: true },
+      flags: { quotes: true, booking: true, autoBooking: true, statusSync: true, lockerPicker: true },
       dispatchAddress: { company: "Seasonedz", streetAddress: "99 Nikkel Street", localArea: "Proclamation Hill", city: "Pretoria", zone: "Gauteng", code: "0183" },
       dispatchContactConfigured: true,
       approvedServiceCodes: ["LPF", "ECO"],
@@ -1124,8 +1170,8 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
       webhook: { secretConfigured: true, url: "https://api.seasonedzgroup.co.za/api/webhooks/courier-guy/tracking-event", lastEventAt: null },
       recentErrors: [],
     };
-    const check = (key, ok, required = true) => ({ key, label: key, ok, detail: `${key} detail`, requiredForRelease: required });
-    let canRelease = false;
+    const check = (key, ok) => ({ key, label: key, ok, detail: `${key} detail` });
+    let paused = false;
     await page.route("**/api/admin/courier/settings", (route) => {
       if (route.request().method() === "PUT") {
         saved.push(route.request().postDataJSON());
@@ -1135,45 +1181,64 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
         status: 200,
         contentType: "application/json",
         body: envelope({
-          settings: { bookingCostLimit: 150, dailyCourierSpendLimit: null, trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: 1, serviceParcelLimits: [], updatedAt: null },
+          settings: { bookingCostLimit: 200, dailyCourierSpendLimit: null, trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: 1, serviceParcelLimits: [], updatedAt: null },
           packagingProfiles: [],
           status,
           automation: {
-            active: false,
+            stage: paused ? "PAUSED" : "PILOT_WAITING",
+            active: !paused,
             released: false,
             releasedAt: null,
-            canRelease,
+            paused,
+            pausedAt: paused ? "2026-12-20T08:00:00.000Z" : null,
+            pausedReason: paused ? "The pilot booking for SG-2026-0001 was refused by Courier Guy." : null,
+            pilotAuthorised: true,
+            pilotOrderNumber: paused ? "SG-2026-0001" : null,
             spentToday: 0,
-            bookingCostLimit: 150,
-            dailyCourierSpendLimit: null,
+            bookingCostLimit: 200,
+            dailyCourierSpendLimit: 2000,
             trackingSyncObserveOnly: true,
-            checks: [check("booking", canRelease), check("waybill", canRelease), check("tracking_lookup", canRelease), check("webhook", canRelease), check("order_limit", true), check("daily_limit", canRelease), check("auto_switch", false, false)],
+            trackingReleasedAt: null,
+            checks: [check("switches", true), check("limits", true), check("pilot_authorised", true), check("booking", false), check("collection", false), check("waybill", false), check("tracking_lookup", false), check("webhook", false)],
           },
         }),
       });
     });
     await page.route("**/api/admin/courier/automation", (route) => {
       automationCalls.push(route.request().postDataJSON());
-      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ automation: {} }, "Automatic booking released. Packed orders now book themselves within your limits.") });
+      return route.fulfill({ status: 200, contentType: "application/json", body: envelope({ automation: {} }, "Automatic booking paused.") });
     });
     await page.goto("/admin/courier-settings");
     const card = page.locator("[data-courier-automation]");
-    await expect(card).toContainText("Pilot");
+    await expect(card).toHaveAttribute("data-stage", "PILOT_WAITING");
+    await expect(card).toContainText("Pilot ready");
     await expect(card.locator('[data-courier-automation-check="booking"]')).toHaveAttribute("data-ok", "false");
-    await expect(card.locator('[data-action="courier-automation"]')).toBeDisabled();
+    await expect(card.locator('[data-courier-automation-check="limits"]')).toHaveAttribute("data-ok", "true");
+    const button = card.locator('[data-action="courier-automation"]');
+    await expect(button).toHaveText("Pause automatic booking");
+    await expect(button).toBeEnabled();
 
-    await page.locator("[data-courier-daily-limit]").fill("600");
+    await page.locator("[data-courier-daily-limit]").fill("2000");
     await page.locator("[data-admin-courier-settings-form] button[type=submit]").click();
     await expect.poll(() => saved.length).toBe(1);
-    expect(saved[0].dailyCourierSpendLimit).toBe("600");
-    expect(saved[0].bookingCostLimit).toBe("150");
+    expect(saved[0].dailyCourierSpendLimit).toBe("2000");
+    expect(saved[0].bookingCostLimit).toBe("200");
 
-    canRelease = true;
-    await page.reload();
-    page.once("dialog", (dialog) => dialog.accept());
-    await card.locator('[data-action="courier-automation"]').click();
+    // Pausing is immediate, no confirmation.
+    await button.click();
     await expect.poll(() => automationCalls.length).toBe(1);
-    expect(automationCalls[0]).toEqual({ released: true });
+    expect(automationCalls[0]).toEqual({ paused: true });
+
+    paused = true;
+    await page.reload();
+    await expect(card).toHaveAttribute("data-stage", "PAUSED");
+    await expect(card.locator("[data-courier-automation-paused]")).toContainText("was refused by Courier Guy");
+    await expect(card).toContainText("Pilot order: SG-2026-0001");
+    await expect(button).toHaveText("Resume automatic booking");
+    page.once("dialog", (dialog) => dialog.accept());
+    await button.click();
+    await expect.poll(() => automationCalls.length).toBe(2);
+    expect(automationCalls[1]).toEqual({ paused: false });
   });
 
   test("Courier Costs shows totals and flags loss-making orders", async ({ page }) => {

@@ -715,6 +715,19 @@ Please review this order in the admin dashboard.`;
   return { subject, body };
 }
 
+// Milestone 206.15: automatic courier fulfilment told the administrator
+// something (paused, released, or a check that did not pass).
+export function renderAdminCourierAutomationEmail(data: { headline: string; detail: string; orderNumber: string | null }): RenderedEmail {
+  const subject = `Courier automation: ${data.headline}`;
+  const body = `${data.headline}${data.orderNumber ? ` (order ${data.orderNumber})` : ""}.
+
+${data.detail}
+
+Open Admin, then Courier Settings, to see the automatic booking checklist. The Pause and Resume buttons are there.`;
+
+  return { subject, body };
+}
+
 // ---------------------------------------------------------------------------
 // Version 7, Milestone 174B: affiliate lifecycle templates.
 // ---------------------------------------------------------------------------

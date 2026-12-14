@@ -357,6 +357,24 @@ test("one-click packing works for an automatic several-flyer plan", async () => 
   assert.deepEqual(db.events, ["PACKED"]);
 });
 
+test("206.15 weighing the flyers of an estimated plan keeps what goes in each flyer; the weights become staff-confirmed", async () => {
+  const plan = {
+    version: 1,
+    source: "AUTO_STANDARD",
+    parcels: [1, 2].map((index) => ({ index, profileId: "courier-guy-a4-flyer", profileName: "Courier Guy A4 Flyer", packagingType: "FLEXIBLE", weightKg: null, lengthCm: 35, widthCm: 25, heightCm: 2, contentsWeightGrams: 500, contents: [{ key: `k${index}`, label: `Book ${index}`, quantity: 2 }], verified: false, issues: ["Courier Guy A4 Flyer: empty weight unknown"] })),
+  };
+  const db = fakeDb(order({}, { parcelSource: "AUTO_STANDARD", parcelPlan: plan, parcelMeasurementsVerified: false }));
+  stub(prisma.courierShipmentPart, "deleteMany", async () => ({ count: 0 }));
+  await recordParcelAndPacking("SG-2026-TEST", { parcels: [{ weightKg: 0.52, lengthCm: 35, widthCm: 25, heightCm: 2 }, { weightKg: 0.51, lengthCm: 35, widthCm: 25, heightCm: 2 }], confirmPacked: true }, STAFF);
+  const saved = db.shippingUpdates[0]!.parcelPlan as { source: string; parcels: { weightKg: number; verified: boolean; contents: { label: string }[]; profileName: string; issues: string[] }[] };
+  assert.equal(saved.source, "MANUAL");
+  assert.deepEqual(saved.parcels.map((p) => [p.weightKg, p.verified, p.contents[0]!.label, p.profileName, p.issues.length]), [
+    [0.52, true, "Book 1", "Courier Guy A4 Flyer", 0],
+    [0.51, true, "Book 2", "Courier Guy A4 Flyer", 0],
+  ]);
+  assert.equal(db.shippingUpdates[0]!.parcelMeasurementsVerified, true);
+});
+
 test("parcels can't change once a shipment of a split order is booked", async () => {
   fakeDb(order({ courierShipmentParts: [{ id: "p1", partIndex: 1, status: "BOOKED" }] }));
   await assert.rejects(

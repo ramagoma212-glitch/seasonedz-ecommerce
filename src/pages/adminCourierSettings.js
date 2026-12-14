@@ -69,27 +69,37 @@ function renderStatus(status) {
 
 // Milestone 206.13: the pilot checklist and the release switch for
 // automatic booking.
+// Milestone 206.15: the automatic production pilot. The first eligible paid
+// order books itself; once its booking and waybill are verified, automatic
+// booking is released on its own. Pause and Resume stay here.
+const AUTOMATION_STAGES = {
+  OFF: ["admin-badge--neutral", "Off", "Every booking is approved by a person."],
+  PAUSED: ["admin-badge--danger", "Paused", "Nothing books itself until you press Resume. Bookings can still be approved on each order."],
+  PILOT_WAITING: ["admin-badge--warning", "Pilot ready", "The next eligible paid order books itself when staff press Pack and confirm. That first booking is the production pilot."],
+  PILOT_RUNNING: ["admin-badge--warning", "Pilot running", "The first automatic booking is being verified. Other packed orders wait and then book themselves."],
+  RELEASED: ["admin-badge--success", "On", "Packed orders book themselves within your limits."],
+};
+
 function renderAutomation(automation) {
   if (!automation) return "";
-  const state = automation.active
-    ? `<span class="admin-badge admin-badge--success">On</span> Packed orders book themselves within your limits.`
-    : automation.released
-      ? `<span class="admin-badge admin-badge--warning">Released, not running</span> Something below is still off.`
-      : `<span class="admin-badge admin-badge--neutral">Pilot</span> Every booking is approved by a person until you release it.`;
+  const [badge, label, text] = AUTOMATION_STAGES[automation.stage] || AUTOMATION_STAGES.OFF;
+  const pilot = automation.pilotOrderNumber ? ` Pilot order: ${escapeHtml(automation.pilotOrderNumber)}.` : "";
+  const paused = automation.paused && automation.pausedReason ? `<p class="admin-fulfilment__warning" data-courier-automation-paused>${escapeHtml(automation.pausedReason)}</p>` : "";
   const rows = automation.checks
     .map(
       (c) =>
-        `<li class="admin-automation-check" data-courier-automation-check="${escapeHtml(c.key)}" data-ok="${c.ok ? "true" : "false"}"><span class="admin-badge ${c.ok ? "admin-badge--success" : c.requiredForRelease ? "admin-badge--warning" : "admin-badge--neutral"}">${c.ok ? "Done" : "Not yet"}</span> <strong>${escapeHtml(c.label)}</strong><br><span class="admin-fulfilment__muted">${escapeHtml(c.detail)}</span></li>`
+        `<li class="admin-automation-check" data-courier-automation-check="${escapeHtml(c.key)}" data-ok="${c.ok ? "true" : "false"}"><span class="admin-badge ${c.ok ? "admin-badge--success" : "admin-badge--neutral"}">${c.ok ? "Done" : "Not yet"}</span> <strong>${escapeHtml(c.label)}</strong><br><span class="admin-fulfilment__muted">${escapeHtml(c.detail)}</span></li>`
     )
     .join("");
-  const button = automation.released
-    ? `<button type="button" class="btn btn--secondary" data-action="courier-automation" data-released="false">Pause automatic booking</button>`
-    : `<button type="button" class="btn btn--primary" data-action="courier-automation" data-released="true" ${automation.canRelease ? "" : "disabled"}>Release automatic booking</button>`;
+  const button = automation.paused
+    ? `<button type="button" class="btn btn--primary" data-action="courier-automation" data-paused="false">Resume automatic booking</button>`
+    : `<button type="button" class="btn btn--secondary" data-action="courier-automation" data-paused="true">Pause automatic booking</button>`;
   return `
-    <div class="order-confirmation__card" data-courier-automation data-active="${automation.active ? "true" : "false"}">
+    <div class="order-confirmation__card" data-courier-automation data-stage="${escapeHtml(automation.stage || "OFF")}" data-active="${automation.active ? "true" : "false"}">
       <h3>Automatic booking</h3>
-      <p data-courier-automation-state>${state}</p>
-      <p class="admin-product-form__hint">The first real shipment is a pilot booked by hand. Once its booking, waybill, tracking lookup and tracking messages have worked, release automatic booking here. Pausing takes effect for the next packed order.</p>
+      <p data-courier-automation-state><span class="admin-badge ${badge}">${label}</span> ${text}${pilot}</p>
+      ${paused}
+      <p class="admin-product-form__hint">If a check fails (the pilot is refused, its waybill can't be fetched, or a booking ends without a clear answer) automatic booking pauses itself and the administrator is emailed. Tracking stays observe only until a genuine tracking message for a booked order is recognised, then switches on by itself.</p>
       <ul class="admin-automation-checks">${rows}</ul>
       <p class="admin-product-form__hint">Courier spending today: ${formatCurrency(automation.spentToday)}${automation.dailyCourierSpendLimit !== null ? ` of ${formatCurrency(automation.dailyCourierSpendLimit)}` : ""}. Tracking messages are ${automation.trackingSyncObserveOnly ? "only logged (observe only)" : "applied to orders"}.</p>
       <div class="form-banner form-banner--error" data-courier-automation-banner hidden></div>

@@ -66,7 +66,8 @@ export const previewCheckoutLockers = (q) => adminRequest(`/admin/courier/checks
 export const previewLockerSelection = (lockerPickupPoint) => post("/admin/courier/checks/locker-selection", { lockerPickupPoint });
 export const setTrackingMode = (observeOnly) => adminRequest("/admin/courier/checks/tracking-mode", { method: "PUT", body: JSON.stringify({ observeOnly }) });
 // Milestone 206.13: release automatic booking after the pilot shipment, or pause it.
-export const setAutomaticBooking = (released) => adminRequest("/admin/courier/automation", { method: "PUT", body: JSON.stringify({ released }) });
+// Milestone 206.15: the emergency Pause button, and Resume.
+export const setAutomaticBookingPaused = (paused) => adminRequest("/admin/courier/automation", { method: "PUT", body: JSON.stringify({ paused }) });
 
 // Same PDF-or-link handling as openWaybill, for a shipment booked in the
 // Courier Guy portal (looked up by its shipment number).

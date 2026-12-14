@@ -33,7 +33,8 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { NextFunction, Request, Response } from "express";
 import { courierGuyConfig } from "../config/courierGuy.js";
-import { applyCourierStatusEvent, findOrderNumberForTrackingReferences } from "../services/courierStatusSync.service.js";
+import { KNOWN_STATUS_STAGE, applyCourierStatusEvent, findOrderNumberForTrackingReferences } from "../services/courierStatusSync.service.js";
+import { verifyTrackingMessage } from "../services/courierAutomation.service.js";
 import { recordWebhookReceipt, type WebhookReceiptOutcome } from "../services/courierChecks.service.js";
 import { getCourierSettings } from "../services/courierSettings.service.js";
 import { parseCourierWebhookPayload, safeShapeSummary } from "../services/courierWebhook.service.js";
@@ -91,11 +92,18 @@ export async function courierGuyTrackingWebhookHandler(req: Request, res: Respon
     }
     if (observeOnly) {
       const orderNumber = await findOrderNumberForTrackingReferences(parsed.candidateIdentifiers).catch(() => null);
-      await recordWebhookReceipt({ outcome: "OBSERVED", observeOnly: true, rawStatus: parsed.rawStatus, references: parsed.candidateIdentifiers, orderNumber, payloadShape });
-      // eslint-disable-next-line no-console
-      console.log(`[courier-status-sync] observe only: logged a tracking message${orderNumber ? ` matching order=${orderNumber}` : " (no matching order)"}; nothing applied.`);
-      res.status(200).json({ received: true });
-      return;
+      // Milestone 206.15: once the owner authorised the automatic pilot, the
+      // first genuine message that matches a booked order and uses a
+      // recognised status word switches tracking on; it is then applied
+      // below like every later message. Anything else stays observe only.
+      const verification = await verifyTrackingMessage(orderNumber, parsed.rawStatus, Object.keys(KNOWN_STATUS_STAGE)).catch(() => "NONE" as const);
+      if (verification !== "RELEASED") {
+        await recordWebhookReceipt({ outcome: "OBSERVED", observeOnly: true, rawStatus: parsed.rawStatus, references: parsed.candidateIdentifiers, orderNumber, payloadShape });
+        // eslint-disable-next-line no-console
+        console.log(`[courier-status-sync] observe only: logged a tracking message${orderNumber ? ` matching order=${orderNumber}` : " (no matching order)"}; nothing applied.`);
+        res.status(200).json({ received: true });
+        return;
+      }
     }
 
     const result = await applyCourierStatusEvent({

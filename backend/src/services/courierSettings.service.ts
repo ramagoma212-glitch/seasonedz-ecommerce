@@ -56,6 +56,13 @@ export interface CourierSettingsOutput {
   // booking has been released after the pilot shipment.
   dailyCourierSpendLimit: number | null;
   autoBookingReleasedAt: Date | null;
+  // Milestone 206.15: the automatic production pilot, pause and tracking
+  // release (see courierAutomation.service.ts).
+  autoPilotAuthorisedAt: Date | null;
+  autoPilotOrderId: string | null;
+  autoBookingPausedAt: Date | null;
+  autoBookingPausedReason: string | null;
+  trackingReleasedAt: Date | null;
   updatedAt: Date | null;
 }
 
@@ -69,6 +76,11 @@ const DEFAULT_SETTINGS: CourierSettingsOutput = {
   trackingSyncObserveOnly: true,
   dailyCourierSpendLimit: null,
   autoBookingReleasedAt: null,
+  autoPilotAuthorisedAt: null,
+  autoPilotOrderId: null,
+  autoBookingPausedAt: null,
+  autoBookingPausedReason: null,
+  trackingReleasedAt: null,
   updatedAt: null,
 };
 
@@ -105,6 +117,11 @@ export async function getCourierSettings(): Promise<CourierSettingsOutput> {
     trackingSyncObserveOnly: row.trackingSyncObserveOnly,
     dailyCourierSpendLimit: row.dailyCourierSpendLimit ? row.dailyCourierSpendLimit.toNumber() : null,
     autoBookingReleasedAt: row.autoBookingReleasedAt ?? null,
+    autoPilotAuthorisedAt: row.autoPilotAuthorisedAt ?? null,
+    autoPilotOrderId: row.autoPilotOrderId ?? null,
+    autoBookingPausedAt: row.autoBookingPausedAt ?? null,
+    autoBookingPausedReason: row.autoBookingPausedReason ?? null,
+    trackingReleasedAt: row.trackingReleasedAt ?? null,
     updatedAt: row.updatedAt,
   };
 }
@@ -467,6 +484,13 @@ export type CourierEventType =
   | "WAYBILL_READY"
   | "WAYBILL_NOT_READY"
   | "TRACKING_LOOKUP_OK"
+  | "TRACKING_LOOKUP_FAILED"
+  | "COLLECTION_ARRANGED"
+  | "AUTO_PILOT_STARTED"
+  | "AUTO_BOOKING_RELEASED"
+  | "AUTO_BOOKING_PAUSED"
+  | "TRACKING_RELEASED"
+  | "TRACKING_NOT_VERIFIED"
   | "WAYBILL_DOWNLOADED"
   | "COURIER_STATUS"
   | "LOCKER_SET"

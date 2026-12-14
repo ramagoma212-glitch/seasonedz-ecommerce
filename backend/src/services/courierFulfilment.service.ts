@@ -34,7 +34,7 @@ import {
   isDigitalOnlyOrder,
   isLockerPickerAvailable,
 } from "./courierGuy.service.js";
-import { isAutomaticBookingActive } from "./courierAutomation.service.js";
+import { automationStage, isAutomaticBookingActive, type AutomationStage } from "./courierAutomation.service.js";
 import {
   canApproveDispatch,
   getCourierSettings,
@@ -223,25 +223,33 @@ export async function recordParcelAndPacking(orderNumber: string, input: RecordP
   const measured = parseMeasuredParcels(input);
   const parcel = measured[0]!;
   const single = measured.length === 1;
+  // Milestone 206.15: staff weighing the flyers the automatic plan listed
+  // (Pack and confirm with the actual packed weights) keeps what goes in
+  // each flyer; only the measurements become staff-confirmed.
+  const previous = readParcelPlan(order.shipping!);
+  const keepContents = previous !== null && previous.source !== "MANUAL" && previous.parcels.length === measured.length;
   const plan: ParcelPlan = {
     version: 1,
     source: "MANUAL",
-    parcels: measured.map((m, i) => ({
-      index: i + 1,
-      profileId: profile?.id ?? null,
-      profileName: profile?.name ?? null,
-      packagingType: null,
-      weightKg: m.weightKg,
-      lengthCm: m.lengthCm,
-      widthCm: m.widthCm,
-      heightCm: m.heightCm,
-      contentsWeightGrams: null,
-      packagingWeightKg: profile?.packagingWeightKg ? profile.packagingWeightKg.toNumber() : null,
-      heightAllowanceCm: null,
-      contents: [],
-      verified: true,
-      issues: [],
-    })),
+    parcels: measured.map((m, i) => {
+      const before = keepContents ? previous!.parcels[i] : undefined;
+      return {
+        index: i + 1,
+        profileId: profile?.id ?? before?.profileId ?? null,
+        profileName: profile?.name ?? before?.profileName ?? null,
+        packagingType: before?.packagingType ?? null,
+        weightKg: m.weightKg,
+        lengthCm: m.lengthCm,
+        widthCm: m.widthCm,
+        heightCm: m.heightCm,
+        contentsWeightGrams: before?.contentsWeightGrams ?? null,
+        packagingWeightKg: profile?.packagingWeightKg ? profile.packagingWeightKg.toNumber() : null,
+        heightAllowanceCm: null,
+        contents: before?.contents ?? [],
+        verified: true,
+        issues: [],
+      };
+    }),
   };
 
   await prisma.$transaction([
@@ -653,6 +661,8 @@ export interface FulfilmentDetail {
     autoBookingEnabled: boolean;
     // Milestone 206.13: switches, release and both limits all allow it.
     autoBookingActive: boolean;
+    // Milestone 206.15: OFF, PAUSED, PILOT_WAITING, PILOT_RUNNING or RELEASED.
+    autoBookingStage: AutomationStage;
     lockerPickerEnabled: boolean;
     bookingCostLimit: number | null;
     dailyCourierSpendLimit: number | null;
@@ -832,6 +842,7 @@ export async function getFulfilmentDetail(orderNumber: string, actorRole: Courie
       bookingEnabled: courierGuyConfig.enabled && courierGuyConfig.bookingEnabled,
       autoBookingEnabled: courierGuyConfig.enabled && courierGuyConfig.bookingEnabled && courierGuyConfig.autoBookingEnabled,
       autoBookingActive: isAutomaticBookingActive(settings),
+      autoBookingStage: automationStage(settings),
       lockerPickerEnabled: isLockerPickerAvailable(),
       bookingCostLimit: settings.bookingCostLimit,
       dailyCourierSpendLimit: settings.dailyCourierSpendLimit,

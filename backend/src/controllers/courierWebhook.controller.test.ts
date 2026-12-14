@@ -485,3 +485,86 @@ test("206.8 apply mode: an unmatched message is logged as UNRESOLVED", async () 
     restoreParts();
   }
 });
+
+// --- Milestone 206.15: tracking release after a verified genuine message ----------------
+
+test("206.15 with the pilot authorised, a matched, recognised message for a booked order switches tracking on and is applied", async () => {
+  const restore = withSyncEnabled(true);
+  const row: Record<string, unknown> = { trackingSyncObserveOnly: true, autoPilotAuthorisedAt: new Date() };
+  const restoreSettings = stub(prisma.courierSettings, "findUnique", async () => ({ id: "default", trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: 1, serviceParcelLimits: null, updatedAt: new Date(), ...row }));
+  const restoreUpdateMany = stub(prisma.courierSettings, "updateMany", async ({ data }: { data: Record<string, unknown> }) => {
+    Object.assign(row, data);
+    return { count: 1 };
+  });
+  const restoreFindMany = stub(prisma.shipping, "findMany", async () => [{ id: "ship-1", status: "READY", order: { id: "o1", orderNumber: "SG-2026-AAAA", status: "PROCESSING", deliveryMethod: "COURIER_DOOR", items: [] } }]);
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
+  const restoreOrder = stub(prisma.order, "findUnique", async () => ({ id: "o1", shipping: { courierShipmentId: "777" }, courierShipmentParts: [] }));
+  const events: string[] = [];
+  const restoreEvent = stub(prisma.courierEvent, "create", async ({ data }: { data: { type: string } }) => {
+    events.push(data.type);
+    return data;
+  });
+  const { automationAlerts } = await import("../services/courierAutomation.service.js");
+  const restoreAlert = stub(automationAlerts, "send", async () => {});
+  // The apply step itself is covered by courierStatusSync tests; here it only has to be reached.
+  const restoreTx = stub(prisma, "$transaction", async () => ({ outcome: "unresolved_shipment" }));
+  const req = fakeReq({ headers: { authorization: `Bearer ${REAL_SECRET}` }, body: { tracking_reference: "TCG123456", status: "collected" } });
+  const res = fakeRes();
+  try {
+    await courierGuyTrackingWebhookHandler(req, res as Response, mock.fn());
+    assert.equal(res.statusCode, 200);
+    assert.equal(row.trackingSyncObserveOnly, false);
+    assert.ok(events.includes("TRACKING_RELEASED"));
+    // Logged once, as applied (not observed).
+    assert.equal(receiptRows.length, 1);
+    assert.equal(receiptRows[0]!.observeOnly, false);
+  } finally {
+    restore();
+    restoreSettings();
+    restoreUpdateMany();
+    restoreFindMany();
+    restoreParts();
+    restoreOrder();
+    restoreEvent();
+    restoreAlert();
+    restoreTx();
+  }
+});
+
+test("206.15 an unrecognised status keeps tracking observe only; the message is only logged", async () => {
+  const restore = withSyncEnabled(true);
+  const restoreSettings = stub(prisma.courierSettings, "findUnique", async () => ({ id: "default", trackingSyncObserveOnly: true, autoPilotAuthorisedAt: new Date(), trackingEmailsEnabled: true, staffMayApproveDispatch: false, lockerParcelsPerShipment: 1, serviceParcelLimits: null, updatedAt: new Date() }));
+  const updateMany = mock.fn(async () => ({ count: 1 }));
+  const restoreUpdateMany = stub(prisma.courierSettings, "updateMany", updateMany);
+  const restoreFindMany = stub(prisma.shipping, "findMany", async () => [{ id: "ship-1", status: "READY", order: { id: "o1", orderNumber: "SG-2026-AAAA", status: "PROCESSING", deliveryMethod: "COURIER_DOOR", items: [] } }]);
+  const restoreParts = stub(prisma.courierShipmentPart, "findMany", async () => []);
+  const restoreOrder = stub(prisma.order, "findUnique", async () => ({ id: "o1", shipping: { courierShipmentId: "777" }, courierShipmentParts: [] }));
+  const restoreEvent = stub(prisma.courierEvent, "create", async ({ data }: { data: unknown }) => data);
+  const { automationAlerts } = await import("../services/courierAutomation.service.js");
+  const alerts = mock.fn(async () => {});
+  const restoreAlert = stub(automationAlerts, "send", alerts);
+  const forbidden = mock.fn(async () => {
+    throw new Error("must not apply");
+  });
+  const restoreTx = stub(prisma, "$transaction", forbidden);
+  const req = fakeReq({ headers: { authorization: `Bearer ${REAL_SECRET}` }, body: { tracking_reference: "TCG123456", status: "parcel-scanned-somewhere" } });
+  const res = fakeRes();
+  try {
+    await courierGuyTrackingWebhookHandler(req, res as Response, mock.fn());
+    assert.equal(res.statusCode, 200);
+    assert.equal(updateMany.mock.callCount(), 0);
+    assert.equal(forbidden.mock.callCount(), 0);
+    assert.equal(alerts.mock.callCount(), 1);
+    assert.equal(receiptRows[0]!.outcome, "OBSERVED");
+  } finally {
+    restore();
+    restoreSettings();
+    restoreUpdateMany();
+    restoreFindMany();
+    restoreParts();
+    restoreOrder();
+    restoreEvent();
+    restoreAlert();
+    restoreTx();
+  }
+});

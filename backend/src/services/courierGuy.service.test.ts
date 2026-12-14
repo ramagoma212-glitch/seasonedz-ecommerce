@@ -33,7 +33,9 @@ import {
   parseWaybillResponse,
   searchCourierLockers,
   type BookabilityState,
+  sweepWaitingOrders,
 } from "./courierGuy.service.js";
+import { PAUSED_HOLD, PILOT_WAIT_HOLD, automationAlerts } from "./courierAutomation.service.js";
 
 const restores: (() => void)[] = [];
 afterEach(() => {
@@ -400,8 +402,10 @@ test("successful booking records approval, booking, cost and queues the dispatch
   assert.ok(shipmentBody.delivery_address);
   assert.deepEqual(
     db.events.map((e) => e.type),
-    ["BOOKING_APPROVED", "BOOKED", "CUSTOMER_EMAIL_QUEUED"].filter((t) => t !== "CUSTOMER_EMAIL_QUEUED" || db.events.some((e) => e.type === t))
+    ["BOOKING_APPROVED", "BOOKED", "COLLECTION_ARRANGED", "CUSTOMER_EMAIL_QUEUED"].filter((t) => t !== "CUSTOMER_EMAIL_QUEUED" || db.events.some((e) => e.type === t))
   );
+  // Milestone 206.15: the booking itself arranges collection from the dispatch address.
+  assert.match(db.events.find((e) => e.type === "COLLECTION_ARRANGED")!.message, /Collection by Courier Guy from the dispatch address/);
   const dedupeKeys = db.notifications.mock.calls.map((call: { arguments: { data: { dedupeKey: string } }[] }) => call.arguments[0]!.data.dedupeKey);
   assert.deepEqual(dedupeKeys, ["SHIPMENT_DISPATCHED:SG-2026-TEST"]);
   const claimWhere = db.claim.mock.calls[0].arguments[0].where;
@@ -629,6 +633,131 @@ test("206.13 collection and unpaid orders are never booked and never flagged", a
     assert.equal(db.shippingUpdates.length, 0);
     while (restores.length) restores.pop()!();
   }
+});
+
+// --- Milestone 206.15: the automatic production pilot -------------------------------
+
+const PILOT = { bookingCostLimit: new Prisma.Decimal(200), dailyCourierSpendLimit: new Prisma.Decimal(2000), autoPilotAuthorisedAt: new Date("2026-12-15T08:00:00Z") };
+
+// The settings row as the service changes it (pilot claim, pause), and the
+// administrator emails it would send.
+function pilotSettings(initial: Record<string, unknown>) {
+  const row: Record<string, unknown> = { id: "default", trackingEmailsEnabled: true, staffMayApproveDispatch: false, updatedAt: new Date(), autoPilotOrderId: null, autoBookingPausedAt: null, autoBookingReleasedAt: null, ...initial };
+  stub(prisma.courierSettings, "findUnique", async () => ({ ...row }));
+  const updates = stub(prisma.courierSettings, "updateMany", async ({ where, data }: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+    for (const [key, value] of Object.entries(where)) {
+      if (key === "id") continue;
+      if (value && typeof value === "object" && "not" in (value as object)) {
+        if (row[key] === null || row[key] === undefined) return { count: 0 };
+        continue;
+      }
+      if (row[key] !== value) return { count: 0 };
+    }
+    Object.assign(row, data);
+    return { count: 1 };
+  });
+  const alerts: string[] = [];
+  stub(automationAlerts, "send", async (headline: string) => {
+    alerts.push(headline);
+  });
+  return { row, updates, alerts };
+}
+
+test("206.15 the first eligible paid order claims the pilot and books itself without a person", async () => {
+  enableCourier({ autoBookingEnabled: true, autoBookingServiceCodes: ["LPF", "ECO"] });
+  const db = fakeDb();
+  const settings = pilotSettings(PILOT);
+  const calls = fakeFetch({ "/rates": { json: RATES }, "/shipments": { json: { id: 3, short_tracking_reference: "A3", rate: 95 } } });
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "BOOKED");
+  assert.equal(settings.row.autoPilotOrderId, "order-1");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 1);
+  const types = db.events.map((e) => e.type);
+  assert.ok(types.indexOf("AUTO_PILOT_STARTED") < types.indexOf("BOOKED"));
+  assert.ok(types.includes("COLLECTION_ARRANGED"));
+  // Not released yet: that waits for the verified waybill.
+  assert.equal(settings.row.autoBookingReleasedAt, null);
+  assert.deepEqual(settings.alerts, ["The first automatic courier booking has started"]);
+});
+
+test("206.15 while the pilot runs, other packed orders wait (held, no quote, no booking)", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb();
+  pilotSettings({ ...PILOT, autoPilotOrderId: "order-pilot" });
+  const calls = fakeFetch({});
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "HELD");
+  assert.equal(calls.length, 0);
+  assert.ok(String(db.shippingUpdates.at(-1)?.autoBookingHeldReason).startsWith(PILOT_WAIT_HOLD));
+});
+
+test("206.15 paused: packed orders are held with the reason and nothing is quoted or booked", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb();
+  pilotSettings({ ...PILOT, autoBookingReleasedAt: new Date(), autoBookingPausedAt: new Date(), autoBookingPausedReason: "Paused by an administrator." });
+  const calls = fakeFetch({});
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "HELD");
+  assert.equal(calls.length, 0);
+  assert.ok(String(db.shippingUpdates.at(-1)?.autoBookingHeldReason).startsWith(PAUSED_HOLD));
+});
+
+test("206.15 without the owner's authorisation (and not released) automatic booking does nothing", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb();
+  pilotSettings({ ...PILOT, autoPilotAuthorisedAt: null });
+  const calls = fakeFetch({});
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "NONE");
+  assert.equal(calls.length, 0);
+  assert.equal(db.events.length, 0);
+});
+
+test("206.15 a pilot refused by Courier Guy pauses automatic booking and emails the admin", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  const db = fakeDb();
+  const settings = pilotSettings(PILOT);
+  fakeFetch({ "/rates": { json: RATES }, "/shipments": { status: 400, json: { message: "Invalid delivery address" } } });
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "HELD");
+  assert.ok(settings.row.autoBookingPausedAt instanceof Date);
+  assert.match(String(settings.row.autoBookingPausedReason), /first automatic booking .* was refused/);
+  assert.ok(db.events.some((e) => e.type === "AUTO_BOOKING_PAUSED"));
+  assert.ok(settings.alerts.includes("Automatic courier booking was paused"));
+});
+
+test("206.15 an automatic booking with an unknown outcome pauses even after the release", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  fakeDb();
+  const settings = pilotSettings({ ...PILOT, autoBookingReleasedAt: new Date() });
+  fakeFetch({ "/rates": { json: RATES }, "/shipments": { throws: true } });
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "HELD");
+  assert.ok(settings.row.autoBookingPausedAt instanceof Date);
+  assert.match(String(settings.row.autoBookingPausedReason), /without a clear answer/);
+});
+
+test("206.15 after the release a plain refusal only holds that order; automatic booking keeps running", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  fakeDb();
+  const settings = pilotSettings({ ...PILOT, autoBookingReleasedAt: new Date() });
+  fakeFetch({ "/rates": { json: RATES }, "/shipments": { status: 400, json: { message: "Invalid delivery address" } } });
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "HELD");
+  assert.equal(settings.row.autoBookingPausedAt, null);
+});
+
+test("206.15 a pilot blocked before reaching Courier Guy (over the per-order limit) gives the pilot back", async () => {
+  enableCourier({ autoBookingEnabled: true });
+  fakeDb();
+  const settings = pilotSettings({ ...PILOT, bookingCostLimit: new Prisma.Decimal(90) });
+  const calls = fakeFetch({ "/rates": { json: RATES } });
+  assert.equal(await autoBookAfterPacking("SG-2026-TEST"), "HELD");
+  assert.equal(calls.filter((c) => c.url.endsWith("/shipments")).length, 0);
+  assert.equal(settings.row.autoPilotOrderId, null);
+  assert.equal(settings.row.autoBookingPausedAt, null);
+});
+
+test("206.15 waiting orders are found by their self-clearing hold and tried again one at a time", async () => {
+  enableCourier({ autoBookingEnabled: false });
+  const findMany = stub(prisma.shipping, "findMany", async () => [{ order: { orderNumber: "SG-A" } }, { order: { orderNumber: "SG-B" } }]);
+  assert.deepEqual(await sweepWaitingOrders(), { checked: 2, booked: 0 });
+  const where = findMany.mock.calls[0].arguments[0].where;
+  assert.deepEqual(where.OR.map((c: { autoBookingHeldReason: { startsWith: string } }) => c.autoBookingHeldReason.startsWith), [PILOT_WAIT_HOLD, PAUSED_HOLD]);
+  assert.equal(where.courierBookedAt, null);
 });
 
 test("206.13 door orders choose the cheapest approved service; lockers keep the smallest compartment", () => {

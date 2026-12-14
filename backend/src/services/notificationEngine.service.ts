@@ -64,6 +64,9 @@ export type NotificationEventType =
   | "OUT_FOR_DELIVERY"
   | "DELIVERED"
   | "ADMIN_DELIVERY_EXCEPTION"
+  // Milestone 206.15: automatic courier fulfilment paused, released or a
+  // verification that did not pass.
+  | "ADMIN_COURIER_AUTOMATION"
   | "AFFILIATE_APPLICATION_RECEIVED"
   | "ADMIN_NEW_AFFILIATE"
   | "AFFILIATE_APPROVED"

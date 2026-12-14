@@ -96,7 +96,7 @@ export function fulfilmentStage(order) {
   if (f.packedAt && verified) return { label: "Ready for dispatch", hint: `Check the quote, then approve and book the courier.${paidNote}` };
   if (f.packedAt) return { label: "Packed, measurements not verified", hint: `Booking stays blocked until the packaging and product measurements are verified, or the measured parcel is entered below.${paidNote}` };
   if (automatic && verified) return { label: "Awaiting packing", hint: `Packaging is chosen. Pack the order and confirm.${paidNote}` };
-  if (automatic) return { label: "Awaiting packing", hint: `Standard packaging is chosen. Pack the order and confirm. The measurements are an estimate until verified.${paidNote}` };
+  if (automatic) return { label: "Awaiting packing", hint: `Standard packaging is chosen. Pack the order, weigh it and press Pack and confirm.${paidNote}` };
   if (f.packagingNeedsStaff) return { label: "Needs staff", hint: `Automatic packaging can't handle this order. Pack it and enter the measured parcel.${paidNote}` };
   return { label: "Awaiting packing", hint: `This order needs its parcel measured by hand.${paidNote}` };
 }
@@ -274,6 +274,40 @@ function renderManualForm(f, profiles, { open }) {
 
 const known = (value, unit) => (value === null || value === undefined ? "Unknown" : `${value} ${unit}`);
 
+// Milestone 206.15: when the automatic parcel is only an estimate (product or
+// flyer measurements not verified), Pack and confirm asks for the actual
+// packed weight of each flyer. Sizes come from the automatic plan and can be
+// corrected. The weights become the order's staff-confirmed parcels, so the
+// courier can then be booked (automatically when that is on).
+function renderWeighForm(f) {
+  const planned = parcelsOf(f);
+  const list = planned.length ? planned : [f.parcelEstimate || f.parcel || {}];
+  const fields = list
+    .map((p, i) => {
+      const n = i + 1;
+      const name = (field) => (n === 1 ? field : `p${n}_${field}`);
+      const input = (field, label, attrs, value, required) =>
+        `<div class="form-field"><label class="form-field__label" for="fulfilmentWeigh${n}${field}">${label}${required ? ' <span class="form-field__required" aria-hidden="true">*</span>' : ""}</label><input type="number" id="fulfilmentWeigh${n}${field}" name="${name(field)}" class="form-field__input" ${attrs} inputmode="decimal" value="${numberValue(value)}" required /></div>`;
+      return `
+        <div class="form-grid" data-fulfilment-weigh-parcel="${n}">
+          ${list.length > 1 ? `<p class="form-field form-field--full"><strong>Parcel ${n}</strong></p>` : ""}
+          ${input("weightKg", "Packed weight (kg)", 'min="0.01" max="50" step="0.001"', p.verified ? p.weightKg : null, true)}
+          ${input("lengthCm", "Length (cm)", 'min="1" max="200" step="0.1"', p.lengthCm, false)}
+          ${input("widthCm", "Width (cm)", 'min="1" max="200" step="0.1"', p.widthCm, false)}
+          ${input("heightCm", "Height (cm)", 'min="1" max="200" step="0.1"', p.heightCm, false)}
+        </div>`;
+    })
+    .join("");
+  return `
+    <form data-fulfilment-weigh-form novalidate>
+      <input type="hidden" name="parcelCount" value="${list.length}" />
+      <input type="hidden" name="packagingProfileId" value="${escapeHtml(f.packagingProfileId || "")}" />
+      <p>${list.length > 1 ? `Pack the items into ${list.length} flyers as listed and write the parcel number on each. Weigh each packed flyer and enter its weight.` : "Pack the order, weigh the packed parcel and enter its weight."} The sizes come from the automatic plan; correct them if the parcel came out different.${f.courier.autoBookingActive ? " Pack and confirm then books the courier automatically within your limits, and the waybill is ready to print." : ""}</p>
+      ${fields}
+      <button type="submit" class="btn btn--primary btn--sm">Pack and confirm</button>
+    </form>`;
+}
+
 function describeContents(p) {
   if (!p.contents || p.contents.length === 0) return `<span class="admin-fulfilment__muted">Not recorded (measured by hand)</span>`;
   return p.contents
@@ -394,16 +428,18 @@ function renderParcelStep(order, f, profiles) {
     // estimate can still be packed; booking waits for verified values.
     const estimateNote = ready
       ? ""
-      : `<p class="admin-fulfilment__warning">${escapeHtml(f.autoPackagingNote || "These measurements are an estimate.")} Booking stays blocked until every value is verified. Update <a href="/admin/courier-settings">packaging</a> or <a href="/admin/courier-products">product measurements</a> (open orders update automatically), or enter the measured parcel below.</p>`;
+      : `<p class="admin-fulfilment__warning">${escapeHtml(f.autoPackagingNote || "These measurements are an estimate.")} The actual packed weight is needed before booking: enter it below. Verified <a href="/admin/courier-settings">packaging</a> and <a href="/admin/courier-products">product measurements</a> make this one click.</p>`;
     return `
       <div class="admin-fulfilment__step">
         <h4>1. Pack the order</h4>
         ${renderParcelSummary(f)}
         ${estimateNote}
         ${
-          f.packedAt
-            ? `<p class="admin-fulfilment__done">Packed ${formatDateTime(f.packedAt)}.</p>`
-            : `<p>${parcelCount > 1 ? `Pack the items into ${parcelCount} flyers as listed, write the parcel number on each, then press Pack and confirm.` : "Pack the items in this packaging, then press Pack and confirm."} Nothing needs typing.${f.courier.autoBookingActive && ready ? " The courier is then booked automatically within your limits, and the waybill is ready to print." : ""}</p>
+          !ready
+            ? `${f.packedAt ? `<p class="admin-fulfilment__muted">Packed ${formatDateTime(f.packedAt)}. Enter the actual weight to allow booking.</p>` : ""}${renderWeighForm(f)}`
+            : f.packedAt
+              ? `<p class="admin-fulfilment__done">Packed ${formatDateTime(f.packedAt)}.</p>`
+              : `<p>${parcelCount > 1 ? `Pack the items into ${parcelCount} flyers as listed, write the parcel number on each, then press Pack and confirm.` : "Pack the items in this packaging, then press Pack and confirm."} Nothing needs typing.${f.courier.autoBookingActive ? " The courier is then booked automatically within your limits, and the waybill is ready to print." : ""}</p>
                <button type="button" class="btn btn--primary btn--sm" data-action="fulfilment-confirm-packed">Pack and confirm</button>`
         }
         ${!ready ? `<p class="admin-fulfilment__muted"><button type="button" class="btn btn--secondary btn--sm" data-action="fulfilment-recalculate">Choose packaging again</button></p>` : ""}
@@ -675,13 +711,19 @@ function renderCollectionPanel(order, f) {
 }
 
 // Milestone 206.13: automatic booking left this packed order for a person.
+// Milestone 206.15: these holds clear themselves (the order books itself once
+// the pilot is verified or automatic booking is resumed).
+const WAITING_HOLDS = ["Waiting for the first automatic booking to be verified", "Automatic booking is paused"];
+
 function renderAutoHeld(order, f) {
   if (!f.autoBookingHeldReason || isBooked(order)) return "";
+  const waiting = WAITING_HOLDS.some((prefix) => f.autoBookingHeldReason.startsWith(prefix));
+  const when = f.autoBookingHeldAt ? ` (held ${formatDateTime(f.autoBookingHeldAt)})` : "";
   return `
-    <div class="admin-fulfilment__step admin-fulfilment__step--alert" data-fulfilment-auto-held>
-      <h4>Needs a person</h4>
+    <div class="admin-fulfilment__step admin-fulfilment__step--alert" data-fulfilment-auto-held data-waiting="${waiting ? "true" : "false"}">
+      <h4>${waiting ? "Waiting to book" : "Needs a person"}</h4>
       <p>${escapeHtml(f.autoBookingHeldReason)}</p>
-      <p class="admin-fulfilment__muted">Approve the booking below, or fix the cause and press Pack and confirm again${f.autoBookingHeldAt ? ` (held ${formatDateTime(f.autoBookingHeldAt)})` : ""}.</p>
+      <p class="admin-fulfilment__muted">${waiting ? `Nothing to do: it books itself, or approve it below now${when}.` : `Approve the booking below, or fix the cause and press Pack and confirm again${when}.`}</p>
     </div>`;
 }
 
