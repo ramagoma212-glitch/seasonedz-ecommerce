@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { payfastConfig } from "../config/payfast.js";
 import {
+  fetchPayfastHistory,
   lookupPaymentByReference,
   parsePayfastHistory,
   payfastApiSignature,
@@ -69,34 +70,88 @@ async function withPayfastConfig<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
-test("verification: signed request with the documented headers; verified only with readable references", async () => {
+// The real layout, as PayFast returned it for its public SDK test merchant.
+const CSV_HEADER = 'Date,Type,Sign,Party,Name,Description,Currency,"Funding Type",Gross,Fee,Net,Balance,"M Payment ID","PF Payment ID","custom str1"';
+const csvRow = (m: string, pf: string, gross = "100.00") => `"2026-09-10 12:00:00",FUNDS_RECEIVED,CREDIT,"Buyer","Order",,ZAR,CC,${gross},-3.00,97.00,,${m},${pf},`;
+
+test("the real PayFast CSV layout is recognised", () => {
+  const parsed = parsePayfastHistory(`${CSV_HEADER}\n${csvRow("SG-2026-WS9S", "2550001")}\n"2026-12-05 13:39:27",FUNDS_RECEIVED,CREDIT,"Test User 01","Test adhoc",,ZAR,CC,5.00,-2.52,2.48,,,3605867,`);
+  assert.equal(parsed.recognised, true);
+  assert.deepEqual(parsed.rows[0], { mPaymentId: "SG-2026-WS9S", pfPaymentId: "2550001", amountGross: "100.00", status: "FUNDS_RECEIVED" });
+  assert.deepEqual(parsed.rows[1], { mPaymentId: null, pfPaymentId: "3605867", amountGross: "5.00", status: "FUNDS_RECEIVED" });
+});
+
+type Seen = { url: string; headers: Record<string, string> };
+function fakePayfast(pages: Array<{ status: number; body?: string }>, seen: Seen[] = []): FetchLike {
+  let i = 0;
+  return async (url, init) => {
+    seen.push({ url, headers: init.headers });
+    const page = pages[Math.min(i++, pages.length - 1)]!;
+    return { status: page.status, text: async () => page.body ?? "" };
+  };
+}
+
+const evidence = [
+  { orderNumber: "SG-2026-WS9S", reference: "SG-2026-WS9S", expected: "paid" as const, pfPaymentId: "2550001", at: new Date("2026-09-10T10:00:00Z") },
+  { orderNumber: "SG-2026-8Q37", reference: "SG-2026-8Q37", expected: "not_paid" as const, pfPaymentId: null, at: new Date("2026-09-10T09:00:00Z") },
+];
+const now = new Date("2026-12-14T12:00:00Z");
+
+test("verification passes only when PayFast agrees with every known paid and unpaid payment", async () => {
   await withPayfastConfig(async () => {
-    let seen: { url: string; headers: Record<string, string> } | null = null;
-    const ok: FetchLike = async (url, init) => {
-      seen = { url, headers: init.headers };
-      return { status: 200, text: async () => JSON.stringify([{ m_payment_id: "SZ-1-A1", pf_payment_id: "1" }]) };
-    };
-    const result = await verifyPayfastLookup(60, ok);
-    assert.equal(result.verified, true);
-    assert.deepEqual(result.columns, ["m_payment_id", "pf_payment_id"]);
-    assert.ok(seen);
-    const s = seen as { url: string; headers: Record<string, string> };
-    assert.match(s.url, /^https:\/\/api\.payfast\.co\.za\/transactions\/history\?from=\d{4}-\d{2}-\d{2}&to=\d{4}-\d{2}-\d{2}&offset=0&limit=1000&testing=true$/);
-    assert.equal(s.headers["merchant-id"], "10000100");
-    assert.equal(s.headers.version, "v1");
-    assert.match(s.headers.signature ?? "", /^[a-f0-9]{32}$/);
+    const seen: Seen[] = [];
+    const result = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 200, body: `${CSV_HEADER}\n${csvRow("SG-2026-WS9S", "2550001")}` }], seen), evidence, now });
+    assert.equal(result.verified, true, result.message);
+    assert.deepEqual(result.checks.map((c) => [c.orderNumber, c.outcome, c.passed]), [["SG-2026-WS9S", "found", true], ["SG-2026-8Q37", "not_found", true]]);
+    assert.match(seen[0]!.url, /^https:\/\/api\.payfast\.co\.za\/transactions\/history\?from=2026-09-09&to=2026-12-15&offset=0&limit=1000&testing=true$/);
+    assert.equal(seen[0]!.headers["merchant-id"], "10000100");
+    assert.equal(seen[0]!.headers.version, "v1");
+    assert.match(seen[0]!.headers.signature ?? "", /^[a-f0-9]{32}$/);
     assert.equal(JSON.stringify(result).includes("unit-test-passphrase"), false);
 
-    const denied: FetchLike = async () => ({ status: 401, text: async () => "Unauthorized" });
-    assert.deepEqual(await verifyPayfastLookup(60, denied), { verified: false, message: "PayFast answered with HTTP 401.", columns: [], rowCount: 0 });
+    const unpaidFound = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 200, body: `${CSV_HEADER}\n${csvRow("SG-2026-WS9S", "2550001")}\n${csvRow("SG-2026-8Q37", "2550002")}` }]), evidence, now });
+    assert.equal(unpaidFound.verified, false);
+    assert.match(unpaidFound.message, /SG-2026-8Q37 \(expected not paid, PayFast: found\)/);
 
-    const empty: FetchLike = async () => ({ status: 200, text: async () => "m_payment_id,amount\n" });
-    const emptyResult = await verifyPayfastLookup(60, empty);
-    assert.equal(emptyResult.verified, false);
+    const wrongId = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 200, body: `${CSV_HEADER}\n${csvRow("SG-2026-WS9S", "999")}` }]), evidence, now });
+    assert.equal(wrongId.verified, false);
+    assert.equal(wrongId.checks[0]!.outcome, "found_with_different_payment_id");
+
+    const empty = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 204 }]), evidence, now });
+    assert.equal(empty.verified, false, "an empty history cannot confirm a known payment");
+
+    const denied = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 401, body: "Unauthorized" }]), evidence, now });
+    assert.deepEqual([denied.verified, denied.message], [false, "PayFast answered with HTTP 401."]);
+
+    const noPaid = await verifyPayfastLookup({ fetchImpl: fakePayfast([{ status: 204 }]), evidence: [evidence[1]!], now });
+    assert.equal(noPaid.verified, false);
 
     const throws: FetchLike = async () => {
       throw new Error("network down");
     };
-    assert.equal((await verifyPayfastLookup(60, throws)).message, "Could not reach PayFast.");
+    assert.equal((await verifyPayfastLookup({ fetchImpl: throws, evidence, now })).message, "Could not reach PayFast.");
+  });
+});
+
+test("history is read page by page, and an unreadable remainder is a failure, not a partial answer", async () => {
+  await withPayfastConfig(async () => {
+    const full = `${CSV_HEADER}\n${Array.from({ length: 1000 }, (_, i) => csvRow(`SG-X-${i}`, String(i))).join("\n")}`;
+    const seen: Seen[] = [];
+    const twoPages = await fetchPayfastHistory(new Date("2026-09-01"), new Date("2026-12-15"), fakePayfast([{ status: 200, body: full }, { status: 200, body: `${CSV_HEADER}\n${csvRow("SG-LAST", "7")}` }], seen));
+    assert.equal(twoPages.ok, true);
+    assert.equal(twoPages.ok && twoPages.parsed.rows.length, 1001);
+    assert.match(seen[1]!.url, /offset=1000&limit=1000/);
+
+    const endsEmpty = await fetchPayfastHistory(new Date("2026-09-01"), new Date("2026-12-15"), fakePayfast([{ status: 200, body: full }, { status: 204 }]));
+    assert.equal(endsEmpty.ok && endsEmpty.parsed.rows.length, 1000);
+
+    const failsLater = await fetchPayfastHistory(new Date("2026-09-01"), new Date("2026-12-15"), fakePayfast([{ status: 200, body: full }, { status: 500 }]));
+    assert.equal(failsLater.ok, false);
+
+    const tooMuch = await fetchPayfastHistory(new Date("2026-09-01"), new Date("2026-12-15"), fakePayfast([{ status: 200, body: full }]));
+    assert.equal(tooMuch.ok, false);
+
+    const none = await fetchPayfastHistory(new Date("2026-09-01"), new Date("2026-12-15"), fakePayfast([{ status: 204 }]));
+    assert.deepEqual(none, { ok: true, parsed: { recognised: true, columns: [], rows: [] } });
   });
 });

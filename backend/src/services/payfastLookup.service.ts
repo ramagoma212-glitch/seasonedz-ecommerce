@@ -6,22 +6,22 @@
 // itself; a payment found here without an ITN becomes a payment exception
 // for a person to review.
 //
-// What is and is not verified (see the Milestone 207 readiness report):
-// the request format follows PayFast's official PHP SDK
-// (github.com/Payfast/payfast-php-sdk): base https://api.payfast.co.za,
-// headers merchant-id / version (v1) / timestamp / signature, where the
-// signature is the MD5 of every header and query value plus the
-// passphrase, sorted by key and PHP-urlencoded. The public sandbox
-// merchant was refused (401) during development, so the exact response
-// layout of transactions/history could not be observed. This module
-// therefore parses tolerantly (JSON or CSV, any column whose name looks
-// like m_payment_id / pf_payment_id), and stays unused until an admin runs
-// the verification check against the real account and it succeeds.
+// How it was verified: the request format follows PayFast's official PHP
+// SDK (github.com/Payfast/payfast-php-sdk, lib/Request.php and Auth.php):
+// base https://api.payfast.co.za, headers merchant-id / version (v1) /
+// timestamp / signature, where the signature is the MD5 of every header
+// and query value plus the passphrase, sorted by key and PHP-urlencoded.
+// On 2026-12-14 this exact code was accepted by PayFast for the SDK's own
+// public test merchant, and the real response layout was observed (see
+// fetchPayfastHistory). It stays unused until an admin runs the
+// verification check against the real account and it passes.
 //
 // Never logs credentials, the signature, or any transaction row.
 import { createHash } from "node:crypto";
 import { payfastConfig } from "../config/payfast.js";
 import { payfastUrlEncode } from "../utils/payfastSignature.js";
+import { PaymentAttemptStatus, PaymentMethod, PaymentStatus } from "@prisma/client";
+import { prisma } from "../config/prisma.js";
 import { isProductionRuntime } from "../config/runtime.js";
 
 const API_BASE = "https://api.payfast.co.za";
@@ -167,12 +167,20 @@ function formatDate(date: Date): string {
 
 export type FetchLike = (url: string, init: { method: string; headers: Record<string, string>; signal: AbortSignal }) => Promise<{ status: number; text: () => Promise<string> }>;
 
-// The single network call. `fetchImpl` is injectable for the tests.
-export async function fetchPayfastHistory(from: Date, to: Date, fetchImpl: FetchLike = fetch as unknown as FetchLike): Promise<{ ok: true; parsed: ParsedHistory } | { ok: false; reason: string }> {
-  if (!payfastConfig.enabled || !payfastConfig.merchantId) return { ok: false, reason: "PayFast is not configured on this server." };
+// Observed against PayFast's public SDK test merchant (2026-12-14): the
+// history comes back as CSV (Date, Type, ..., Gross, Fee, Net, Balance,
+// "M Payment ID", "PF Payment ID", ...), one row per ledger entry, so only
+// money actually received appears (Type FUNDS_RECEIVED); failed or
+// cancelled payments never do. An empty range is HTTP 204, `to` is
+// inclusive and may be in the future, and offset/limit page the result.
+const PAGE_LIMIT = 1000;
+const MAX_PAGES = 10;
 
-  const query: Record<string, string> = { from: formatDate(from), to: formatDate(to), offset: "0", limit: "1000" };
-  const headers: Record<string, string> = { "merchant-id": payfastConfig.merchantId, version: API_VERSION, timestamp: payfastApiTimestamp() };
+type PageResult = { ok: true; status: number; text: string } | { ok: false; reason: string };
+
+async function fetchHistoryPage(from: Date, to: Date, offset: number, fetchImpl: FetchLike): Promise<PageResult> {
+  const query: Record<string, string> = { from: formatDate(from), to: formatDate(to), offset: String(offset), limit: String(PAGE_LIMIT) };
+  const headers: Record<string, string> = { "merchant-id": payfastConfig.merchantId ?? "", version: API_VERSION, timestamp: payfastApiTimestamp() };
   const signature = payfastApiSignature({ ...headers, ...query }, payfastConfig.passphrase);
   const sandbox = payfastConfig.mode === "sandbox" ? "&testing=true" : "";
   const url = `${API_BASE}/transactions/history?${new URLSearchParams(query).toString()}${sandbox}`;
@@ -180,10 +188,10 @@ export async function fetchPayfastHistory(from: Date, to: Date, fetchImpl: Fetch
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetchImpl(url, { method: "GET", headers: { ...headers, signature, accept: "application/json" }, signal: controller.signal });
+    const response = await fetchImpl(url, { method: "GET", headers: { ...headers, signature }, signal: controller.signal });
+    if (response.status === 204) return { ok: true, status: 204, text: "" };
     if (response.status !== 200) return { ok: false, reason: `PayFast answered with HTTP ${response.status}.` };
-    const parsed = parsePayfastHistory(await response.text());
-    return { ok: true, parsed };
+    return { ok: true, status: 200, text: await response.text() };
   } catch (error) {
     return { ok: false, reason: error instanceof Error && error.name === "AbortError" ? "PayFast did not answer in time." : "Could not reach PayFast." };
   } finally {
@@ -191,9 +199,32 @@ export async function fetchPayfastHistory(from: Date, to: Date, fetchImpl: Fetch
   }
 }
 
+// Reads the whole history for a date range, page by page. A range PayFast
+// reports as empty (HTTP 204) is a recognised, empty history. Anything that
+// cannot be read completely is a failure, never a partial answer.
+export async function fetchPayfastHistory(from: Date, to: Date, fetchImpl: FetchLike = fetch as unknown as FetchLike): Promise<{ ok: true; parsed: ParsedHistory } | { ok: false; reason: string }> {
+  if (!payfastConfig.enabled || !payfastConfig.merchantId) return { ok: false, reason: "PayFast is not configured on this server." };
+
+  let columns: string[] = [];
+  const rows: PayfastHistoryRow[] = [];
+  for (let page = 0; page < MAX_PAGES; page += 1) {
+    const result = await fetchHistoryPage(from, to, page * PAGE_LIMIT, fetchImpl);
+    if (!result.ok) return result;
+    if (result.status === 204) return { ok: true, parsed: { recognised: true, columns, rows } };
+    const parsed = parsePayfastHistory(result.text);
+    if (!parsed.recognised) return { ok: true, parsed: { recognised: false, columns: parsed.columns, rows: [] } };
+    if (columns.length === 0) columns = parsed.columns;
+    rows.push(...parsed.rows);
+    if (parsed.rows.length < PAGE_LIMIT) return { ok: true, parsed: { recognised: true, columns, rows } };
+  }
+  return { ok: false, reason: "PayFast returned more history than this check reads, so it could not be read completely." };
+}
+
 // Looks for one payment reference in the account's history. "not_found"
-// is returned only when the history was fetched AND recognised; any doubt
-// is "unavailable", which callers must treat as still uncertain.
+// is returned only when the whole history for the period was read and
+// recognised; any doubt is "unavailable", which callers must treat as
+// still uncertain. The period runs to tomorrow, because PayFast dates are
+// South African time.
 export async function lookupPaymentByReference(reference: string, initiatedAt: Date, fetchImpl?: FetchLike): Promise<PayfastLookupOutcome> {
   if (!isProductionRuntime()) return { kind: "unavailable", reason: "PayFast lookups only run on the production server." };
   const from = new Date(initiatedAt.getTime() - 24 * 60 * 60 * 1000);
@@ -206,30 +237,128 @@ export async function lookupPaymentByReference(reference: string, initiatedAt: D
   return { kind: "found", pfPaymentId: match.pfPaymentId, amountGross: match.amountGross, status: match.status };
 }
 
+// --- Verification against the store's own known payments -------------------
+
+export interface LookupEvidence {
+  orderNumber: string;
+  // The m_payment_id PayFast received for this payment.
+  reference: string;
+  expected: "paid" | "not_paid";
+  // For a paid one: PayFast's own payment id as recorded from its ITN.
+  pfPaymentId: string | null;
+  at: Date;
+}
+
+export interface LookupCheck {
+  orderNumber: string;
+  reference: string;
+  expected: "paid" | "not_paid";
+  outcome: "found" | "not_found" | "found_with_different_payment_id";
+  passed: boolean;
+}
+
 export interface LookupVerificationResult {
   verified: boolean;
   message: string;
   // Column names only (never row data), so staff can see what PayFast sent.
   columns: string[];
   rowCount: number;
+  checks: LookupCheck[];
 }
 
-// The Admin "verify PayFast lookup" check. Read-only against PayFast.
-// Verified only when the history call succeeds and at least one recent
-// transaction row is recognised, which proves both the signing and the
-// response layout against the real account.
-export async function verifyPayfastLookup(days = 60, fetchImpl?: FetchLike): Promise<LookupVerificationResult> {
-  const to = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  const from = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
-  const result = await fetchPayfastHistory(from, to, fetchImpl);
-  if (!result.ok) return { verified: false, message: result.reason, columns: [], rowCount: 0 };
+const EVIDENCE_PER_KIND = 5;
+const NOT_PAID_MIN_AGE_MS = 24 * 60 * 60 * 1000;
+
+// Payments this store already knows the answer to, from PayFast's own
+// notifications: confirmed paid ones, and ones sent to PayFast that never
+// paid (older than a day). The check passes only if PayFast's history
+// agrees with every one of them.
+export async function loadLookupEvidence(now: Date = new Date()): Promise<LookupEvidence[]> {
+  const evidence: LookupEvidence[] = [];
+  const paidLegacy = await prisma.order.findMany({
+    where: { paymentMethod: PaymentMethod.PAYFAST, paymentStatus: PaymentStatus.PAID, checkoutState: null, payment: { providerReference: { not: null } } },
+    select: { orderNumber: true, createdAt: true, payment: { select: { providerReference: true } } },
+    orderBy: { createdAt: "desc" },
+    take: EVIDENCE_PER_KIND,
+  });
+  for (const order of paidLegacy) {
+    const pf = order.payment?.providerReference ?? null;
+    evidence.push({ orderNumber: order.orderNumber, reference: order.orderNumber, expected: "paid", pfPaymentId: pf && /^\d+$/.test(pf) ? pf : null, at: order.createdAt });
+  }
+  const paidAttempts = await prisma.paymentAttempt.findMany({
+    where: { status: PaymentAttemptStatus.COMPLETE, resolvedBy: "PAYFAST_ITN" },
+    select: { reference: true, pfPaymentId: true, initiatedAt: true, order: { select: { orderNumber: true } } },
+    orderBy: { initiatedAt: "desc" },
+    take: EVIDENCE_PER_KIND,
+  });
+  for (const attempt of paidAttempts) {
+    evidence.push({ orderNumber: attempt.order.orderNumber, reference: attempt.reference, expected: "paid", pfPaymentId: attempt.pfPaymentId, at: attempt.initiatedAt });
+  }
+
+  const cutoff = new Date(now.getTime() - NOT_PAID_MIN_AGE_MS);
+  const unpaidLegacy = await prisma.order.findMany({
+    where: { paymentMethod: PaymentMethod.PAYFAST, paymentStatus: { not: PaymentStatus.PAID }, checkoutState: null, createdAt: { lt: cutoff } },
+    select: { orderNumber: true, createdAt: true, payment: { select: { providerReference: true } } },
+    orderBy: { createdAt: "desc" },
+    take: 20,
+  });
+  // Only orders that actually reached PayFast (initiation stores the order
+  // number as the provider reference) say anything about the lookup.
+  for (const order of unpaidLegacy.filter((o) => o.payment?.providerReference === o.orderNumber).slice(0, EVIDENCE_PER_KIND)) {
+    evidence.push({ orderNumber: order.orderNumber, reference: order.orderNumber, expected: "not_paid", pfPaymentId: null, at: order.createdAt });
+  }
+  const unpaidAttempts = await prisma.paymentAttempt.findMany({
+    where: { status: { in: [PaymentAttemptStatus.FAILED, PaymentAttemptStatus.CANCELLED] }, resolvedBy: "PAYFAST_ITN", initiatedAt: { lt: cutoff } },
+    select: { reference: true, initiatedAt: true, order: { select: { orderNumber: true } } },
+    orderBy: { initiatedAt: "desc" },
+    take: EVIDENCE_PER_KIND,
+  });
+  for (const attempt of unpaidAttempts) {
+    evidence.push({ orderNumber: attempt.order.orderNumber, reference: attempt.reference, expected: "not_paid", pfPaymentId: null, at: attempt.initiatedAt });
+  }
+  return evidence;
+}
+
+// The Admin "check PayFast lookup" action. Read-only against PayFast.
+// Verified only when PayFast's history, read completely, finds every
+// payment the store knows was paid (with the same PayFast payment id) and
+// none of the ones it knows were not. That proves the signing, the
+// response layout and that the lookup tells paid and unpaid apart, on the
+// real account.
+export async function verifyPayfastLookup(options: { fetchImpl?: FetchLike; evidence?: LookupEvidence[]; now?: Date } = {}): Promise<LookupVerificationResult> {
+  const now = options.now ?? new Date();
+  const evidence = options.evidence ?? (await loadLookupEvidence(now));
+  const paidCount = evidence.filter((e) => e.expected === "paid").length;
+  if (paidCount === 0) {
+    return { verified: false, message: "There is no PayFast payment confirmed by PayFast's own notification to check the lookup against yet.", columns: [], rowCount: 0, checks: [] };
+  }
+  const earliest = Math.min(...evidence.map((e) => e.at.getTime()));
+  const from = new Date(earliest - 24 * 60 * 60 * 1000);
+  const to = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const result = await fetchPayfastHistory(from, to, options.fetchImpl);
+  if (!result.ok) return { verified: false, message: result.reason, columns: [], rowCount: 0, checks: [] };
   const { parsed } = result;
   if (!parsed.recognised) {
-    return { verified: false, message: "PayFast answered, but no payment reference column was found in the response.", columns: parsed.columns.slice(0, 40), rowCount: 0 };
+    return { verified: false, message: "PayFast answered, but no payment reference column was found in the response.", columns: parsed.columns.slice(0, 40), rowCount: 0, checks: [] };
   }
-  const withReference = parsed.rows.filter((row) => row.mPaymentId).length;
-  if (withReference === 0) {
-    return { verified: false, message: `PayFast answered, but there were no transactions with a payment reference in the last ${days} days to confirm the layout. Try again after the next real payment.`, columns: parsed.columns.slice(0, 40), rowCount: parsed.rows.length };
+
+  const checks: LookupCheck[] = evidence.map((e) => {
+    const row = parsed.rows.find((r) => r.mPaymentId === e.reference);
+    let outcome: LookupCheck["outcome"] = row ? "found" : "not_found";
+    if (row && e.pfPaymentId && row.pfPaymentId && row.pfPaymentId !== e.pfPaymentId) outcome = "found_with_different_payment_id";
+    const passed = e.expected === "paid" ? outcome === "found" : outcome === "not_found";
+    return { orderNumber: e.orderNumber, reference: e.reference, expected: e.expected, outcome, passed };
+  });
+  const failed = checks.filter((c) => !c.passed);
+  const notPaidCount = checks.length - paidCount;
+  const base = { columns: parsed.columns.slice(0, 40), rowCount: parsed.rows.length, checks };
+  if (failed.length > 0) {
+    const list = failed.map((c) => `${c.orderNumber} (expected ${c.expected === "paid" ? "paid" : "not paid"}, PayFast: ${c.outcome.replace(/_/g, " ")})`).join("; ");
+    return { ...base, verified: false, message: `PayFast's history does not agree with the store's records for: ${list}. Do not switch on provisional checkout; check these in the PayFast dashboard.` };
   }
-  return { verified: true, message: `PayFast lookup works: ${withReference} recent transaction(s) with a payment reference were read.`, columns: parsed.columns.slice(0, 40), rowCount: parsed.rows.length };
+  return {
+    ...base,
+    verified: true,
+    message: `PayFast lookup works: all ${paidCount} known paid payment(s) were found with matching PayFast ids, and ${notPaidCount === 0 ? "no known unpaid payment was available to check" : `none of the ${notPaidCount} known unpaid payment(s) were`}. ${parsed.rows.length} history row(s) read.`,
+  };
 }

@@ -48,7 +48,13 @@ async function runLookupCheck(button) {
   try {
     const { data } = await verifyPayfastLookup();
     const columns = data.columns?.length ? `<p><small>Columns PayFast sent: ${escapeHtml(data.columns.join(", "))}</small></p>` : "";
-    if (out) out.innerHTML = `<div class="form-banner ${data.verified ? "form-banner--success" : "form-banner--error"}">${escapeHtml(data.message)}</div>${columns}`;
+    const outcomeText = { found: "found", not_found: "not found", found_with_different_payment_id: "found, different PayFast id" };
+    const checks = data.checks?.length
+      ? `<table class="admin-table"><thead><tr><th>Order</th><th>Store record</th><th>PayFast history</th><th>Agrees</th></tr></thead><tbody>${data.checks
+          .map((c) => `<tr><td>${escapeHtml(c.orderNumber)}</td><td>${c.expected === "paid" ? "Paid" : "Not paid"}</td><td>${escapeHtml(outcomeText[c.outcome] || c.outcome)}</td><td>${c.passed ? "Yes" : "<strong>No</strong>"}</td></tr>`)
+          .join("")}</tbody></table>`
+      : "";
+    if (out) out.innerHTML = `<div class="form-banner ${data.verified ? "form-banner--success" : "form-banner--error"}">${escapeHtml(data.message)}</div>${checks}${columns}`;
     if (data.verified) {
       setPendingAdminMessage(data.message);
       rerenderCurrentRoute();
