@@ -4224,3 +4224,69 @@ model MarketingSpend {
   @@index([spendDate])
   @@index([platform])
 }
+
+// Milestone 209: ChatGPT connection (proof of concept). A revocable access
+// key with individual permissions. Only a SHA-256 hash of the key is
+// stored; the key itself is shown once, when an admin creates it.
+model AgentAccessKey {
+  id                  String    @id @default(cuid())
+  name                String
+  keyHash             String    @unique
+  keyLast4            String
+  // Permission names from services/agentAccess.service.ts (AGENT_SCOPES).
+  scopes              String[]
+  createdByAdminEmail String
+  createdAt           DateTime  @default(now())
+  expiresAt           DateTime?
+  lastUsedAt          DateTime?
+  revokedAt           DateTime?
+  revokedByAdminEmail String?
+
+  requests     AgentActionRequest[]
+  auditEntries AgentAuditLog[]
+
+  @@index([revokedAt])
+}
+
+// Milestone 209: a change ChatGPT asked for. Nothing happens until an
+// admin approves it in Seasonedz Admin (after their own login).
+model AgentActionRequest {
+  id                  String         @id @default(cuid())
+  keyId               String
+  key                 AgentAccessKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
+  // CREATE_COUPON (more types come with the full integration).
+  type                String
+  payload             Json
+  summary             String
+  // PENDING, APPROVED, REJECTED, EXPIRED or FAILED.
+  status              String         @default("PENDING")
+  result              Json?
+  failureReason       String?
+  expiresAt           DateTime
+  decidedByAdminEmail String?
+  decidedAt           DateTime?
+  createdAt           DateTime       @default(now())
+
+  @@index([status, createdAt])
+  @@index([keyId, createdAt])
+}
+
+// Milestone 209: every call made with an access key, and every admin
+// decision about keys and requests.
+model AgentAuditLog {
+  id        String          @id @default(cuid())
+  keyId     String?
+  key       AgentAccessKey? @relation(fields: [keyId], references: [id], onDelete: SetNull)
+  // "key:<name>" or the admin's email.
+  actor     String
+  action    String
+  target    String?
+  // OK, DENIED or ERROR.
+  outcome   String
+  detail    Json?
+  ipAddress String?
+  createdAt DateTime        @default(now())
+
+  @@index([createdAt])
+  @@index([keyId, createdAt])
+}

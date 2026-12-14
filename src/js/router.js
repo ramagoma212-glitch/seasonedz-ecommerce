@@ -495,6 +495,8 @@ const routeDefs = [
   { pattern: "/admin/profit", render: lazyPage(() => import("../pages/adminProfit.js"), (m) => m.renderAdminProfit), title: "Profit", noindex: true },
   // Milestone 208: business analytics (ADMIN role only).
   { pattern: "/admin/analytics", render: lazyPage(() => import("../pages/adminAnalytics.js"), (m) => m.renderAdminAnalytics), title: "Analytics", noindex: true },
+  // Milestone 209: ChatGPT connection (ADMIN role only).
+  { pattern: "/admin/chatgpt", render: lazyPage(() => import("../pages/adminChatgpt.js"), (m) => m.renderAdminChatgpt), title: "ChatGPT", noindex: true },
   { pattern: "/admin/product-costs", render: lazyPage(() => import("../pages/adminProfit.js"), (m) => m.renderAdminProductCosts), title: "Product Costs", noindex: true },
   // Milestone 206.8: owner courier checks (read-only, ADMIN only).
   { pattern: "/admin/courier-checks", render: lazyPage(() => import("../pages/adminCourierChecks.js"), (m) => m.renderAdminCourierChecks), title: "Courier Checks", noindex: true },
