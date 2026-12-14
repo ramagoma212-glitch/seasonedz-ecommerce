@@ -8,12 +8,12 @@
 //
 // The checkout token is the customer's key to their own checkout status.
 // It lives only in this browser and is sent only to the Seasonedz API.
-// The checkout form draft (name, contact, delivery and address details)
-// is kept on this device for 30 days, so a failed or cancelled payment
-// (even one PayFast returns in a new tab) and the customer's next visit
-// never mean typing everything again. Once an order is paid or placed,
-// only the contact and delivery details are kept; the coupon and notes
-// are dropped.
+// The checkout form draft (contact, delivery, address, notes, coupon) is
+// kept for the current browser session only (sessionStorage), so leaving
+// checkout, going to PayFast and coming back never means typing it again.
+// Only when the customer ticks "Remember my details" are their name,
+// contact and delivery details also kept on this device, for 30 days.
+// Unticking it forgets them.
 
 import { getStorageItem, setStorageItem, removeStorageItem } from "./storage.js";
 import { getCart, saveCart } from "./cart.js";
@@ -84,47 +84,88 @@ export function settlePaidOrderInCart(orderNumber, purchasedItems) {
   return true;
 }
 
-const DRAFT_FIELDS = ["fullName", "email", "phone", "street", "suburb", "city", "province", "postalCode", "deliveryMethod", "collectionCity", "deliveryNotes", "paymentMethod"];
-// Kept after an order is paid or placed, for the customer's next visit.
+const DRAFT_FIELDS = ["fullName", "email", "phone", "street", "suburb", "city", "province", "postalCode", "deliveryMethod", "collectionCity", "deliveryNotes", "paymentMethod", "rememberDetails"];
+// Kept after an order (this session), and on the device only if the customer asked.
 const REMEMBERED_FIELDS = ["fullName", "email", "phone", "street", "suburb", "city", "province", "postalCode", "deliveryMethod", "collectionCity"];
-const DRAFT_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const REMEMBERED_KEY = "seasonedz_remembered_details";
+const REMEMBERED_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 
-function writeDraft(draft) {
-  if (Object.keys(draft).length === 0) {
-    removeStorageItem(DRAFT_KEY);
-    return;
+function pick(data, fields) {
+  const out = {};
+  for (const field of fields) {
+    if (typeof data?.[field] === "string" && data[field].trim()) out[field] = data[field].slice(0, 500);
   }
-  setStorageItem(DRAFT_KEY, { ...draft, savedAt: new Date().toISOString() });
+  return out;
 }
 
-export function saveCheckoutDraft(data, couponCode) {
-  const draft = {};
-  for (const field of DRAFT_FIELDS) {
-    if (typeof data?.[field] === "string" && data[field].trim()) draft[field] = data[field].slice(0, 500);
-  }
-  if (couponCode) draft.couponCode = String(couponCode).slice(0, 64);
-  writeDraft(draft);
-}
-
-export function loadCheckoutDraft() {
-  const draft = getStorageItem(DRAFT_KEY, null);
-  if (!draft || typeof draft !== "object") return null;
-  const savedAt = Date.parse(draft.savedAt);
-  if (Number.isNaN(savedAt) || Date.now() - savedAt > DRAFT_MAX_AGE_MS) {
-    removeStorageItem(DRAFT_KEY);
+function readSession() {
+  try {
+    const raw = sessionStorage.getItem(DRAFT_KEY);
+    const draft = raw ? JSON.parse(raw) : null;
+    return draft && typeof draft === "object" ? draft : null;
+  } catch {
     return null;
   }
-  return draft;
 }
 
-// After a paid or placed order: keep who the customer is and where they
-// get their parcels, forget the coupon, notes and payment choice.
+function writeSession(draft) {
+  try {
+    if (Object.keys(draft).length === 0) sessionStorage.removeItem(DRAFT_KEY);
+    else sessionStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
+  } catch {
+    // Storage blocked: the customer simply fills the form in again.
+  }
+}
+
+// Every change on the checkout form, and every order, saves the draft for
+// this session. `couponCode` is the applied coupon, if any.
+export function saveCheckoutDraft(data, couponCode) {
+  const draft = pick(data, DRAFT_FIELDS);
+  if (couponCode) draft.couponCode = String(couponCode).slice(0, 64);
+  writeSession(draft);
+}
+
+// Called once an order is placed: keep the details on this device only if
+// "Remember my details" is ticked, otherwise forget any earlier copy.
+export function applyRememberChoice(data) {
+  if (data?.rememberDetails === "yes") {
+    const details = pick(data, REMEMBERED_FIELDS);
+    if (Object.keys(details).length) setStorageItem(REMEMBERED_KEY, { ...details, savedAt: new Date().toISOString() });
+  } else {
+    removeStorageItem(REMEMBERED_KEY);
+  }
+}
+
+function loadRememberedDetails() {
+  const saved = getStorageItem(REMEMBERED_KEY, null);
+  if (!saved || typeof saved !== "object") return null;
+  const savedAt = Date.parse(saved.savedAt);
+  if (Number.isNaN(savedAt) || Date.now() - savedAt > REMEMBERED_MAX_AGE_MS) {
+    removeStorageItem(REMEMBERED_KEY);
+    return null;
+  }
+  return { ...pick(saved, REMEMBERED_FIELDS), rememberDetails: "yes" };
+}
+
+// This session's draft first; details the customer asked to remember fill
+// whatever the session does not have.
+export function loadCheckoutDraft() {
+  // A short-lived earlier build kept the draft on the device without asking.
+  removeStorageItem(DRAFT_KEY);
+  const session = readSession();
+  const remembered = loadRememberedDetails();
+  if (!session && !remembered) return null;
+  return { ...(remembered || {}), ...(session || {}) };
+}
+
+// After a paid or placed order: this session keeps the contact and delivery
+// details (and the remember choice), and forgets the coupon, notes and
+// payment choice.
 export function clearCheckoutDraft() {
-  const draft = loadCheckoutDraft();
-  if (!draft) return;
-  const kept = {};
-  for (const field of REMEMBERED_FIELDS) if (draft[field]) kept[field] = draft[field];
-  writeDraft(kept);
+  const session = readSession();
+  if (!session) return;
+  const kept = pick(session, [...REMEMBERED_FIELDS, "rememberDetails"]);
+  writeSession(kept);
 }
 
 export const CHECKOUT_DRAFT_FIELDS = DRAFT_FIELDS;

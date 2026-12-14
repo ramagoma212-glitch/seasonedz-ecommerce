@@ -7,8 +7,8 @@ Status (14 December 2026): migration applied, code deployed. The owner approved 
 ## What changes for a customer
 
 - **PayFast checkout (when switched on).** Placing an order creates a *provisional* order. It holds the stock and coupon for 60 minutes (configurable from 30 to 1440). The cart is **not** cleared and no "order placed" email is sent. The order becomes a real, confirmed order only when PayFast sends a verified payment notification (ITN). Only then do the customer email, the admin new-order email, courier preparation, affiliate commission and the abandoned-cart recovery mark happen, each exactly once.
-- **Unsuccessful or cancelled payment.** The customer keeps their cart, delivery choice, locker, coupon and details (kept on their device for 30 days). "Try again" appears once the last attempt has ended: PayFast reported it FAILED or CANCELLED, the customer pressed PayFast's cancel button, or an admin confirmed it not paid. It starts a fresh checkout, so stock, prices, discounts and the locker are all checked again.
-- **Uncertain payment.** If the customer closed the PayFast page, or came back through the success link, and PayFast has not answered either way, the customer cannot pay again for that order. They see a short message: if they paid, the confirmation email follows; if not, they contact the store, which can use "Confirm not paid". A timer alone never allows a second charge.
+- **Unsuccessful payment.** The customer keeps their cart, delivery choice, locker, coupon and details for the session. "Try again" appears once the last attempt is safely reconciled: PayFast reported it FAILED or CANCELLED, an admin confirmed it not paid after checking the PayFast dashboard, or (if PayFast enables it) the transaction lookup found no payment. It starts a fresh checkout, so stock, prices, discounts and the locker are all checked again.
+- **Uncertain payment (including a return through PayFast's cancel link).** A browser redirect proves nothing, so the cart is kept and no new PayFast charge can start for that customer until the attempt is reconciled. They see a short message: if they paid, the confirmation email follows; if not, contact the store. The store opens the order (Payment attempts, or Abandoned checkouts once the hold has ended), checks the PayFast dashboard and uses **Confirm not paid**. The customer can always pay by bank transfer instead. Neither a timer nor reservation expiry ever allows a second charge.
 - **Bank transfer, cash on delivery, zero-total orders.** These are unchanged. They are never provisional.
 - **Switched off (the default).** Everything behaves exactly as before Milestone 207.
 
@@ -27,17 +27,19 @@ One page, no account needed: choose delivery, add contact details, pay. Then Pay
 - **Door delivery** still asks for street, suburb, city, province and postal code. The Courier Guy needs all five to quote and book. Browser autofill tokens (`address-line1`, `address-level3/2/1`, `postal-code`, `name`, `email`, `tel`) and phone keyboards are set.
 - **Locker** needs only the locker picked from the search; its address comes from the signed locker result.
 - **Folded away:** discount code and delivery notes.
-- **Remembered on this device for 30 days:** name, contact, delivery method and address, so a failed or cancelled payment (even one PayFast returns in a new tab) and the next visit are pre-filled. Coupon and notes are dropped once an order is paid or placed. Signed-in customers get their account details first.
+- **Kept for the session:** everything typed (including coupon and notes) is saved as the customer goes, for this browser tab only, so leaving checkout or going to PayFast and back never means typing it again.
+- **Remember my details (unticked by default):** only when ticked are name, contact, delivery method and address kept on the device, for 30 days. Unticked, any earlier copy is forgotten. Signed-in customers get their account details first.
 
 ## Payment safety rules built in
 
 - **PayFast confirms every payment.** Only a verified ITN (or an admin accepting a payment exception) can mark an order paid. The transaction history lookup is optional and switched off while PayFast refuses it.
-- **Cancel button.** PayFast sends a customer to the cancel link only when they press its cancel button, so that attempt ends (`resolvedBy CUSTOMER_CANCELLED_AT_PAYFAST`) and the customer may try again straight away. This deliberately replaces the earlier rule that a cancel return proves nothing. It is safe because a real payment can never be lost: if PayFast still confirms that attempt, the ITN confirms the order while it is open, or records a "Paid after expiry" exception if a new checkout has replaced it. A cancel return after a success return changes nothing.
+- **Browser redirects prove nothing.** A return through PayFast's success or cancel link is recorded for Admin only. (Commit 2f6c0d5 briefly let a cancel return allow a retry; provisional checkout was switched off on 14 December 2026 at 15:41 UTC before any customer used it, and the rule was restored.)
 - **10-minute reconciliation period (lookup only).** When the lookup is in use, it never asks PayFast about an attempt younger than 10 minutes.
 
 - Every PayFast attempt has its own reference, `<orderNumber>-A<n>`, sent as `m_payment_id`. An ITN carrying a bare order number (every older order, or a notification still in flight during deployment) is still accepted.
 - Closing the browser, coming back through the success link or passing the reservation time never marks a payment as failed. Only a FAILED or CANCELLED ITN, PayFast's cancel button, a PayFast lookup that finds no payment (when in use), or an admin's "Confirm not paid" can do that.
-- An attempt nobody answers keeps its stock held until 24 hours after the reservation ends, then the order is released as expired. Its attempt stays unconfirmed, so any later payment for it becomes a payment exception, never a lost payment.
+- An attempt nobody answers keeps its stock held until 24 hours after the reservation ends, then the order is released as expired. Its attempt stays unconfirmed: it still blocks a new PayFast charge by the same customer (email), and any later payment for it becomes a payment exception, never a lost payment.
+- The live backend's commit is shown by `GET https://api.seasonedzgroup.co.za/api/health` (`data.commit`, from Render's `RENDER_GIT_COMMIT`).
 - A repeated ITN for the same PayFast payment is ignored. A *different* PayFast payment for an already paid order becomes a "Separate duplicate payment" exception for the owner. Nothing is refunded automatically.
 - A payment that arrives after expiry or after an admin cancellation is recorded and held as a payment exception. It is never confirmed automatically. In Admin, "Accept payment" takes the stock again (and refuses if the stock is gone). It also honours the coupon even if it has since run out, and restores the commission. "Resolve" closes the exception without confirming the order.
 - Expiry gives stock, the coupon use, the preorder discount and the pending commission back exactly once, using conditional updates. Historical orders never get stock back automatically: an admin cancel only releases stock for provisional orders.
@@ -79,7 +81,7 @@ One page, no account needed: choose delivery, add contact details, pay. Then Pay
    - Never send PayFast (or anyone) the passphrase.
    - When PayFast confirms, run the check again.
 
-5. **Switch on provisional checkout** (Admin > Checkout). Optionally adjust the reservation minutes first. The lookup does not have to be verified. Switched on 14 December 2026 after the deploy was verified.
+5. **Switch on provisional checkout** (Admin > Checkout). Optionally adjust the reservation minutes first. The lookup does not have to be verified. Switched on 14 December 2026, off again at 15:41 UTC for the cancel-return correction, and back on once the corrected commit was confirmed live through `/api/health`.
 6. **First real order.** Watch it in Payment attempts. It should move to Confirmed when the ITN arrives, with one customer email, one admin email and courier preparation once.
 7. **Optional:** switch on the bank transfer follow-up and choose the number of days.
 

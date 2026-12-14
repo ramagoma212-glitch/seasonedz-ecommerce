@@ -214,52 +214,65 @@ test("closed tab or success return settles nothing; FAILED ITN settles the attem
   assert.ok(row.checkoutEvents.some((e) => e.type === "SUPERSEDED"));
 });
 
-test("cancel on PayFast ends the attempt: retry is allowed straight away, late payments are never lost", async () => {
-  // 1. Cancel, then a real COMPLETE ITN for that same attempt while the order is still open: confirmed.
-  const first = await provisionalOrder(5, 1);
+test("cancel return is not proof: no new charge until reconciled; expiry never unlocks it; late payments are never lost", async () => {
+  // 1. Cancel return records only. Retry and a new checkout (same email) are refused.
+  const email = `${uid("cancel")}@example.invalid`;
+  const first = await provisionalOrder(5, 2, { email });
+  const p = first.p;
   await initiatePayfastPayment(first.order.orderNumber, "checkout", first.token);
   let status = await lifecycle.getCheckoutStatus(first.order.orderNumber, first.token, "cancel");
-  assert.equal(status.canStartNewPayment, true);
-  assert.equal(status.latestAttempt?.status, "CANCELLED");
+  assert.equal(status.canStartNewPayment, false);
+  assert.equal(status.latestAttempt?.status, "INITIATED");
+  assert.equal(status.message, lifecycle.UNCONFIRMED_PAYMENT_MESSAGE);
   let row = await orderRow(first.order.orderNumber);
-  assert.equal(row.paymentAttempts[0]?.resolvedBy, "CUSTOMER_CANCELLED_AT_PAYFAST");
-  assert.equal(row.checkoutEvents.filter((e) => e.type === "CUSTOMER_CANCELLED").length, 1);
-  // Repeating the cancel return changes nothing.
-  await lifecycle.getCheckoutStatus(first.order.orderNumber, first.token, "cancel");
-  assert.equal((await orderRow(first.order.orderNumber)).checkoutEvents.filter((e) => e.type === "CUSTOMER_CANCELLED").length, 1);
-  const late = await processPayfastNotification(itn(`${first.order.orderNumber}-A1`, "100.00", "COMPLETE", uid("pf")), fakeReq);
+  assert.ok(row.paymentAttempts[0]?.cancelReturnedAt, "the cancel return is recorded for Admin");
+  assert.ok(row.checkoutEvents.some((e) => e.type === "RETURNED_CANCEL"));
+  await assert.rejects(lifecycle.releaseForNewCheckout(first.order.orderNumber, first.token), (e: unknown) => e instanceof lifecycle.CheckoutLifecycleError && e.statusCode === 409);
+  await assert.rejects(createOrder(orderInput(p.slug, 1, { email })), (e: unknown) => e instanceof OrderError && e.statusCode === 409);
+  await assert.rejects(initiatePayfastPayment(first.order.orderNumber, "checkout", first.token), (e: unknown) => e instanceof PaymentError && e.statusCode === 409);
+
+  // 2. The payment had in fact gone through: the ITN still confirms the order. No second charge was possible.
+  const late = await processPayfastNotification(itn(`${first.order.orderNumber}-A1`, "200.00", "COMPLETE", uid("pf")), fakeReq);
   assert.equal(late.message, "Payment verified and marked as PAID.");
   row = await orderRow(first.order.orderNumber);
   assert.equal(row.checkoutState, CheckoutState.CONFIRMED);
-  assert.equal(row.paymentAttempts[0]?.status, PaymentAttemptStatus.COMPLETE);
+  assert.equal(await prisma.paymentAttempt.count({ where: { orderId: row.id } }), 1, "only one PayFast attempt ever existed");
   await settle();
 
-  // 2. Cancel, then the customer checks out again with the same email, no waiting.
-  const email = `${uid("cancel")}@example.invalid`;
-  const second = await provisionalOrder(5, 2, { email });
-  const p = second.p;
+  // 3. Admin "Confirm not paid" (after checking PayFast) is a safe reconciliation: retry then works.
+  const second = await provisionalOrder(5, 1);
   await initiatePayfastPayment(second.order.orderNumber, "checkout", second.token);
-  assert.equal(await stockOf(p.id), 3);
   await lifecycle.getCheckoutStatus(second.order.orderNumber, second.token, "cancel");
-  const retry = await createOrder(orderInput(p.slug, 2, { email }));
-  assert.ok(retry.provisionalCheckout);
-  assert.equal(await stockOf(p.id), 3, "old reservation released, new one taken");
-  assert.equal((await orderRow(second.order.orderNumber)).checkoutState, CheckoutState.EXPIRED);
-  // A payment that still lands on the replaced order is held for review, never rejected.
-  const pf = uid("pf");
-  const held = await processPayfastNotification(itn(`${second.order.orderNumber}-A1`, "200.00", "COMPLETE", pf), fakeReq);
-  assert.match(held.message, /late payment recorded/i);
-  row = await orderRow(second.order.orderNumber);
-  assert.equal(row.checkoutState, CheckoutState.PAYMENT_EXCEPTION);
-  assert.equal(row.paymentExceptions[0]?.type, "PAID_AFTER_EXPIRY");
-  assert.equal(row.paymentExceptions[0]?.pfPaymentId, pf);
-  assert.equal((await orderRow(retry.orderNumber)).checkoutState, CheckoutState.AWAITING_PAYMENT, "the new checkout is untouched");
+  await lifecycle.confirmAttemptNotPaid(`${second.order.orderNumber}-A1`, "admin@example.invalid", "PayFast dashboard shows no payment.");
+  status = await lifecycle.getCheckoutStatus(second.order.orderNumber, second.token);
+  assert.equal(status.canStartNewPayment, true);
+  const released = await lifecycle.releaseForNewCheckout(second.order.orderNumber, second.token);
+  assert.equal(released.released, true);
 
-  // 3. A cancel return with a wrong token does nothing.
-  const third = await provisionalOrder(5, 1);
+  // 4. Reservation expiry alone never unlocks a new charge.
+  const thirdEmail = `${uid("expired")}@example.invalid`;
+  const third = await provisionalOrder(5, 1, { email: thirdEmail });
   await initiatePayfastPayment(third.order.orderNumber, "checkout", third.token);
-  await assert.rejects(lifecycle.getCheckoutStatus(third.order.orderNumber, "y".repeat(40), "cancel"), (e: unknown) => e instanceof lifecycle.CheckoutLifecycleError && e.statusCode === 404);
-  assert.equal((await orderRow(third.order.orderNumber)).paymentAttempts[0]?.status, PaymentAttemptStatus.INITIATED);
+  await prisma.order.update({ where: { orderNumber: third.order.orderNumber }, data: { reservationExpiresAt: new Date(Date.now() - 25 * 60 * 60_000) } });
+  await prisma.paymentAttempt.updateMany({ where: { reference: `${third.order.orderNumber}-A1` }, data: { initiatedAt: new Date(Date.now() - 26 * 60 * 60_000) } });
+  await lifecycle.runExpirySweep();
+  row = await orderRow(third.order.orderNumber);
+  assert.equal(row.checkoutState, CheckoutState.EXPIRED, "the stock hold ends");
+  assert.equal(row.paymentAttempts[0]?.status, PaymentAttemptStatus.INITIATED, "but the attempt is still unconfirmed");
+  status = await lifecycle.getCheckoutStatus(third.order.orderNumber, third.token);
+  assert.equal(status.canStartNewPayment, false);
+  await assert.rejects(lifecycle.releaseForNewCheckout(third.order.orderNumber, third.token), (e: unknown) => e instanceof lifecycle.CheckoutLifecycleError && e.statusCode === 409);
+  await assert.rejects(createOrder(orderInput(third.p.slug, 1, { email: thirdEmail })), (e: unknown) => e instanceof OrderError && e.statusCode === 409);
+  // Bank transfer is not a PayFast charge and stays available.
+  const bank = await createOrder(orderInput(third.p.slug, 1, { email: thirdEmail, method: "BANK_TRANSFER" }));
+  assert.equal(bank.provisionalCheckout ?? null, null);
+  // A payment that still arrives is held for review, never rejected.
+  const held = await processPayfastNotification(itn(`${third.order.orderNumber}-A1`, "100.00", "COMPLETE", uid("pf")), fakeReq);
+  assert.match(held.message, /late payment recorded/i);
+  assert.equal((await orderRow(third.order.orderNumber)).paymentExceptions[0]?.type, "PAID_AFTER_EXPIRY");
+  // Once reconciled by PayFast's notification, the same customer can use PayFast again.
+  const fourth = await provisionalOrder(5, 1, { email: thirdEmail });
+  assert.ok(fourth.order.provisionalCheckout);
 });
 
 test("a new checkout supersedes the customer's earlier provisional order that never reached PayFast", async () => {

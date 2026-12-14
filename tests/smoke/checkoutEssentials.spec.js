@@ -1,7 +1,7 @@
 // Milestone 207: the simplified customer checkout. One page, a single
 // "Full name" field, only the address a method really needs, optional
-// extras folded away, one clear pay button, and details remembered on
-// this device. Run on a desktop and a phone-sized screen. Every API call
+// extras folded away, one clear pay button, details kept for the session
+// and remembered on the device only when the customer asks. Run on a desktop and a phone-sized screen. Every API call
 // is mocked, so no real order is created.
 import { test, expect } from "@playwright/test";
 
@@ -136,7 +136,26 @@ test.describe("Checkout essentials", () => {
     expect(calls.orders).toHaveLength(0);
   });
 
-  test("a returning customer finds their details filled in, without the old notes", async ({ page }) => {
+  test("Remember my details is unticked by default; unticked, a new visit starts empty", async ({ page, context }) => {
+    await setup(page);
+    await goToCheckout(page);
+    await expect(page.locator('input[name="rememberDetails"]')).not.toBeChecked();
+    await page.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();
+    await page.locator('input[name="collectionCity"][value="Pretoria"]').check();
+    await fillContact(page);
+    await submit(page);
+    await expect(page).toHaveURL(/order-confirmation/);
+
+    // A new tab (a new browser session for this site's checkout).
+    const next = await context.newPage();
+    await setup(next);
+    await goToCheckout(next);
+    await expect(next.locator("#fullName")).toHaveValue("");
+    await expect(next.locator("#email")).toHaveValue("");
+    expect(await next.evaluate(() => Object.keys(localStorage).filter((key) => /checkout_draft|remembered_details/.test(key)))).toEqual([]);
+  });
+
+  test("ticked, a returning customer finds their details filled in, without the old notes", async ({ page, context }) => {
     await setup(page);
     await goToCheckout(page);
     await page.locator('input[name="deliveryMethod"][value="COURIER_DOOR"]').check();
@@ -148,17 +167,43 @@ test.describe("Checkout essentials", () => {
     await page.getByText("Add delivery notes (optional)").click();
     await page.locator("#deliveryNotes").fill("Gate code 1234");
     await fillContact(page);
+    await page.locator('input[name="rememberDetails"]').check();
     await submit(page);
     await expect(page).toHaveURL(/order-confirmation/);
 
-    // Next visit on the same device.
+    const next = await context.newPage();
+    await setup(next);
+    await goToCheckout(next);
+    await expect(next.locator("#fullName")).toHaveValue("Thandiwe Nkosi");
+    await expect(next.locator("#email")).toHaveValue("thandiwe@example.com");
+    await expect(next.locator("#phone")).toHaveValue("0821234567");
+    await expect(next.locator('input[name="deliveryMethod"][value="COURIER_DOOR"]')).toBeChecked();
+    await expect(next.locator("#street")).toHaveValue("12 Colouring Lane");
+    await expect(next.locator("#province")).toHaveValue("Gauteng");
+    await expect(next.locator("#deliveryNotes")).toHaveValue("");
+    await expect(next.locator('input[name="rememberDetails"]')).toBeChecked();
+
+    // Unticking it and ordering again forgets the details on this device.
+    await next.locator('input[name="rememberDetails"]').uncheck();
+    await next.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();
+    await next.locator('input[name="collectionCity"][value="Pretoria"]').check();
+    await submit(next);
+    await expect(next).toHaveURL(/order-confirmation/);
+    expect(await next.evaluate(() => localStorage.getItem("seasonedz_remembered_details"))).toBeNull();
+  });
+
+  test("during the session, leaving checkout and coming back keeps everything typed", async ({ page }) => {
+    await setup(page);
     await goToCheckout(page);
+    await page.locator('input[name="deliveryMethod"][value="COLLECTION"]').check();
+    await page.locator('input[name="collectionCity"][value="Pretoria"]').check();
+    await fillContact(page);
+    await page.goto("/shop");
+    await page.goto("/checkout");
     await expect(page.locator("#fullName")).toHaveValue("Thandiwe Nkosi");
-    await expect(page.locator("#email")).toHaveValue("thandiwe@example.com");
     await expect(page.locator("#phone")).toHaveValue("0821234567");
-    await expect(page.locator('input[name="deliveryMethod"][value="COURIER_DOOR"]')).toBeChecked();
-    await expect(page.locator("#street")).toHaveValue("12 Colouring Lane");
-    await expect(page.locator("#province")).toHaveValue("Gauteng");
-    await expect(page.locator("#deliveryNotes")).toHaveValue("");
+    await expect(page.locator('input[name="collectionCity"][value="Pretoria"]')).toBeChecked();
+    // Nothing was kept on the device: the box was never ticked.
+    expect(await page.evaluate(() => localStorage.getItem("seasonedz_remembered_details"))).toBeNull();
   });
 });

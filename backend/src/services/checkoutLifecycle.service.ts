@@ -166,9 +166,9 @@ export async function updateCheckoutSettings(raw: unknown, adminEmail: string): 
   const now = new Date();
 
   // The PayFast transaction lookup is optional. Without it, a payment is
-  // still confirmed only by PayFast's verified ITN, a customer who presses
-  // PayFast's cancel button can try again, and any other unanswered
-  // attempt waits for an ITN or an admin decision.
+  // still confirmed only by PayFast's verified ITN, and an unanswered
+  // attempt (including a cancel-link return) waits for an ITN or an
+  // admin's "Confirm not paid" before any new charge can start.
   const data: Prisma.CheckoutSettingsUncheckedUpdateInput = { updatedByAdminEmail: adminEmail };
   if (value.reservationMinutes !== undefined) data.reservationMinutes = value.reservationMinutes;
   if (value.bankTransferReminderDays !== undefined) data.bankTransferReminderDays = value.bankTransferReminderDays;
@@ -271,6 +271,12 @@ export function retryStateFor(
   }
   if (order.checkoutState === CheckoutState.PAYMENT_EXCEPTION) {
     return { canStartNewPayment: false, reason: "We received a payment for this order that our team needs to check. We will contact you. Please do not pay again." };
+  }
+  // An attempt PayFast has not answered blocks any new charge, even after
+  // the reservation has ended: expiry and browser redirects never prove
+  // that a payment failed.
+  if (latestAttempt?.status === PaymentAttemptStatus.INITIATED) {
+    return { canStartNewPayment: false, reason: UNCONFIRMED_PAYMENT_MESSAGE };
   }
   if (order.checkoutState === CheckoutState.EXPIRED || order.status === OrderStatus.CANCELLED) {
     return { canStartNewPayment: true, reason: "This checkout has ended. Your cart is still saved, so you can check out again." };
@@ -556,30 +562,13 @@ export async function getCheckoutStatus(orderNumber: string, token: unknown, ret
   let latest = await latestAttemptFor(order.id);
 
   if (latest && returned) {
+    // Recorded for Admin only. A browser coming back through PayFast's
+    // success or cancel link proves nothing about the payment, so it never
+    // settles an attempt or allows a new charge.
     const field = returned === "cancel" ? "cancelReturnedAt" : "returnedAt";
     if (!latest[field]) {
       await prisma.paymentAttempt.update({ where: { id: latest.id }, data: { [field]: new Date() } });
       await recordCheckoutEvent(prisma, { orderId: order.id, type: returned === "cancel" ? "RETURNED_CANCEL" : "RETURNED_SUCCESS", message: returned === "cancel" ? "Customer came back through the PayFast cancel link." : "Customer came back through the PayFast return link.", attemptReference: latest.reference });
-    }
-    // PayFast only sends a customer to the cancel link when they press its
-    // cancel button, so that attempt has ended and they may try again. A
-    // success return never settles anything. If PayFast still confirms a
-    // payment for this attempt, the ITN confirms the order while it is
-    // open, or raises a payment exception for review once it was replaced.
-    if (
-      returned === "cancel" &&
-      !latest.returnedAt &&
-      latest.status === PaymentAttemptStatus.INITIATED &&
-      order.checkoutState === CheckoutState.AWAITING_PAYMENT &&
-      order.paymentStatus !== PaymentStatus.PAID
-    ) {
-      const cancelled = await prisma.paymentAttempt.updateMany({
-        where: { id: latest.id, status: PaymentAttemptStatus.INITIATED },
-        data: { status: PaymentAttemptStatus.CANCELLED, resolvedAt: new Date(), resolvedBy: "CUSTOMER_CANCELLED_AT_PAYFAST" },
-      });
-      if (cancelled.count > 0) {
-        await recordCheckoutEvent(prisma, { orderId: order.id, type: "CUSTOMER_CANCELLED", message: "Customer cancelled on PayFast. They may try again.", attemptReference: latest.reference });
-      }
     }
     latest = await latestAttemptFor(order.id);
   }
@@ -651,6 +640,29 @@ export async function prepareForNewProvisionalCheckout(customerEmail: string): P
       );
     }
     await expireProvisionalOrder(order.id, "The customer started a new checkout. This one is replaced.", "SUPERSEDED");
+  }
+
+  // A checkout whose reservation ended while PayFast never answered keeps
+  // its attempt unconfirmed. Until it is reconciled (PayFast notification,
+  // lookup or an admin's "Confirm not paid"), no new PayFast charge starts.
+  const ended = await prisma.order.findMany({
+    where: {
+      checkoutState: CheckoutState.EXPIRED,
+      customerEmail: { equals: customerEmail.trim(), mode: "insensitive" },
+      paymentAttempts: { some: { status: PaymentAttemptStatus.INITIATED } },
+    },
+    select: { id: true, orderNumber: true },
+    take: 10,
+  });
+  for (const order of ended) {
+    const latest = await latestAttemptFor(order.id);
+    if (latest?.status !== PaymentAttemptStatus.INITIATED) continue;
+    const resolution = await settleUncertainAttempt(order, latest);
+    if (resolution.outcome === "not_paid") continue;
+    throw new CheckoutLifecycleError(
+      `Your earlier order ${order.orderNumber} has a PayFast payment we are still waiting to hear about. ${UNCONFIRMED_PAYMENT_MESSAGE}`,
+      409
+    );
   }
 }
 

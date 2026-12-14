@@ -2107,6 +2107,20 @@
   color: var(--color-text-light);
 }
 
+.checkout-remember {
+  display: flex;
+  align-items: center;
+  gap: var(--space-xs);
+  margin-top: var(--space-sm);
+  cursor: pointer;
+}
+
+.checkout-remember input {
+  width: 1.125rem;
+  height: 1.125rem;
+  flex: none;
+}
+
 .checkout-optional > summary {
   cursor: pointer;
   font-weight: 600;

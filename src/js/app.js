@@ -65,7 +65,7 @@ import { clearReferralAttribution, markReferralAttributionPendingOrder } from ".
 import { submitEnquiry } from "./api/enquiriesApi.js";
 import { subscribeToNewsletter } from "./api/newsletterApi.js";
 import { retryPayfastPayment } from "./payfastRetry.js";
-import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalCheckout, saveCheckoutDraft, loadCheckoutDraft, clearCheckoutDraft, CHECKOUT_DRAFT_FIELDS } from "./provisionalCheckout.js";
+import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalCheckout, saveCheckoutDraft, loadCheckoutDraft, clearCheckoutDraft, applyRememberChoice, CHECKOUT_DRAFT_FIELDS } from "./provisionalCheckout.js";
 import { releaseCheckout } from "./api/checkoutApi.js";
 import { setupAdminCheckoutActions } from "./adminCheckoutActions.js";
 import {
@@ -1439,6 +1439,12 @@ function setupCheckoutForm() {
     const form = event.target.closest("#checkout-form");
     if (!form || !event.target.name) return;
     clearFieldError(form, event.target.name);
+    saveCheckoutDraftFromForm(form);
+  });
+
+  document.addEventListener("change", (event) => {
+    const form = event.target.closest("#checkout-form");
+    if (form && event.target.name) saveCheckoutDraftFromForm(form);
   });
 
   document.addEventListener("change", (event) => {
@@ -1665,6 +1671,14 @@ function updateCheckoutSubmitLabel(form) {
   button.textContent = checkoutSubmitLabel(method, Number.isFinite(total) ? total : null);
 }
 
+// This session's draft (see js/provisionalCheckout.js). While a restored
+// coupon is still being checked, its code is kept rather than dropped.
+function saveCheckoutDraftFromForm(form) {
+  if (form.dataset.restoringDraft === "true") return;
+  const data = Object.fromEntries(new FormData(form).entries());
+  saveCheckoutDraft(data, form.dataset.couponCode || form.dataset.pendingCouponCode || null);
+}
+
 function trackPaymentInfoOnce(form, method) {
   if (form.dataset.paymentInfoTracked === method) return;
   form.dataset.paymentInfoTracked = method;
@@ -1809,6 +1823,8 @@ async function handleCouponApply(applyForm) {
     }
   } finally {
     if (submitButton) submitButton.disabled = false;
+    delete checkoutForm.dataset.pendingCouponCode;
+    saveCheckoutDraftFromForm(checkoutForm);
   }
 }
 
@@ -1824,9 +1840,11 @@ function handleCouponRemove() {
   // since updateCheckoutDeliveryMethodUI() below re-runs the exact same
   // threshold check it always has, now simply without this override).
   checkoutForm.dataset.couponFreeDelivery = "false";
+  delete checkoutForm.dataset.pendingCouponCode;
   const selectedMethod = checkoutForm.querySelector('input[name="deliveryMethod"]:checked')?.value;
   if (selectedMethod) updateCheckoutDeliveryMethodUI(checkoutForm, selectedMethod);
   refreshCheckoutDiscountDisplay(checkoutForm);
+  saveCheckoutDraftFromForm(checkoutForm);
 
   const errorEl = document.querySelector("[data-coupon-error]");
   if (errorEl) errorEl.textContent = "";
@@ -2028,9 +2046,11 @@ async function handleCheckoutSubmit(form) {
   try {
     const response = await createOrder(payload);
     const orderNumber = response.data.orderNumber;
-    // Milestone 207: remembered on this device, so a failed or cancelled
-    // payment, or the next visit, never means typing everything again.
+    // Milestone 207: kept for this session, so a failed or cancelled
+    // payment never means typing everything again; kept on the device only
+    // if the customer ticked "Remember my details".
     saveCheckoutDraft(data, form.dataset.couponCode || null);
+    applyRememberChoice(data);
 
     // Milestone 207: a provisional PayFast checkout keeps the cart, the
     // locker and the form details until the backend confirms payment (see
@@ -2186,11 +2206,11 @@ async function handleProvisionalTryAgain(buttonEl) {
   }
 }
 
-// Milestone 207: on the checkout page, bring back the details saved on
-// this device (after a failed or cancelled payment, or from the last
-// order), and point out a payment that is still in progress so the
-// customer checks it before paying again. Fields already filled (for
-// example from a signed-in account) are never overwritten.
+// Milestone 207: on the checkout page, bring back this session's details
+// (and any the customer asked this device to remember), and point out a
+// payment that is still in progress so the customer checks it before
+// paying again. Fields already filled (for example from a signed-in
+// account) are never overwritten.
 function restoreCheckoutAfterPayment() {
   const form = document.getElementById("checkout-form");
   if (!form) return;
@@ -2208,13 +2228,17 @@ function restoreCheckoutAfterPayment() {
 
   const draft = loadCheckoutDraft();
   if (!draft) return;
+  form.dataset.restoringDraft = "true";
+  if (draft.couponCode) form.dataset.pendingCouponCode = draft.couponCode;
   for (const field of CHECKOUT_DRAFT_FIELDS) {
     const value = draft[field];
     if (!value) continue;
     const inputs = form.querySelectorAll(`[name="${field}"]`);
     if (!inputs.length) continue;
     const first = inputs[0];
-    if (first.type === "radio") {
+    if (first.type === "checkbox") {
+      first.checked = value === first.value;
+    } else if (first.type === "radio") {
       const radio = [...inputs].find((input) => input.value === value);
       if (radio && !radio.checked) {
         radio.checked = true;
@@ -2227,6 +2251,8 @@ function restoreCheckoutAfterPayment() {
   }
   const notesToggle = form.querySelector("[data-delivery-notes-toggle]");
   if (notesToggle && form.querySelector("#deliveryNotes")?.value) notesToggle.open = true;
+  delete form.dataset.restoringDraft;
+  saveCheckoutDraftFromForm(form);
   if (draft.couponCode && !form.dataset.couponCode) {
     const applyForm = document.querySelector("[data-coupon-apply-form]");
     const codeInput = applyForm?.querySelector("#couponCodeInput");

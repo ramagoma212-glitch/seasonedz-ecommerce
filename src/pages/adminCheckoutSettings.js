@@ -29,7 +29,7 @@ export async function renderAdminCheckoutSettings() {
               <input type="checkbox" id="checkoutProvisionalEnabled" ${s.provisionalCheckoutEnabled ? "checked" : ""} />
               Provisional PayFast checkout ${s.provisionalCheckoutEnabled ? `(on since ${s.provisionalCheckoutActivatedAt ? formatDate(s.provisionalCheckoutActivatedAt) : "earlier"})` : "(off)"}
             </label>
-            <p class="admin-product-form__hint">When on, a PayFast order is only a provisional payment record until PayFast confirms payment. Customers keep their cart until then, and can try again after pressing cancel on PayFast.</p>
+            <p class="admin-product-form__hint">When on, a PayFast order is only a provisional payment record until PayFast confirms payment. Customers keep their cart until then. A payment PayFast has not answered (even after a cancel) blocks a new charge until you use Confirm not paid on the order.</p>
           </div>
           <div class="admin-product-form__row">
             <div class="form-field">

@@ -624,6 +624,11 @@ export async function renderCheckoutPage() {
               ${renderField({ id: "email", label: "Email address", type: "email", placeholder: "you@example.com", value: customer?.email || "", autocomplete: "email", inputmode: "email", hint: "For your order confirmation." })}
               ${renderField({ id: "phone", label: "Mobile number", type: "tel", placeholder: "082 123 4567", value: customer?.phone || "", autocomplete: "tel", inputmode: "tel", hint: "For delivery or collection updates." })}
             </div>
+            <label class="checkout-remember">
+              <input type="checkbox" name="rememberDetails" value="yes" />
+              <span>Remember my details on this device</span>
+            </label>
+            <p class="form-field__hint">For a quicker checkout next time. Leave unticked on a shared device.</p>
           </fieldset>
 
           <div class="checkout-section">

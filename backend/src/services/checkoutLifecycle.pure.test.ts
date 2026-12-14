@@ -42,7 +42,10 @@ test("retry rules: never a second charge while a payment is uncertain", () => {
   }
   assert.equal(retryStateFor({ ...awaiting, paymentStatus: PaymentStatus.PAID }, null).canStartNewPayment, false);
   assert.equal(retryStateFor({ ...awaiting, checkoutState: CheckoutState.PAYMENT_EXCEPTION }, { status: PaymentAttemptStatus.FAILED }).canStartNewPayment, false);
-  assert.equal(retryStateFor({ ...awaiting, checkoutState: CheckoutState.EXPIRED }, { status: PaymentAttemptStatus.INITIATED }).canStartNewPayment, true);
+  // Expiry alone never unlocks a new charge while PayFast has not answered.
+  assert.equal(retryStateFor({ ...awaiting, checkoutState: CheckoutState.EXPIRED }, { status: PaymentAttemptStatus.INITIATED }).canStartNewPayment, false);
+  assert.equal(retryStateFor({ ...awaiting, checkoutState: CheckoutState.EXPIRED }, { status: PaymentAttemptStatus.NOT_PAID_CONFIRMED }).canStartNewPayment, true);
+  assert.equal(retryStateFor({ ...awaiting, checkoutState: CheckoutState.EXPIRED }, null).canStartNewPayment, true);
 });
 
 test("settings validation: ranges and types", () => {

@@ -3,9 +3,9 @@
 //
 // What is shown here always comes from the backend's own checkout status.
 // Only a verified PayFast notification (or an admin) can confirm payment.
-// Coming back through PayFast's cancel button ends that attempt, so the
-// customer can try again. Any other unconfirmed attempt blocks a second
-// payment, so a customer can never be charged twice.
+// The page a customer lands on (success or cancel) proves nothing. "Try
+// again" is only offered once the backend has safely reconciled the last
+// attempt as not paid, so a customer can never be charged twice.
 
 import { getCheckoutStatus } from "../js/api/checkoutApi.js";
 import { ApiError } from "../js/apiClient.js";
