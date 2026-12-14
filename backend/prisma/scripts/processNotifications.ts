@@ -14,8 +14,18 @@
 
 import { prisma } from "../../src/config/prisma.js";
 import { processDueNotifications } from "../../src/services/notificationProcessor.service.js";
+import { isProductionRuntime } from "../../src/config/runtime.js";
 
 async function main() {
+  // Milestone 207: the local backend/.env points at the production
+  // database. Running this locally used up the retry attempts of 21 real
+  // abandoned checkout reminders (a local Brevo key was rejected), so it
+  // now refuses to run anywhere but the production server.
+  if (!isProductionRuntime()) {
+    console.error("[notifications:process] refused: this processor only runs on the production server (RENDER=true). Local runs would act on the production database.");
+    process.exitCode = 1;
+    return;
+  }
   const result = await processDueNotifications();
   console.log(`[notifications:process] candidates=${result.candidateCount} sent=${result.sent} stillFailed=${result.stillFailed}`);
 }

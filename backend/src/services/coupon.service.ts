@@ -556,10 +556,10 @@ export async function redeemCoupon(
   if (!coupon) throw new CouponError("Coupon no longer exists.", 409);
 
   const result = await tx.coupon.updateMany({
-    where: {
-      id: couponId,
-      OR: [{ maxTotalUses: null }, { timesRedeemed: { lt: coupon.maxTotalUses ?? Number.MAX_SAFE_INTEGER } }],
-    },
+    // An unlimited coupon has no usage condition. Comparing against
+    // Number.MAX_SAFE_INTEGER here used to fail, because the column is a
+    // 32-bit integer and Postgres rejects the bound outright.
+    where: coupon.maxTotalUses === null ? { id: couponId } : { id: couponId, timesRedeemed: { lt: coupon.maxTotalUses } },
     data: { timesRedeemed: { increment: 1 } },
   });
   if (result.count === 0) {

@@ -8,6 +8,7 @@ import {
   markCheckoutIntentRecovered,
   renderAbandonedCheckoutReminderContent,
   getRecoverableCartByToken,
+  abandonedCheckoutReminderPolicy,
 } from "./checkoutIntent.service.js";
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -40,7 +41,32 @@ test("captureCheckoutIntent: no genuine cart items is a silent no-op", async () 
   create.restore();
 });
 
+test("captureCheckoutIntent (Milestone 207): reminders are off by default, a new capture still records the intent but schedules nothing", async () => {
+  assert.equal(abandonedCheckoutReminderPolicy.enabled, false);
+  const findFirst = stub(prisma.checkoutIntent, "findFirst", async () => null);
+  const create = stub(prisma.checkoutIntent, "create", mock.fn(async () => ({ id: "intent-1" })));
+  const notificationCreate = stub(prisma.notification, "create", mock.fn(async () => ({ id: "notif-1" })));
+
+  await captureCheckoutIntent({ email: "Thandiwe@Example.com", customerId: null, items: [{ productSlug: "product-1", quantity: 2 }] });
+
+  assert.equal(create.fn.mock.callCount(), 1);
+  assert.equal(notificationCreate.fn.mock.callCount(), 0);
+
+  findFirst.restore();
+  create.restore();
+  notificationCreate.restore();
+});
+
+test("renderAbandonedCheckoutReminderContent (Milestone 207): an already-queued reminder is cancelled while reminders are off", async () => {
+  const intentFind = stub(prisma.checkoutIntent, "findUnique", mock.fn(async () => ({ id: "intent-1", status: "ACTIVE", customerId: null, recoveryToken: "abc123" })));
+  const outcome = await renderAbandonedCheckoutReminderContent({ dedupeKey: "ABANDONED_CHECKOUT_REMINDER:intent-1", recipientCustomerId: null });
+  assert.equal(outcome.kind, "cancel");
+  assert.equal(intentFind.fn.mock.callCount(), 0);
+  intentFind.restore();
+});
+
 test("captureCheckoutIntent: a genuinely new capture creates an intent and schedules exactly one reminder, 2 hours out", async () => {
+  abandonedCheckoutReminderPolicy.enabled = true;
   const findFirst = stub(prisma.checkoutIntent, "findFirst", async () => null);
   const create = stub(prisma.checkoutIntent, "create", async () => ({ id: "intent-1" }));
   const notificationCreate = stub(prisma.notification, "create", mock.fn(async () => ({ id: "notif-1" })));
@@ -58,6 +84,7 @@ test("captureCheckoutIntent: a genuinely new capture creates an intent and sched
   findFirst.restore();
   create.restore();
   notificationCreate.restore();
+  abandonedCheckoutReminderPolicy.enabled = false;
 });
 
 test("captureCheckoutIntent: a repeated capture for the same still-ACTIVE intent only updates the snapshot, never a second reminder", async () => {
@@ -132,6 +159,7 @@ test("renderAbandonedCheckoutReminderContent: cancels when the customer opted ou
 });
 
 test("renderAbandonedCheckoutReminderContent: a still-ACTIVE, non-opted-out intent produces a real recovery link and marks the intent REMINDED", async () => {
+  abandonedCheckoutReminderPolicy.enabled = true;
   const intentFind = stub(prisma.checkoutIntent, "findUnique", async () => ({ id: "intent-1", status: "ACTIVE", customerId: null, recoveryToken: "abc123" }));
   const intentUpdate = stub(prisma.checkoutIntent, "update", mock.fn(async () => ({})));
 
@@ -144,6 +172,7 @@ test("renderAbandonedCheckoutReminderContent: a still-ACTIVE, non-opted-out inte
 
   intentFind.restore();
   intentUpdate.restore();
+  abandonedCheckoutReminderPolicy.enabled = false;
 });
 
 // ---------------------------------------------------------------------------

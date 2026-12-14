@@ -20,6 +20,7 @@ function buildQuery(params) {
   if (params.categoryId) query.set("categoryId", params.categoryId);
   if (params.search) query.set("search", params.search);
   if (params.view) query.set("view", params.view);
+  if (params.checkoutView) query.set("checkoutView", params.checkoutView);
   const qs = query.toString();
   return qs ? `?${qs}` : "";
 }

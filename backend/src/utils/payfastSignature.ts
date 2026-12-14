@@ -63,7 +63,7 @@ const PHP_URLENCODE_EXTRA: Record<string, string> = {
   "~": "%7E",
 };
 
-function payfastUrlEncode(value: string): string {
+export function payfastUrlEncode(value: string): string {
   return encodeURIComponent(value)
     .replace(/%20/g, "+")
     .replace(/[!'()*~]/g, (char) => PHP_URLENCODE_EXTRA[char] ?? char);

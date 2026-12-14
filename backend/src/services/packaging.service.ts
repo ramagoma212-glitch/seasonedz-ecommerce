@@ -309,6 +309,8 @@ export async function applyAutomaticPackaging(orderNumber: string): Promise<Auto
       paymentStatus: true,
       paymentMethod: true,
       total: true,
+      checkoutState: true,
+      isTestOrder: true,
       deliveryMethod: true,
       items: { select: { productType: true } },
       shipping: { select: shippingPlanSelect },
@@ -319,7 +321,7 @@ export async function applyAutomaticPackaging(orderNumber: string): Promise<Auto
   if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) return { applied: false, reason: "Order is closed." };
   if (order.deliveryMethod === DeliveryMethod.COLLECTION) return { applied: false, reason: "Collection orders are not sent with a courier." };
   if (isDigitalOnlyOrder(order.items)) return { applied: false, reason: "Nothing physical to pack." };
-  if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber() })) {
+  if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber(), checkoutState: order.checkoutState, isTestOrder: order.isTestOrder })) {
     return { applied: false, reason: "Order is not paid." };
   }
   const s = order.shipping;
@@ -513,6 +515,8 @@ export async function saveParcelAllocation(orderNumber: string, rawAllocation: u
       paymentStatus: true,
       paymentMethod: true,
       total: true,
+      checkoutState: true,
+      isTestOrder: true,
       deliveryMethod: true,
       items: { select: { productType: true } },
       shipping: { select: shippingPlanSelect },
@@ -523,7 +527,7 @@ export async function saveParcelAllocation(orderNumber: string, rawAllocation: u
   if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) throw new ParcelAllocationError("Cancelled or refunded orders cannot be fulfilled.");
   if (order.deliveryMethod === DeliveryMethod.COLLECTION) throw new ParcelAllocationError("Customer collection orders are not sent with a courier.");
   if (isDigitalOnlyOrder(order.items)) throw new ParcelAllocationError("Digital-only orders have nothing to pack.");
-  if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber() })) {
+  if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber(), checkoutState: order.checkoutState, isTestOrder: order.isTestOrder })) {
     throw new ParcelAllocationError("This order is not paid yet.");
   }
   const s = order.shipping;
@@ -602,10 +606,10 @@ export async function prepareFulfilmentForPaidOrder(orderNumber: string): Promis
   try {
     const order = await prisma.order.findUnique({
       where: { orderNumber },
-      select: { id: true, paymentStatus: true, paymentMethod: true, total: true, status: true, deliveryMethod: true, items: { select: { productType: true } } },
+      select: { id: true, paymentStatus: true, paymentMethod: true, total: true, checkoutState: true, isTestOrder: true, status: true, deliveryMethod: true, items: { select: { productType: true } } },
     });
     if (!order) return;
-    if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber() })) return;
+    if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber(), checkoutState: order.checkoutState, isTestOrder: order.isTestOrder })) return;
     if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) return;
     if (isDigitalOnlyOrder(order.items)) return;
 

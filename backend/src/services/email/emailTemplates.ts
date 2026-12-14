@@ -1017,3 +1017,58 @@ Seasonedz Group`;
 
   return { subject, body };
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 207: internal admin alerts for the checkout payment lifecycle.
+// Sent only to ADMIN_NOTIFICATION_EMAIL, never to a customer.
+// ---------------------------------------------------------------------------
+
+export interface PaymentExceptionAlertData {
+  orderNumber: string;
+  exceptionLabel: string;
+  detail: string;
+  amount: number | null;
+  adminUrl: string;
+}
+
+export function renderPaymentExceptionAlertEmail(data: PaymentExceptionAlertData): RenderedEmail {
+  const subject = `Payment needs review: ${data.orderNumber}`;
+  const amountLine = data.amount !== null ? `\nAmount: ${formatRand(data.amount)}` : "";
+  const body = `A PayFast payment needs a person to review it.
+
+Order Number: ${data.orderNumber}
+What happened: ${data.exceptionLabel}${amountLine}
+
+${data.detail}
+
+Nothing has been refunded, cancelled or sent to the customer automatically. Review it in Admin under Payment exceptions:
+
+${data.adminUrl}`;
+  return { subject, body };
+}
+
+export interface BankTransferFollowUpData {
+  orderNumber: string;
+  customerName: string;
+  customerEmail: string;
+  customerPhone: string;
+  total: number;
+  placedDaysAgo: number;
+  adminUrl: string;
+}
+
+export function renderBankTransferFollowUpEmail(data: BankTransferFollowUpData): RenderedEmail {
+  const subject = `Bank transfer follow-up: ${data.orderNumber}`;
+  const body = `This bank transfer order has been waiting for payment for ${data.placedDaysAgo} day(s).
+
+Order Number: ${data.orderNumber}
+Customer: ${data.customerName}
+Customer Email: ${data.customerEmail}
+Customer Phone: ${data.customerPhone}
+Order Total: ${formatRand(data.total)}
+
+Check the business bank account. If the money has arrived, confirm the payment in Admin. If not, you may want to contact the customer. This reminder is sent once per order.
+
+${data.adminUrl}`;
+  return { subject, body };
+}

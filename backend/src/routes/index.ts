@@ -10,6 +10,8 @@ import categoryRoutes from "./category.routes.js";
 import orderRoutes from "./order.routes.js";
 import enquiryRoutes from "./enquiry.routes.js";
 import paymentRoutes from "./payment.routes.js";
+import checkoutRoutes from "./checkout.routes.js";
+import adminCheckoutRoutes from "./adminCheckout.routes.js";
 import adminAuthRoutes from "./adminAuth.routes.js";
 import adminDashboardRoutes from "./adminDashboard.routes.js";
 import customerRoutes from "./customer.routes.js";
@@ -47,8 +49,12 @@ router.use("/categories", categoryRoutes);
 router.use("/orders", orderRoutes);
 router.use("/enquiries", enquiryRoutes);
 router.use("/payments", paymentRoutes);
+// Milestone 207: provisional checkout status and "try again".
+router.use("/checkout", checkoutRoutes);
 // Version 7, Milestone 58: admin auth — login/logout/me.
 router.use("/admin/auth", adminAuthRoutes);
+// Milestone 207: checkout lifecycle settings, payment exceptions, abandoned checkouts.
+router.use("/admin/checkout", adminCheckoutRoutes);
 // Version 7, Milestone 59: read-only admin dashboard (overview, order
 // list/detail, enquiry list, low-stock products). Every route here is
 // a GET, protected end-to-end by requireAdminAuth (applied at the

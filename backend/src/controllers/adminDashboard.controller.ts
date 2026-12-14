@@ -74,12 +74,15 @@ export async function listOrdersHandler(req: Request, res: Response, next: NextF
     const status = parseOrderStatus(req.query.status);
     const paymentStatus = parsePaymentStatus(req.query.paymentStatus);
     const view = isFulfilmentView(req.query.view) ? req.query.view : undefined;
+    // Milestone 207: the Admin page always sends one (default "confirmed").
+    const checkoutView = adminDashboardService.isCheckoutView(req.query.checkoutView) ? req.query.checkoutView : undefined;
 
-    const [result, viewCounts] = await Promise.all([
-      adminDashboardService.listOrdersForAdmin({ page, limit, status, paymentStatus, view }),
+    const [result, viewCounts, checkoutViewCounts] = await Promise.all([
+      adminDashboardService.listOrdersForAdmin({ page, limit, status, paymentStatus, view, checkoutView }),
       countFulfilmentViews(),
+      adminDashboardService.countCheckoutViews(),
     ]);
-    sendSuccess(res, { message: "Orders retrieved successfully", data: { ...result, view: view ?? null, viewCounts } });
+    sendSuccess(res, { message: "Orders retrieved successfully", data: { ...result, view: view ?? null, viewCounts, checkoutView: checkoutView ?? null, checkoutViewCounts } });
   } catch (error) {
     next(error);
   }

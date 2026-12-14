@@ -61,6 +61,17 @@ export const paymentInitiationRateLimiter = rateLimit({
   handler: rateLimitHandler,
 });
 
+// Milestone 207: the payment status page polls while PayFast confirms a
+// payment, so it gets a roomier counter than initiation; release ("try
+// again") is a rare, deliberate action and shares the same counter.
+export const checkoutStatusRateLimiter = rateLimit({
+  windowMs: FIFTEEN_MINUTES_MS,
+  limit: 120,
+  standardHeaders: true,
+  legacyHeaders: false,
+  handler: rateLimitHandler,
+});
+
 // Admin login (Version 7, Milestone 58) gets its own, much tighter
 // limit than the other creation limiters above — this endpoint's risk
 // is credential-guessing, not accidental double-submission, so a low

@@ -48,6 +48,7 @@
 import { randomUUID } from "node:crypto";
 import { NotificationStatus, Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
+import { isLocalNonTestProcess } from "../config/runtime.js";
 import { deliverRenderedEmail, EmailDeliveryError } from "./email/email.service.js";
 import { sendPasswordResetEmail as sendPasswordResetEmailDirect } from "./email/email.service.js";
 import type { EmailRecipientRole, EmailTemplateName, RenderedEmail } from "./email/email.types.js";
@@ -102,7 +103,10 @@ export type NotificationEventType =
   | "AFFILIATE_APPLICATION_ACTION_REQUIRED"
   // Milestone 206: courier booked (with tracking) and collection ready.
   | "SHIPMENT_DISPATCHED"
-  | "COLLECTION_READY";
+  | "COLLECTION_READY"
+  // Milestone 207: internal admin alerts only, never sent to customers.
+  | "PAYMENT_EXCEPTION_ALERT"
+  | "BANK_TRANSFER_FOLLOW_UP";
 
 // Version 7, Milestone 174C: a lazy-render outcome — either genuine
 // content to send, or "cancel" when the renderer determines, at the
@@ -157,6 +161,18 @@ function recipientRoleForEventType(eventType: NotificationEventType): EmailRecip
 // Returns void deliberately — the caller only ever needs "did this
 // complete," never a Notification id, matching the fire-and-forget
 // discipline described in this file's own header comment.
+// Milestone 207: the local backend/.env points at the production
+// database, so a developer's machine must never send email or use up the
+// retry attempts of real notifications (21 abandoned checkout reminders
+// were burnt that way by local runs of notifications:process, which used
+// a local Brevo key that Brevo rejected). A notification created by a
+// local process is stored as cancelled with this reason and never sent.
+export const LOCAL_NOT_SENT_REASON = "Not sent: created by a local development process, not the production server.";
+
+function localNotSentData(): { status: NotificationStatus; cancelledAt: Date; lastError: string } | Record<string, never> {
+  return isLocalNonTestProcess() ? { status: NotificationStatus.CANCELLED, cancelledAt: new Date(), lastError: LOCAL_NOT_SENT_REASON } : {};
+}
+
 export async function enqueueAndSendNow(input: EnqueueNotificationInput): Promise<void> {
   let created: { id: string } | null = null;
   try {
@@ -172,6 +188,7 @@ export async function enqueueAndSendNow(input: EnqueueNotificationInput): Promis
         dedupeKey: input.dedupeKey,
         renderedSubject: input.rendered.subject,
         renderedBody: input.rendered.body,
+        ...localNotSentData(),
       },
       select: { id: true },
     });
@@ -185,6 +202,11 @@ export async function enqueueAndSendNow(input: EnqueueNotificationInput): Promis
       return;
     }
     console.warn(`[notifications] failed to enqueue eventType="${input.eventType}" dedupeKey="${input.dedupeKey}": ${error instanceof Error ? error.message : "Unknown error"}`);
+    return;
+  }
+
+  if (isLocalNonTestProcess()) {
+    console.log(`[notifications] not sent (local development process): eventType="${input.eventType}"`);
     return;
   }
 
@@ -241,6 +263,7 @@ export async function scheduleNotification(input: ScheduleNotificationInput): Pr
         scheduledAt: input.scheduledAt,
         renderedSubject: input.rendered?.subject,
         renderedBody: input.rendered?.body,
+        ...localNotSentData(),
       },
     });
   } catch (error) {
@@ -280,6 +303,8 @@ export async function cancelPendingNotificationByDedupeKey(dedupeKey: string): P
 // section 44) — the claim is a single conditional UPDATE, not an
 // in-memory lock.
 export async function attemptSend(notificationId: string): Promise<void> {
+  // Milestone 207: a local process never claims, sends or fails a row.
+  if (isLocalNonTestProcess()) return;
   const claim = await prisma.notification.updateMany({
     where: { id: notificationId, status: { in: [NotificationStatus.PENDING, NotificationStatus.FAILED] } },
     data: { status: NotificationStatus.PROCESSING, attemptCount: { increment: 1 } },

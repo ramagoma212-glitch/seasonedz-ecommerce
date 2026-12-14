@@ -130,6 +130,8 @@ const courierOrderSelect = {
   id: true,
   orderNumber: true,
   createdAt: true,
+  checkoutState: true,
+  isTestOrder: true,
   customerFirstName: true,
   customerLastName: true,
   customerEmail: true,
@@ -1048,13 +1050,25 @@ export async function getCourierQuote(orderNumber: string, input: GetCourierQuot
 // zero-total order counts only when the server itself created it as a
 // fully discounted order (paymentMethod MANUAL and PAID), so an unpaid
 // order can never slip through by looking "free".
-export function isPaidForFulfilment(order: { paymentStatus: PaymentStatus; paymentMethod: PaymentMethod; total: number }): boolean {
+//
+// Milestone 207: an order still waiting for payment, expired, or held as
+// a payment exception is never fulfilled, and neither is an order staff
+// marked as an internal test. Both fields are optional so callers that
+// predate them keep working; every live caller passes them.
+const NON_FULFILLABLE_CHECKOUT_STATES = new Set(["AWAITING_PAYMENT", "EXPIRED", "PAYMENT_EXCEPTION"]);
+
+export function isPaidForFulfilment(order: { paymentStatus: PaymentStatus; paymentMethod: PaymentMethod; total: number; checkoutState?: string | null; isTestOrder?: boolean }): boolean {
+  if (order.isTestOrder) return false;
+  if (order.checkoutState && NON_FULFILLABLE_CHECKOUT_STATES.has(order.checkoutState)) return false;
   if (order.paymentStatus !== PaymentStatus.PAID) return false;
   if (order.total > 0) return true;
   return order.paymentMethod === PaymentMethod.MANUAL;
 }
 
 export interface BookabilityState {
+  // Milestone 207 (optional so older callers and tests keep working).
+  checkoutState?: string | null;
+  isTestOrder?: boolean;
   orderStatus: OrderStatus;
   paymentStatus: PaymentStatus;
   paymentMethod: PaymentMethod;
@@ -1089,7 +1103,7 @@ export function bookingBlockReason(state: BookabilityState, now: Date = new Date
   if (state.digitalOnly) {
     return { message: "Digital-only orders have nothing to deliver.", statusCode: 400, code: "DIGITAL_ONLY" };
   }
-  if (!isPaidForFulfilment({ paymentStatus: state.paymentStatus, paymentMethod: state.paymentMethod, total: state.total })) {
+  if (!isPaidForFulfilment({ paymentStatus: state.paymentStatus, paymentMethod: state.paymentMethod, total: state.total, checkoutState: state.checkoutState, isTestOrder: state.isTestOrder })) {
     return { message: "Only paid orders can be booked with a courier.", statusCode: 400, code: "NOT_PAID" };
   }
   if (state.hasBooking) {
@@ -1135,6 +1149,8 @@ function bookabilityStateFor(order: CourierOrder): BookabilityState {
   const s = order.shipping;
   const parts = order.courierShipmentParts ?? [];
   return {
+    checkoutState: order.checkoutState,
+    isTestOrder: order.isTestOrder,
     orderStatus: order.status,
     paymentStatus: order.paymentStatus,
     paymentMethod: order.paymentMethod,

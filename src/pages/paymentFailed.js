@@ -11,6 +11,8 @@
 import { getOrderTracking } from "../js/api/ordersApi.js";
 import { ApiError } from "../js/apiClient.js";
 import { getPendingPayment, clearPendingPayment } from "../js/pendingPayment.js";
+import { getProvisionalCheckout } from "../js/provisionalCheckout.js";
+import { renderProvisionalPaymentResult } from "../components/provisionalPaymentStatus.js";
 import { escapeHtml } from "../js/search.js";
 import { isPayfastRetryEligible, renderPayfastRetryButton } from "../components/payfastRetry.js";
 
@@ -104,6 +106,13 @@ function renderWithOrderStatus(tracking) {
 
 export async function renderPaymentFailed({ query } = {}) {
   const orderNumber = query?.get("orderNumber") || getPendingPayment()?.orderNumber;
+
+  // Milestone 207: a provisional checkout started in this browser shows its
+  // status from the backend's checkout lifecycle instead.
+  const provisional = orderNumber ? getProvisionalCheckout(orderNumber) : null;
+  if (provisional) {
+    return `<section class="container order-confirmation">${await renderProvisionalPaymentResult(provisional, { returned: null, pagePath: "/payment-failed", unsuccessfulHeading: "Your payment was not successful." })}</section>`;
+  }
 
   if (!orderNumber) {
     return `<section class="container order-confirmation">${renderGenericFailed(null)}</section>`;

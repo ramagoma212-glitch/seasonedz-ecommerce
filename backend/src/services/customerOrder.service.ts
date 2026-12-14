@@ -128,7 +128,8 @@ function computeComposition(items: { productType: ProductType }[]): {
 // Ordered newest-first — the natural, expected order for "my orders".
 export async function getOrdersForCustomer(customerId: string): Promise<CustomerOrderSummary[]> {
   const orders = await prisma.order.findMany({
-    where: { customerId },
+    // Milestone 207: a checkout that was never paid is not a purchase.
+    where: { customerId, OR: [{ checkoutState: null }, { checkoutState: "CONFIRMED" }] },
     orderBy: { createdAt: "desc" },
     include: { items: { include: firstItemImageInclude, orderBy: { createdAt: "asc" } } },
   });
@@ -168,6 +169,8 @@ export async function getOrderForCustomer(orderNumber: string, customerId: strin
   });
 
   if (!order || order.customerId !== customerId) return null;
+  // Milestone 207: same rule as the list above.
+  if (order.checkoutState && order.checkoutState !== "CONFIRMED") return null;
 
   return {
     orderNumber: order.orderNumber,

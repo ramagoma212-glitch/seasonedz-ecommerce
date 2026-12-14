@@ -4,54 +4,15 @@ import { validateOrderRequest } from "../validators/order.validator.js";
 import * as orderService from "../services/order.service.js";
 import { OrderError, type OrderOutput } from "../services/order.service.js";
 import { renderAdminNewOrderEmail, renderOrderCreatedEmail } from "../services/email/emailTemplates.js";
-import type { OrderEmailData } from "../services/email/email.types.js";
+import { toOrderEmailData } from "../services/email/orderEmailData.js";
 import { env } from "../config/env.js";
 import * as notificationEngine from "../services/notificationEngine.service.js";
 import { markCheckoutIntentRecovered } from "../services/checkoutIntent.service.js";
 import { prepareFulfilmentForPaidOrder } from "../services/packaging.service.js";
 
-// Version 7, Milestone 117: maps the full, already-safe OrderOutput
-// shape onto the small, independent OrderEmailData shape the email
-// templates need — see email.types.ts's own comment for why these
-// stay deliberately separate rather than reusing OrderOutput directly.
-function toOrderEmailData(order: OrderOutput): OrderEmailData {
-  return {
-    orderNumber: order.orderNumber,
-    customerFirstName: order.customer.firstName,
-    customerLastName: order.customer.lastName,
-    customerEmail: order.customer.email,
-    customerPhone: order.customer.phone,
-    total: order.total,
-    paymentStatus: order.paymentStatus,
-    paymentMethod: order.paymentMethod,
-    items: order.items.map((item) => ({
-      productName: item.productName,
-      quantity: item.quantity,
-      lineTotal: item.lineTotal,
-      isPreorder: item.isPreorder,
-      preorderReleaseAt: item.preorderReleaseAt,
-      preorderDiscountAmount: item.preorderDiscountAmount,
-      variantLabel: item.variantLabel,
-    })),
-    deliveryMethod: order.deliveryMethod,
-    deliveryFee: order.deliveryFee,
-    collectionCity: order.collectionCity,
-    deliveryStreetAddress: order.deliveryAddress?.streetAddress ?? null,
-    deliverySuburb: order.deliveryAddress?.suburb ?? null,
-    deliveryCity: order.deliveryAddress?.city ?? null,
-    deliveryProvince: order.deliveryAddress?.province ?? null,
-    deliveryPostalCode: order.deliveryAddress?.postalCode ?? null,
-    deliveryNotes: order.deliveryAddress?.deliveryNotes ?? null,
-    // Version 7, Milestone 152: known at order-creation time (no
-    // payment confirmation needed to know WHAT was ordered) — safe to
-    // include on both the immediate order-created customer email and
-    // the admin new-order alert. guestDownloadUrl is never set here;
-    // see email.types.ts's own comment.
-    hasDigitalItems: order.items.some((item) => item.productType === "DIGITAL"),
-    containsPreorder: order.containsPreorder,
-    latestPreorderReleaseAt: order.latestPreorderReleaseAt,
-  };
-}
+// Version 7, Milestone 117: toOrderEmailData() now lives in
+// services/email/orderEmailData.ts (Milestone 207) so the PayFast ITN
+// handler can reuse it when a provisional order is confirmed.
 
 // Milestone 181, Part L: read-only cart/checkout preview — never
 // reserves anything (see order.service.ts's own previewPreorderDiscount()
@@ -100,7 +61,20 @@ export async function createOrderHandler(req: Request, res: Response, next: Next
     // gating was removed — the owner-approved R600 threshold applies to
     // every customer, so createOrder no longer takes an
     // isRegisteredCustomer argument at all.
-    const order = await orderService.createOrder(validation.value, req.customerUser?.id ?? null);
+    const { provisionalCheckout, ...order } = await orderService.createOrder(validation.value, req.customerUser?.id ?? null);
+
+    // Milestone 207: a provisional PayFast checkout is not an order yet.
+    // Nobody is told about it now; the customer and the store hear about it
+    // once a verified payment confirms it (see checkoutConfirmation.service.ts).
+    // The customer's checkout token goes back to their own browser only.
+    if (provisionalCheckout) {
+      sendSuccess(res, {
+        message: "Checkout created. Waiting for payment.",
+        statusCode: 201,
+        data: { orderNumber: order.orderNumber, order, checkout: { provisional: true, token: provisionalCheckout.token, reservationExpiresAt: provisionalCheckout.reservationExpiresAt } },
+      });
+      return;
+    }
 
     // Version 7, Milestone 117, migrated to the Notification engine in
     // 174B: fire-and-forget, deliberately not awaited into the response

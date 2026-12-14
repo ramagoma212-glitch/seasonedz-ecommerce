@@ -17,6 +17,8 @@
 
 import { apiPost } from "../apiClient.js";
 
-export function initiatePayfastPayment(orderNumber, context) {
-  return apiPost("/payments/payfast/initiate", { orderNumber, context });
+// Milestone 207: a provisional checkout also sends the customer's own
+// checkout token; legacy orders send none and the backend ignores it.
+export function initiatePayfastPayment(orderNumber, context, checkoutToken = null) {
+  return apiPost("/payments/payfast/initiate", { orderNumber, context, ...(checkoutToken ? { checkoutToken } : {}) });
 }

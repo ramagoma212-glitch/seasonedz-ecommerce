@@ -868,6 +868,36 @@ model Order {
   // CouponRedemption's own header comment.
   couponRedemption CouponRedemption?
 
+  // Milestone 207: provisional PayFast checkout. Null for every order
+  // outside the provisional lifecycle (orders placed before it was
+  // switched on, bank transfer and fully discounted orders), which keep
+  // their original behaviour. AWAITING_PAYMENT holds the stock and coupon
+  // until reservationExpiresAt; EXPIRED has released them exactly once
+  // (reservationReleasedAt) and is kept for audit; a late payment is
+  // still reconciled, never rejected.
+  checkoutState              CheckoutState?
+  reservationExpiresAt       DateTime?
+  reservationReleasedAt      DateTime?
+  // SHA-256 of the random token the customer's browser holds for this
+  // checkout. Status, retry and cancel calls must present it.
+  checkoutTokenHash          String?
+  // Set only by an admin. Test orders are kept out of the normal views
+  // and of revenue, profit and dashboard counts.
+  isTestOrder                Boolean        @default(false)
+  testMarkedAt               DateTime?
+  testMarkedByAdminEmail     String?
+  testNote                   String?
+  // Internal bank transfer follow-up reminder (one per order).
+  bankTransferReminderSentAt DateTime?
+  // The coupon redemption released when a provisional order expired,
+  // kept so an admin who later accepts a late payment can honour the
+  // discount the customer actually paid.
+  releasedCouponSnapshot     Json?
+
+  paymentAttempts   PaymentAttempt[]
+  checkoutEvents    CheckoutEvent[]
+  paymentExceptions PaymentException[]
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 
@@ -875,6 +905,8 @@ model Order {
   @@index([status])
   @@index([createdAt])
   @@index([containsPreorder])
+  @@index([checkoutState, reservationExpiresAt])
+  @@index([isTestOrder])
 }
 
 // A snapshot of one product at the moment it was ordered — see the
@@ -4010,4 +4042,135 @@ model OutreachEmailAttempt {
 
   @@index([contactId, createdAt])
   @@index([status])
+}
+
+// ============================================================================
+// Milestone 207: payment attempts, checkout audit and payment exceptions
+// ============================================================================
+
+enum CheckoutState {
+  AWAITING_PAYMENT
+  CONFIRMED
+  EXPIRED
+  PAYMENT_EXCEPTION
+}
+
+// A customer returning through return_url or cancel_url proves nothing
+// about the money, so those are recorded but never treated as an
+// outcome. Only a verified ITN (COMPLETE/FAILED/CANCELLED) or a confirmed
+// "not paid" (PayFast lookup, or an admin who checked PayFast) is final.
+enum PaymentAttemptStatus {
+  INITIATED
+  COMPLETE
+  FAILED
+  CANCELLED
+  NOT_PAID_CONFIRMED
+}
+
+enum PaymentExceptionType {
+  PAID_AFTER_EXPIRY
+  PAID_AFTER_CANCELLATION
+  SEPARATE_DUPLICATE_PAYMENT
+  STOCK_UNAVAILABLE_AFTER_PAYMENT
+  COUPON_UNAVAILABLE_AFTER_PAYMENT
+  PAYMENT_FOUND_WITHOUT_NOTIFICATION
+}
+
+enum PaymentExceptionStatus {
+  OPEN
+  RESOLVED
+}
+
+// One row per PayFast payment page opened. `reference` is the
+// m_payment_id PayFast receives, unique per attempt (ORDER-A1, ORDER-A2,
+// ...), so two attempts can never be confused. Orders initiated before
+// this table existed used the bare order number, which the ITN still
+// accepts.
+model PaymentAttempt {
+  id      String @id @default(cuid())
+  orderId String
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  reference String               @unique
+  sequence  Int
+  status    PaymentAttemptStatus @default(INITIATED)
+  amount    Decimal              @db.Decimal(10, 2)
+
+  pfPaymentId      String?
+  initiatedAt      DateTime  @default(now())
+  returnedAt       DateTime?
+  cancelReturnedAt DateTime?
+  resolvedAt       DateTime?
+  // "PAYFAST_ITN", "PAYFAST_LOOKUP" or the admin's email.
+  resolvedBy       String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([orderId, sequence])
+  @@index([status, initiatedAt])
+}
+
+// Append-only audit trail of the checkout lifecycle (reservation, each
+// attempt, every PayFast notification, expiry, release, confirmation).
+// Never holds card data, signatures or the raw PayFast payload.
+model CheckoutEvent {
+  id      String @id @default(cuid())
+  orderId String
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  attemptReference String?
+  type             String
+  message          String
+
+  createdAt DateTime @default(now())
+
+  @@index([orderId, createdAt])
+  @@index([type, createdAt])
+}
+
+// Money that arrived but could not be applied automatically. Never
+// refunded automatically: an admin resolves each one with a note.
+model PaymentException {
+  id      String @id @default(cuid())
+  orderId String
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  type             PaymentExceptionType
+  status           PaymentExceptionStatus @default(OPEN)
+  dedupeKey        String                 @unique
+  attemptReference String?
+  pfPaymentId      String?
+  amount           Decimal?               @db.Decimal(10, 2)
+  detail           String
+
+  resolutionNote       String?
+  resolvedAt           DateTime?
+  resolvedByAdminEmail String?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([status, createdAt])
+}
+
+// Single row (id "default"). Provisional checkout stays off until an
+// admin switches it on in Admin, Checkout settings.
+model CheckoutSettings {
+  id String @id @default("default")
+
+  provisionalCheckoutEnabled     Boolean   @default(false)
+  provisionalCheckoutActivatedAt DateTime?
+  reservationMinutes             Int       @default(60)
+  bankTransferReminderDays       Int       @default(3)
+  // The internal follow-up email is off until an admin switches it on,
+  // and then only covers bank transfer orders placed after that moment.
+  bankTransferRemindersEnabled   Boolean   @default(false)
+  bankTransferRemindersEnabledAt DateTime?
+  // Set once the PayFast transaction lookup has been verified against
+  // the real account; until then an unanswered attempt stays uncertain.
+  payfastLookupVerifiedAt        DateTime?
+
+  updatedAt           DateTime @updatedAt
+  updatedByAdminEmail String?
 }

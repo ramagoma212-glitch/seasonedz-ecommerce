@@ -21,8 +21,10 @@ function stubCommonDashboardQueries() {
   const orderFindMany = stub(prisma.order, "findMany", async () => []);
   const enquiryFindMany = stub(prisma.enquiry, "findMany", async () => []);
   const productFindMany = stub(prisma.product, "findMany", async () => []);
+  const exceptionCount = stub(prisma.paymentException, "count", async () => 0);
   return {
     restoreAll: () => {
+      exceptionCount.restore();
       orderCount.restore();
       orderFindMany.restore();
       enquiryFindMany.restore();
@@ -33,8 +35,10 @@ function stubCommonDashboardQueries() {
 
 test("paidRevenueTotal sums Order.total across every PAID order, via a real backend Decimal aggregate", async () => {
   const common = stubCommonDashboardQueries();
-  const aggregate = stub(prisma.order, "aggregate", async (args: { where?: { paymentStatus?: string } }) => {
+  const aggregate = stub(prisma.order, "aggregate", async (args: { where?: { paymentStatus?: string; isTestOrder?: boolean } }) => {
     assert.equal(args.where?.paymentStatus, "PAID", "must only ever sum PAID orders, never PENDING/FAILED/CANCELLED");
+    // Milestone 207: internal test orders are never revenue.
+    assert.equal(args.where?.isTestOrder, false);
     return { _sum: { total: new Prisma.Decimal("1450.50") } };
   });
 

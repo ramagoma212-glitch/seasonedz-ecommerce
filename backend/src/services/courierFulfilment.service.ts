@@ -61,6 +61,8 @@ async function loadOrder(orderNumber: string) {
     select: {
       id: true,
       orderNumber: true,
+      checkoutState: true,
+      isTestOrder: true,
       status: true,
       paymentStatus: true,
       paymentMethod: true,
@@ -376,7 +378,7 @@ export async function markReadyForCollection(orderNumber: string, actor: Courier
   const order = await loadOrder(orderNumber);
   assertActive(order);
   if (order.deliveryMethod !== DeliveryMethod.COLLECTION) throw new FulfilmentError("Only customer collection orders can be marked ready for collection.", 400);
-  if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber() })) {
+  if (!isPaidForFulfilment({ paymentStatus: order.paymentStatus, paymentMethod: order.paymentMethod, total: order.total.toNumber(), checkoutState: order.checkoutState, isTestOrder: order.isTestOrder })) {
     throw new FulfilmentError("Only paid orders can be marked ready for collection.", 400);
   }
   if (order.shipping!.readyForCollectionAt) throw new FulfilmentError("This order is already marked ready for collection.", 409);
@@ -539,7 +541,15 @@ export function isFulfilmentView(value: unknown): value is FulfilmentView {
 }
 
 const notBooked: Prisma.ShippingWhereInput = { courierBookedAt: null, courierShipmentId: null, trackingNumber: null };
-const active: Prisma.OrderWhereInput = { status: { notIn: [OrderStatus.CANCELLED, OrderStatus.REFUNDED] } };
+// Milestone 207: internal test orders, expired checkouts and payment
+// exceptions never appear in the fulfilment queues. checkoutState is
+// nullable (every order before Milestone 207 is null), so the exclusion
+// is written as an OR: a plain NOT IN would also drop the null rows.
+const active: Prisma.OrderWhereInput = {
+  status: { notIn: [OrderStatus.CANCELLED, OrderStatus.REFUNDED] },
+  isTestOrder: false,
+  AND: [{ OR: [{ checkoutState: null }, { checkoutState: { notIn: ["EXPIRED", "PAYMENT_EXCEPTION"] } }] }],
+};
 const courierMethods = { in: [DeliveryMethod.COURIER_DOOR, DeliveryMethod.COURIER_LOCKER] };
 
 export function whereForFulfilmentView(view: FulfilmentView): Prisma.OrderWhereInput {

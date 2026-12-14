@@ -1,6 +1,8 @@
 // Admin orders list page (Version 7, Milestone 59). Each row links to
 // the order detail page, where all actions live. Milestone 206 adds
-// fulfilment view tabs.
+// fulfilment view tabs. Milestone 207 adds checkout views: the page now
+// opens on confirmed orders, and provisional checkouts, abandoned
+// checkouts, payment exceptions and test orders each have their own tab.
 
 import { getAdminOrders } from "../js/api/adminDashboardApi.js";
 import { isBackendUnavailable, isUnauthenticated, redirectToAdminLogin, renderAdminConnectionError, renderAdminRedirecting } from "../js/adminGuard.js";
@@ -39,6 +41,7 @@ function renderOrdersTable(orders) {
               <td>
                 <a href="/admin/orders/${encodeURIComponent(order.orderNumber)}">${escapeHtml(order.orderNumber)}</a>
                 ${order.containsPreorder ? `<span class="badge product-card__badge--preorder admin-orders__preorder-badge">Preorder</span>` : ""}
+                ${renderCheckoutBadge(order)}
               </td>
               <td>${escapeHtml(order.customerName)}</td>
               <td>${escapeHtml(order.customerEmail)}<br>${escapeHtml(order.customerPhone)}</td>
@@ -58,10 +61,47 @@ function renderOrdersTable(orders) {
   `;
 }
 
+// Milestone 207: checkout views (adminDashboard.service.ts whereForCheckoutView).
+const CHECKOUT_VIEWS = [
+  ["confirmed", "Confirmed orders"],
+  ["bank_transfer", "Awaiting bank transfer"],
+  ["payment_attempts", "Payment attempts"],
+  ["abandoned", "Abandoned checkouts"],
+  ["exceptions", "Payment exceptions"],
+  ["test", "Internal test orders"],
+  ["all", "All records"],
+];
+
+const CHECKOUT_STATE_BADGES = {
+  AWAITING_PAYMENT: "Awaiting payment",
+  EXPIRED: "Checkout expired",
+  PAYMENT_EXCEPTION: "Payment exception",
+};
+
+function renderCheckoutBadge(order) {
+  const parts = [];
+  if (order.isTestOrder) parts.push(`<span class="badge">Test</span>`);
+  const label = CHECKOUT_STATE_BADGES[order.checkoutState];
+  if (label) parts.push(`<span class="badge">${label}</span>`);
+  return parts.join(" ");
+}
+
+function renderCheckoutTabs(activeCheckoutView, counts = {}) {
+  return `
+    <nav class="admin-view-tabs" aria-label="Order records">
+      ${CHECKOUT_VIEWS.map(([view, label]) => {
+        const href = view === "confirmed" ? "/admin/orders" : `/admin/orders?checkoutView=${view}`;
+        const count = typeof counts[view] === "number" ? ` <span class="admin-view-tabs__count">${counts[view]}</span>` : "";
+        const active = view === activeCheckoutView;
+        return `<a class="admin-view-tabs__tab${active ? " is-active" : ""}" href="${href}"${active ? ' aria-current="page"' : ""}>${label}${count}</a>`;
+      }).join("")}
+    </nav>
+  `;
+}
+
 // Milestone 206: fulfilment views. Payment and fulfilment stay separate:
 // each tab is a server-side filter (courierFulfilment.service.ts).
 const FULFILMENT_VIEWS = [
-  ["", "All orders"],
   ["awaiting_payment", "Awaiting payment"],
   ["paid", "Paid"],
   ["awaiting_packing", "Awaiting packing"],
@@ -110,19 +150,25 @@ export async function renderAdminOrders({ query } = {}) {
   const page = Number(query?.get("page")) || 1;
   const requestedView = query?.get("view") || "";
   const view = FULFILMENT_VIEWS.some(([key]) => key === requestedView) ? requestedView : "";
+  // A fulfilment view has its own rules; otherwise a checkout view applies,
+  // confirmed orders by default.
+  const requestedCheckoutView = query?.get("checkoutView") || "";
+  const checkoutView = view ? "" : CHECKOUT_VIEWS.some(([key]) => key === requestedCheckoutView) ? requestedCheckoutView : "confirmed";
 
   try {
-    const response = await getAdminOrders({ page, view: view || undefined });
+    const response = await getAdminOrders({ page, view: view || undefined, checkoutView: checkoutView || undefined });
     const result = response.data;
+    const basePath = view ? `/admin/orders?view=${view}` : checkoutView === "confirmed" ? "/admin/orders" : `/admin/orders?checkoutView=${checkoutView}`;
 
     return `
       <section class="container admin-page">
         ${renderAdminNav("orders")}
         <h1 class="admin-page__title">Orders</h1>
+        ${renderCheckoutTabs(checkoutView, result.checkoutViewCounts)}
         ${renderViewTabs(view, result.viewCounts)}
-        <p class="admin-page__subtitle">${result.total} order${result.total === 1 ? "" : "s"}${view ? ` in this view` : " total"}</p>
+        <p class="admin-page__subtitle">${result.total} record${result.total === 1 ? "" : "s"} in this view${checkoutView === "abandoned" ? ' &middot; <a href="/admin/abandoned-checkouts">Abandoned checkouts overview</a>' : ""}${checkoutView === "exceptions" ? ' &middot; <a href="/admin/payment-exceptions">Review payment exceptions</a>' : ""}</p>
         ${renderOrdersTable(result.orders)}
-        ${renderPagination(result, view ? `/admin/orders?view=${view}` : "/admin/orders")}
+        ${renderPagination(result, basePath)}
       </section>
     `;
   } catch (error) {

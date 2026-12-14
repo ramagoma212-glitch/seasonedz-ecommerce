@@ -342,7 +342,8 @@ export interface ProfitReport {
 export async function getProfitReport(rawPeriod: unknown): Promise<ProfitReport> {
   const { period, start, end } = parseReportPeriod(rawPeriod);
   const orders = await prisma.order.findMany({
-    where: { paymentStatus: PaymentStatus.PAID, ...(start && end ? { createdAt: { gte: start, lt: end } } : {}) },
+    // Milestone 207: internal test orders are not business revenue.
+    where: { paymentStatus: PaymentStatus.PAID, isTestOrder: false, ...(start && end ? { createdAt: { gte: start, lt: end } } : {}) },
     orderBy: { createdAt: "asc" },
     select: {
       orderNumber: true,

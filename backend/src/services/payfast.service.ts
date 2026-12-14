@@ -47,6 +47,20 @@ import { preferredFrontendBaseUrl } from "../utils/frontendUrl.js";
 import * as notificationEngine from "./notificationEngine.service.js";
 import { scheduleProductReviewRequestForDigitalOrder } from "./productReviewRequest.service.js";
 import { consumePreorderDiscountRedemption } from "./preorderDiscountRedemption.service.js";
+import { CheckoutState, PaymentAttemptStatus, PaymentExceptionType } from "@prisma/client";
+import {
+  attemptReference,
+  checkoutTokenMatches,
+  expireProvisionalOrder,
+  getCheckoutSettings,
+  latestAttemptFor,
+  parsePaymentReference,
+  raisePaymentException,
+  recordCheckoutEvent,
+  retryStateFor,
+  sendPaymentExceptionAlert,
+} from "./checkoutLifecycle.service.js";
+import { afterProvisionalOrderConfirmed } from "./checkoutConfirmation.service.js";
 
 // Version 5, Milestone 35: the only logging this module does — deliberately
 // narrow. Allowed: order number, which check ran, its configured mode,
@@ -138,7 +152,7 @@ function appendOrderNumberToUrl(baseUrl: string | undefined, orderNumber: string
   return `${baseUrl}${separator}orderNumber=${encodeURIComponent(orderNumber)}`;
 }
 
-export async function initiatePayfastPayment(orderNumber: string, context?: PayfastInitiationContext): Promise<PayfastInitiationResult> {
+export async function initiatePayfastPayment(orderNumber: string, context?: PayfastInitiationContext, checkoutToken?: unknown): Promise<PayfastInitiationResult> {
   if (!payfastConfig.enabled) {
     throw new PaymentError("PayFast payments are not enabled.", 503);
   }
@@ -158,6 +172,11 @@ export async function initiatePayfastPayment(orderNumber: string, context?: Payf
 
   if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) {
     throw new PaymentError("This order has been cancelled or refunded and cannot be paid.", 400);
+  }
+
+  // Milestone 207: a provisional checkout has its own, stricter rules.
+  if (order.checkoutState) {
+    return initiateProvisionalAttempt(order, checkoutToken);
   }
 
   // Version 5, Milestone 34: eligibility now depends on context — see
@@ -235,6 +254,96 @@ export async function initiatePayfastPayment(orderNumber: string, context?: Payf
     method: "POST",
     fields: submittedFields,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 207: provisional checkout payment attempts.
+// ---------------------------------------------------------------------------
+//
+// Each attempt gets its own unique m_payment_id ("<orderNumber>-A<n>"), so
+// every PayFast payment and ITN can be traced to exactly one attempt. A new
+// attempt is only allowed while nothing earlier is financially uncertain,
+// and only with the customer's own checkout token.
+
+type OrderForInitiation = Prisma.OrderGetPayload<{ include: { items: true } }>;
+
+function buildPayfastFields(order: OrderForInitiation, mPaymentId: string): Record<string, string> {
+  if (!payfastConfig.merchantId || !payfastConfig.merchantKey || !payfastConfig.returnUrl || !payfastConfig.cancelUrl || !payfastConfig.notifyUrl) {
+    throw new PaymentError("PayFast is not fully configured.", 503);
+  }
+  const itemCount = order.items.reduce((sum, item) => sum + item.quantity, 0);
+  // Same field order as legacy initiation; only m_payment_id differs.
+  const fields: Record<string, string | undefined> = {
+    merchant_id: payfastConfig.merchantId,
+    merchant_key: payfastConfig.merchantKey,
+    return_url: appendOrderNumberToUrl(payfastConfig.returnUrl, order.orderNumber),
+    cancel_url: appendOrderNumberToUrl(payfastConfig.cancelUrl, order.orderNumber),
+    notify_url: payfastConfig.notifyUrl,
+    name_first: order.customerFirstName,
+    name_last: order.customerLastName,
+    email_address: order.customerEmail,
+    cell_number: order.customerPhone || undefined,
+    m_payment_id: mPaymentId,
+    amount: order.total.toFixed(2),
+    item_name: `Seasonedz Group Order ${order.orderNumber}`,
+    item_description: `${itemCount} item(s), Seasonedz Group order ${order.orderNumber}`,
+  };
+  const signature = generatePayfastSignature(fields, payfastConfig.passphrase);
+  const submittedFields: Record<string, string> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (value !== undefined && value !== "") submittedFields[key] = value;
+  }
+  submittedFields.signature = signature;
+  return submittedFields;
+}
+
+async function initiateProvisionalAttempt(order: OrderForInitiation, checkoutToken: unknown): Promise<PayfastInitiationResult> {
+  // Same answer as an unknown order: a guessed order number reveals nothing.
+  if (!checkoutTokenMatches(order.checkoutTokenHash, checkoutToken)) {
+    throw new PaymentError(`Order not found: ${order.orderNumber}`, 404);
+  }
+  if (order.checkoutState !== CheckoutState.AWAITING_PAYMENT) {
+    const latest = await latestAttemptFor(order.id);
+    throw new PaymentError(retryStateFor(order, latest).reason, 409);
+  }
+  if (order.total.lte(0)) throw new PaymentError("Order total must be greater than zero.", 400);
+
+  const now = new Date();
+  if (order.reservationExpiresAt && order.reservationExpiresAt <= now) {
+    const latest = await latestAttemptFor(order.id);
+    if (!latest || retryStateFor(order, latest).canStartNewPayment) {
+      await expireProvisionalOrder(order.id, "Reservation period ended before payment was started.", "EXPIRED");
+      throw new PaymentError("This checkout has expired. Your cart is still saved, so please check out again.", 409);
+    }
+  }
+
+  const settings = await getCheckoutSettings();
+  let reference = "";
+  try {
+    await prisma.$transaction(async (tx) => {
+      const latest = await latestAttemptFor(order.id, tx);
+      const retry = retryStateFor(order, latest);
+      if (!retry.canStartNewPayment) throw new PaymentError(retry.reason, 409);
+      const sequence = (latest?.sequence ?? 0) + 1;
+      reference = attemptReference(order.orderNumber, sequence);
+      // The unique (orderId, sequence) pair makes two simultaneous
+      // initiations for the same order impossible: one fails here.
+      await tx.paymentAttempt.create({ data: { orderId: order.id, reference, sequence, amount: order.total } });
+      const extended = new Date(now.getTime() + settings.reservationMinutes * 60 * 1000);
+      if (!order.reservationExpiresAt || order.reservationExpiresAt < extended) {
+        await tx.order.updateMany({ where: { id: order.id, checkoutState: CheckoutState.AWAITING_PAYMENT }, data: { reservationExpiresAt: extended } });
+      }
+      await tx.payment.update({ where: { orderId: order.id }, data: { provider: "PAYFAST", providerReference: reference } });
+      await recordCheckoutEvent(tx, { orderId: order.id, type: "ATTEMPT_STARTED", message: `Payment attempt ${sequence} sent to PayFast.`, attemptReference: reference });
+    });
+  } catch (error) {
+    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
+      throw new PaymentError("A payment for this order has just been started. Please wait a moment.", 409);
+    }
+    throw error;
+  }
+
+  return { processUrl: payfastConfig.processUrl, method: "POST", fields: buildPayfastFields(order, reference) };
 }
 
 // ---------------------------------------------------------------------------
@@ -399,13 +508,30 @@ export async function processPayfastNotification(rawBody: Record<string, unknown
   // COMPLETE branch below can tell whether this order has any digital
   // line items, without a second query — every other branch (FAILED/
   // CANCELLED/default) simply never reads it.
-  const order = await prisma.order.findUnique({
-    where: { orderNumber: mPaymentId },
+  // Milestone 207: m_payment_id is either a per-attempt reference
+  // ("<orderNumber>-A<n>") or, for every legacy order and any ITN still in
+  // flight during deployment, the bare order number.
+  const parsedReference = parsePaymentReference(mPaymentId as string);
+  let order = await prisma.order.findUnique({
+    where: { orderNumber: parsedReference.orderNumber },
     include: { payment: true, items: { select: { productType: true } } },
   });
+  if (!order && parsedReference.sequence !== null) {
+    // An order number that itself ends in "-A<digits>" would be read as an
+    // attempt reference; fall back to an exact match before giving up.
+    order = await prisma.order.findUnique({
+      where: { orderNumber: mPaymentId },
+      include: { payment: true, items: { select: { productType: true } } },
+    });
+  }
 
   if (!order) {
     throw new PaymentError(`Order not found: ${mPaymentId}`, 404);
+  }
+
+  const attempt = order.orderNumber !== mPaymentId ? await prisma.paymentAttempt.findUnique({ where: { reference: mPaymentId as string } }) : null;
+  if (order.orderNumber !== mPaymentId && (!attempt || attempt.orderId !== order.id)) {
+    throw new PaymentError(`Payment attempt not found: ${mPaymentId}`, 404);
   }
 
   // Must match exactly — comparing as Decimal (not strings) so
@@ -427,9 +553,10 @@ export async function processPayfastNotification(rawBody: Record<string, unknown
     throw new PaymentError("This order's payment was not processed via PayFast.", 400);
   }
 
-  if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) {
-    throw new PaymentError("This order has been cancelled or refunded and cannot be updated.", 400);
-  }
+  // Milestone 207: a cancelled or refunded order is no longer rejected
+  // here. Its notification is still fully verified below, and then a
+  // completed payment is recorded as a payment exception (see Step 6b)
+  // instead of being refused, so no genuine payment is ever lost.
 
   // --- Step 5: source verification (Version 4, Milestone 29; mode-based since Version 5, Milestone 35) ---
   // "off" (default via legacy PAYFAST_VERIFY_SOURCE=false/unset): this
@@ -479,6 +606,31 @@ export async function processPayfastNotification(rawBody: Record<string, unknown
     }
   }
 
+  // --- Step 6b (Milestone 207): cancelled/refunded orders, provisional orders ---
+  const providerReferenceForException = (pfPaymentId || mPaymentId) as string;
+  if (order.status === OrderStatus.CANCELLED || order.status === OrderStatus.REFUNDED) {
+    if (paymentStatusRaw !== "COMPLETE") {
+      return { message: "Order is cancelled or refunded; notification acknowledged without changes." };
+    }
+    const detail = `PayFast reported a completed payment (${pfPaymentId ?? "no PayFast id"}, R${amountGross.toFixed(2)}) for order ${order.orderNumber}, which is ${order.status.toLowerCase()}. The money was received. Decide whether to reinstate the order or arrange a refund. Nothing was done automatically.`;
+    const raised = await raisePaymentException(prisma, {
+      orderId: order.id,
+      orderNumber: order.orderNumber,
+      type: PaymentExceptionType.PAID_AFTER_CANCELLATION,
+      attemptReference: attempt?.reference ?? null,
+      pfPaymentId: pfPaymentId ?? null,
+      amount: amountGross,
+      detail,
+    });
+    if (attempt) await prisma.paymentAttempt.updateMany({ where: { id: attempt.id, status: { not: PaymentAttemptStatus.COMPLETE } }, data: { status: PaymentAttemptStatus.COMPLETE, pfPaymentId: pfPaymentId ?? null, resolvedAt: new Date(), resolvedBy: "PAYFAST_ITN" } });
+    if (raised) sendPaymentExceptionAlert({ orderNumber: order.orderNumber, type: PaymentExceptionType.PAID_AFTER_CANCELLATION, detail, amount: amountGross, pfPaymentId: pfPaymentId ?? null });
+    return { message: "Payment recorded for review: the order is cancelled or refunded." };
+  }
+
+  if (order.checkoutState) {
+    return processProvisionalNotification(order, attempt, paymentStatusRaw as string, pfPaymentId ?? null, mPaymentId as string, amountGross, providerReferenceForException);
+  }
+
   // --- Step 7: status mapping + idempotency (tasks 9-10) --------------------
   // Stock is never touched here — it was already decremented once, at
   // order creation (Milestone 13). Nothing below writes to
@@ -491,6 +643,13 @@ export async function processPayfastNotification(rawBody: Record<string, unknown
         // Idempotent: PayFast documents that the same ITN can be sent
         // more than once. Never re-create records, never touch stock
         // again — just acknowledge safely.
+        //
+        // Milestone 207: but a genuinely separate second payment (a
+        // different PayFast payment id) is not a duplicate notification.
+        // It is recorded as an exception for a person, never refunded.
+        if (await recordSeparatePaymentIfAny(order, pfPaymentId ?? null, amountGross, attempt?.reference ?? null)) {
+          return { message: "A separate payment for an already-paid order was recorded for review." };
+        }
         return { message: "Payment already recorded as PAID; duplicate notification acknowledged." };
       }
 
@@ -687,4 +846,153 @@ export async function processPayfastNotification(rawBody: Record<string, unknown
       return { message: "Notification acknowledged (unrecognized status, no change made)." };
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 207: provisional order notifications.
+// ---------------------------------------------------------------------------
+
+type NotifiedOrder = Prisma.OrderGetPayload<{ include: { payment: true; items: { select: { productType: true } } } }>;
+
+// A PAID order receiving COMPLETE with a different PayFast payment id is a
+// second, separate payment. Returns true when it was recorded as such.
+async function recordSeparatePaymentIfAny(order: NotifiedOrder, pfPaymentId: string | null, amountGross: Prisma.Decimal, reference: string | null): Promise<boolean> {
+  const storedReference = order.payment?.providerReference ?? null;
+  if (!pfPaymentId || !storedReference || storedReference === pfPaymentId) return false;
+  // A legacy order paid before PayFast ids were stored keeps its order
+  // number as the reference: there is nothing to compare against.
+  if (storedReference === order.orderNumber || /-A\d{1,4}$/.test(storedReference)) return false;
+  const detail = `Order ${order.orderNumber} was already paid (PayFast payment ${storedReference}). PayFast has now reported a second, separate payment ${pfPaymentId} for R${amountGross.toFixed(2)}. The customer may have paid twice. Check PayFast and decide whether to refund. Nothing was refunded automatically.`;
+  const raised = await raisePaymentException(prisma, {
+    orderId: order.id,
+    orderNumber: order.orderNumber,
+    type: PaymentExceptionType.SEPARATE_DUPLICATE_PAYMENT,
+    attemptReference: reference,
+    pfPaymentId,
+    amount: amountGross,
+    detail,
+  });
+  if (raised) sendPaymentExceptionAlert({ orderNumber: order.orderNumber, type: PaymentExceptionType.SEPARATE_DUPLICATE_PAYMENT, detail, amount: amountGross, pfPaymentId });
+  return true;
+}
+
+async function processProvisionalNotification(
+  order: NotifiedOrder,
+  attemptRow: { id: string; reference: string; status: PaymentAttemptStatus } | null,
+  paymentStatusRaw: string,
+  pfPaymentId: string | null,
+  mPaymentId: string,
+  amountGross: Prisma.Decimal,
+  providerReference: string
+): Promise<PayfastNotifyResult> {
+  // A bare order number on a provisional order means an ITN for the latest attempt.
+  const attempt = attemptRow ?? (await latestAttemptFor(order.id));
+  const reference = attempt?.reference ?? mPaymentId;
+  const now = new Date();
+
+  if (paymentStatusRaw === "COMPLETE") {
+    const promoted = await prisma.$transaction(async (tx) => {
+      // The conditional update is the exactly-once guarantee: a duplicate
+      // ITN, or an expiry racing this one, matches no row here.
+      const claim = await tx.order.updateMany({
+        where: { id: order.id, checkoutState: CheckoutState.AWAITING_PAYMENT, paymentStatus: { in: PAYFAST_COMPLETABLE_STATUSES } },
+        data: { checkoutState: CheckoutState.CONFIRMED, paymentStatus: PaymentStatus.PAID, status: OrderStatus.CONFIRMED, reservationExpiresAt: null },
+      });
+      if (claim.count === 0) return false;
+      await tx.payment.update({
+        where: { orderId: order.id },
+        data: { status: PaymentStatus.PAID, provider: "PAYFAST", providerReference, amount: amountGross, paidAt: now, failureReason: null },
+      });
+      if (attempt) {
+        await tx.paymentAttempt.update({ where: { id: attempt.id }, data: { status: PaymentAttemptStatus.COMPLETE, pfPaymentId, resolvedAt: now, resolvedBy: "PAYFAST_ITN" } });
+      }
+      await consumePreorderDiscountRedemption(tx, order.id);
+      await recordCheckoutEvent(tx, { orderId: order.id, type: "CONFIRMED", message: `PayFast confirmed payment ${pfPaymentId ?? ""} of R${amountGross.toFixed(2)}. The order is confirmed.`.replace("  ", " "), attemptReference: reference });
+      return true;
+    });
+
+    if (promoted) {
+      // Same customer email, guest download link, review request and
+      // fulfilment preparation as every other paid PayFast order, then
+      // the store's new-order alert (held back at creation).
+      const hasDigitalItems = order.items.some((item) => item.productType === ProductType.DIGITAL);
+      let guestDownloadUrl: string | undefined;
+      if (hasDigitalItems && !order.customerId) {
+        try {
+          guestDownloadUrl = `${preferredFrontendBaseUrl()}/download/${await createGuestDownloadToken(order.id)}`;
+        } catch {
+          // A missing link is safer than failing the confirmation.
+        }
+      }
+      const paidEmailData = { ...toPaymentOrderEmailData(order, { hasDigitalItems, guestDownloadUrl }), paymentStatus: PaymentStatus.PAID };
+      void notificationEngine
+        .enqueueAndSendNow({
+          eventType: "PAYMENT_RECEIVED",
+          templateName: "payment-confirmed",
+          recipientEmail: paidEmailData.customerEmail,
+          orderNumber: order.orderNumber,
+          dedupeKey: `PAYMENT_RECEIVED:${order.orderNumber}`,
+          rendered: renderPaymentConfirmedEmail(paidEmailData),
+        })
+        .catch(() => {});
+      void scheduleProductReviewRequestForDigitalOrder(order.orderNumber, now).catch(() => {});
+      void prepareFulfilmentForPaidOrder(order.orderNumber).catch(() => {});
+      void afterProvisionalOrderConfirmed(order.orderNumber, { skipPaymentReceivedEmail: true });
+      return { message: "Payment verified and marked as PAID." };
+    }
+
+    // Not promoted: work out why from the current state.
+    const current = await prisma.order.findUniqueOrThrow({ where: { id: order.id }, include: { payment: true, items: { select: { productType: true } } } });
+    if (current.paymentStatus === PaymentStatus.PAID) {
+      if (await recordSeparatePaymentIfAny(current, pfPaymentId, amountGross, reference)) {
+        return { message: "A separate payment for an already-paid order was recorded for review." };
+      }
+      await recordCheckoutEvent(prisma, { orderId: order.id, type: "ITN_DUPLICATE", message: "Repeated PayFast notification for a payment already recorded.", attemptReference: reference });
+      return { message: "Payment already recorded as PAID; duplicate notification acknowledged." };
+    }
+
+    if (current.checkoutState === CheckoutState.PAYMENT_EXCEPTION && pfPaymentId) {
+      const known = await prisma.paymentException.findFirst({ where: { orderId: order.id, pfPaymentId }, select: { id: true } });
+      if (known) return { message: "Payment already recorded for review; duplicate notification acknowledged." };
+    }
+
+    // Paid after the reservation ended (or while held for review). The
+    // money is recorded and the order is held for a person to decide.
+    const detail = `PayFast confirmed payment ${pfPaymentId ?? "(no PayFast id)"} of R${amountGross.toFixed(2)} for order ${order.orderNumber} after its checkout had ended. Its stock and discounts may have been released. Accept the payment to confirm the order (stock is re-checked), or resolve it after arranging a refund. Nothing was done automatically.`;
+    let raised = false;
+    await prisma.$transaction(async (tx) => {
+      await tx.order.updateMany({ where: { id: order.id, checkoutState: CheckoutState.EXPIRED }, data: { checkoutState: CheckoutState.PAYMENT_EXCEPTION } });
+      if (attempt) {
+        await tx.paymentAttempt.updateMany({ where: { id: attempt.id, status: { not: PaymentAttemptStatus.COMPLETE } }, data: { status: PaymentAttemptStatus.COMPLETE, pfPaymentId, resolvedAt: now, resolvedBy: "PAYFAST_ITN" } });
+      }
+      raised = await raisePaymentException(tx, { orderId: order.id, orderNumber: order.orderNumber, type: PaymentExceptionType.PAID_AFTER_EXPIRY, attemptReference: reference, pfPaymentId, amount: amountGross, detail });
+    });
+    if (raised) sendPaymentExceptionAlert({ orderNumber: order.orderNumber, type: PaymentExceptionType.PAID_AFTER_EXPIRY, detail, amount: amountGross, pfPaymentId });
+    return { message: "Late payment recorded for review." };
+  }
+
+  if (paymentStatusRaw === "FAILED" || paymentStatusRaw === "CANCELLED") {
+    const attemptStatus = paymentStatusRaw === "FAILED" ? PaymentAttemptStatus.FAILED : PaymentAttemptStatus.CANCELLED;
+    if (attempt) {
+      await prisma.paymentAttempt.updateMany({ where: { id: attempt.id, status: PaymentAttemptStatus.INITIATED }, data: { status: attemptStatus, pfPaymentId, resolvedAt: now, resolvedBy: "PAYFAST_ITN" } });
+    }
+    await recordCheckoutEvent(prisma, { orderId: order.id, type: `ITN_${paymentStatusRaw}`, message: `PayFast reported this payment attempt as ${paymentStatusRaw.toLowerCase()}.`, attemptReference: reference });
+    if (order.paymentStatus === PaymentStatus.PAID) {
+      return { message: `Order already PAID; ${paymentStatusRaw} notification acknowledged without changes.` };
+    }
+    // Only the latest attempt speaks for the order as a whole.
+    const latest = await latestAttemptFor(order.id);
+    if (!attempt || latest?.id === attempt.id) {
+      const status = paymentStatusRaw === "FAILED" ? PaymentStatus.FAILED : PaymentStatus.CANCELLED;
+      await prisma.payment.update({
+        where: { orderId: order.id },
+        data: { status, provider: "PAYFAST", providerReference, ...(status === PaymentStatus.FAILED ? { failureReason: "PayFast reported payment_status=FAILED." } : {}) },
+      });
+      await prisma.order.update({ where: { id: order.id }, data: { paymentStatus: status } });
+    }
+    return { message: `Payment attempt marked as ${paymentStatusRaw}.` };
+  }
+
+  await prisma.payment.update({ where: { orderId: order.id }, data: { failureReason: `Unrecognized PayFast payment_status: ${paymentStatusRaw}` } });
+  return { message: "Notification acknowledged (unrecognized status, no change made)." };
 }

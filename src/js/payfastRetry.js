@@ -13,6 +13,7 @@
 
 import { initiatePayfastPayment } from "./api/paymentsApi.js";
 import { savePendingPayment } from "./pendingPayment.js";
+import { getProvisionalCheckout } from "./provisionalCheckout.js";
 
 // Builds a plain hidden <form> from the backend's initiate response and
 // submits it — a real (non-SPA) navigation to PayFast. Every field,
@@ -51,6 +52,8 @@ export function submitPayfastForm({ processUrl, method, fields }) {
 // VERSION_5_RETRY_PENDING_RISK_FIX.md.
 export async function retryPayfastPayment(orderNumber, context) {
   savePendingPayment({ orderNumber, paymentMethod: "payfast" });
-  const response = await initiatePayfastPayment(orderNumber, context);
+  // Milestone 207: a provisional checkout's token, if this browser holds one.
+  const provisional = getProvisionalCheckout(orderNumber);
+  const response = await initiatePayfastPayment(orderNumber, context, provisional?.token || null);
   submitPayfastForm(response.data);
 }

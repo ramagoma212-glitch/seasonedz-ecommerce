@@ -485,6 +485,10 @@ const routeDefs = [
   { pattern: "/admin/referrals/affiliate-products/:id/edit", render: lazyPage(() => import("../pages/adminReferralAffiliateProductForm.js"), (m) => m.renderAdminReferralAffiliateProductEdit), title: "Edit Affiliate Product", noindex: true },
   { pattern: "/admin/referrals/affiliate-products", render: lazyPage(() => import("../pages/adminReferralAffiliateProducts.js"), (m) => m.renderAdminReferralAffiliateProducts), title: "Affiliate Products", noindex: true },
   { pattern: "/admin/referrals/settings", render: lazyPage(() => import("../pages/adminReferralSettings.js"), (m) => m.renderAdminReferralSettings), title: "Referral Programme Settings", noindex: true },
+  // Milestone 207: checkout lifecycle.
+  { pattern: "/admin/checkout-settings", render: lazyPage(() => import("../pages/adminCheckoutSettings.js"), (m) => m.renderAdminCheckoutSettings), title: "Checkout Settings", noindex: true },
+  { pattern: "/admin/payment-exceptions", render: lazyPage(() => import("../pages/adminPaymentExceptions.js"), (m) => m.renderAdminPaymentExceptions), title: "Payment Exceptions", noindex: true },
+  { pattern: "/admin/abandoned-checkouts", render: lazyPage(() => import("../pages/adminAbandonedCheckouts.js"), (m) => m.renderAdminAbandonedCheckouts), title: "Abandoned Checkouts", noindex: true },
   { pattern: "/admin/delivery-settings", render: lazyPage(() => import("../pages/adminDeliverySettings.js"), (m) => m.renderAdminDeliverySettings), title: "Delivery Settings", noindex: true },
   { pattern: "/admin/courier-settings", render: lazyPage(() => import("../pages/adminCourierSettings.js"), (m) => m.renderAdminCourierSettings), title: "Courier Settings", noindex: true },
   // Milestone 206.7: internal product costs and profit (ADMIN role only).

@@ -8,6 +8,56 @@
 import { EnquiryStatus, EnquiryType, OrderStatus, PaymentMethod, PaymentStatus, Prisma, ProductStatus } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
 import { whereForFulfilmentView, type FulfilmentView } from "./courierFulfilment.service.js";
+import { CheckoutState, PaymentExceptionStatus } from "@prisma/client";
+
+// --- Milestone 207: checkout views -------------------------------------------------
+// Admin's order list defaults to genuine, confirmed orders. Provisional
+// checkouts, abandoned (expired) checkouts, payment exceptions and internal
+// test orders each have their own view. checkoutState is nullable (every
+// order before Milestone 207 is null), so "legacy or X" is written as an OR.
+
+export const CHECKOUT_VIEWS = ["confirmed", "bank_transfer", "payment_attempts", "abandoned", "exceptions", "test", "all"] as const;
+export type CheckoutView = (typeof CHECKOUT_VIEWS)[number];
+
+export function isCheckoutView(value: unknown): value is CheckoutView {
+  return typeof value === "string" && (CHECKOUT_VIEWS as readonly string[]).includes(value);
+}
+
+const notClosed: Prisma.OrderWhereInput = { status: { notIn: [OrderStatus.CANCELLED, OrderStatus.REFUNDED] } };
+
+export function whereForCheckoutView(view: CheckoutView): Prisma.OrderWhereInput {
+  switch (view) {
+    case "confirmed":
+      return { isTestOrder: false, paymentStatus: PaymentStatus.PAID, OR: [{ checkoutState: null }, { checkoutState: CheckoutState.CONFIRMED }] };
+    case "bank_transfer":
+      return { ...notClosed, isTestOrder: false, paymentMethod: PaymentMethod.BANK_TRANSFER, paymentStatus: { not: PaymentStatus.PAID } };
+    case "payment_attempts":
+      return {
+        ...notClosed,
+        isTestOrder: false,
+        paymentMethod: PaymentMethod.PAYFAST,
+        paymentStatus: { not: PaymentStatus.PAID },
+        OR: [{ checkoutState: null }, { checkoutState: CheckoutState.AWAITING_PAYMENT }],
+      };
+    case "abandoned":
+      return { isTestOrder: false, checkoutState: CheckoutState.EXPIRED };
+    case "exceptions":
+      return { OR: [{ checkoutState: CheckoutState.PAYMENT_EXCEPTION }, { paymentExceptions: { some: { status: PaymentExceptionStatus.OPEN } } }] };
+    case "test":
+      return { isTestOrder: true };
+    case "all":
+      return {};
+  }
+}
+
+export async function countCheckoutViews(): Promise<Record<CheckoutView, number>> {
+  const counts = await Promise.all(CHECKOUT_VIEWS.map((view) => prisma.order.count({ where: whereForCheckoutView(view) })));
+  return Object.fromEntries(CHECKOUT_VIEWS.map((view, index) => [view, counts[index]])) as Record<CheckoutView, number>;
+}
+
+// Orders that are real business: not a test, and not a checkout that never
+// became an order. Used by the dashboard counts and revenue.
+const genuineOrder: Prisma.OrderWhereInput = { isTestOrder: false, OR: [{ checkoutState: null }, { checkoutState: CheckoutState.CONFIRMED }] };
 
 const RECENT_ORDERS_LIMIT = 10;
 const RECENT_ENQUIRIES_LIMIT = 10;
@@ -49,6 +99,10 @@ const orderListSelect = {
   containsPreorder: true,
   latestPreorderReleaseAt: true,
   deliveryMethod: true,
+  // Milestone 207: list badges.
+  checkoutState: true,
+  isTestOrder: true,
+  reservationExpiresAt: true,
 } satisfies Prisma.OrderSelect;
 
 type OrderListRow = Prisma.OrderGetPayload<{ select: typeof orderListSelect }>;
@@ -67,6 +121,9 @@ export interface AdminOrderListItem {
   containsPreorder: boolean;
   latestPreorderReleaseAt: Date | null;
   deliveryMethod: string;
+  checkoutState: string | null;
+  isTestOrder: boolean;
+  reservationExpiresAt: Date | null;
 }
 
 function toAdminOrderListItem(order: OrderListRow): AdminOrderListItem {
@@ -84,6 +141,9 @@ function toAdminOrderListItem(order: OrderListRow): AdminOrderListItem {
     containsPreorder: order.containsPreorder,
     latestPreorderReleaseAt: order.latestPreorderReleaseAt,
     deliveryMethod: order.deliveryMethod,
+    checkoutState: order.checkoutState ?? null,
+    isTestOrder: order.isTestOrder ?? false,
+    reservationExpiresAt: order.reservationExpiresAt ?? null,
   };
 }
 
@@ -170,6 +230,10 @@ export interface AdminDashboardOverview {
     totalOrders: number;
     pendingOrders: number;
     paidOrders: number;
+    // Milestone 207.
+    awaitingBankTransfer: number;
+    openPaymentExceptions: number;
+    testOrders: number;
   };
   // Genuine revenue, not an estimate: the sum of Order.total (the
   // backend's own final, authoritative figure — subtotal + giftWrap +
@@ -186,18 +250,23 @@ export interface AdminDashboardOverview {
 }
 
 export async function getDashboardOverview(): Promise<AdminDashboardOverview> {
-  const [totalOrders, pendingOrders, paidOrders, paidRevenueAggregate, recentOrders, recentEnquiries, lowStockProducts] = await Promise.all([
-    prisma.order.count(),
-    prisma.order.count({ where: { paymentStatus: PaymentStatus.PENDING } }),
-    prisma.order.count({ where: { paymentStatus: PaymentStatus.PAID } }),
-    prisma.order.aggregate({ where: { paymentStatus: PaymentStatus.PAID }, _sum: { total: true } }),
-    prisma.order.findMany({ select: orderListSelect, orderBy: { createdAt: "desc" }, take: RECENT_ORDERS_LIMIT }),
+  // Milestone 207: test orders and provisional checkouts that never became
+  // orders are left out of every figure here, including revenue.
+  const [totalOrders, pendingOrders, paidOrders, paidRevenueAggregate, recentOrders, recentEnquiries, lowStockProducts, awaitingBankTransfer, openPaymentExceptions, testOrders] = await Promise.all([
+    prisma.order.count({ where: genuineOrder }),
+    prisma.order.count({ where: { ...genuineOrder, paymentStatus: PaymentStatus.PENDING } }),
+    prisma.order.count({ where: { ...genuineOrder, paymentStatus: PaymentStatus.PAID } }),
+    prisma.order.aggregate({ where: { ...genuineOrder, paymentStatus: PaymentStatus.PAID }, _sum: { total: true } }),
+    prisma.order.findMany({ where: genuineOrder, select: orderListSelect, orderBy: { createdAt: "desc" }, take: RECENT_ORDERS_LIMIT }),
     prisma.enquiry.findMany({ select: enquiryListSelect, orderBy: { createdAt: "desc" }, take: RECENT_ENQUIRIES_LIMIT }),
     getLowStockProducts(),
+    prisma.order.count({ where: whereForCheckoutView("bank_transfer") }),
+    prisma.paymentException.count({ where: { status: PaymentExceptionStatus.OPEN } }),
+    prisma.order.count({ where: { isTestOrder: true } }),
   ]);
 
   return {
-    counts: { totalOrders, pendingOrders, paidOrders },
+    counts: { totalOrders, pendingOrders, paidOrders, awaitingBankTransfer, openPaymentExceptions, testOrders },
     paidRevenueTotal: paidRevenueAggregate._sum.total?.toNumber() ?? 0,
     recentOrders: recentOrders.map(toAdminOrderListItem),
     recentEnquiries: recentEnquiries.map(toAdminEnquiryListItem),
@@ -213,6 +282,8 @@ export interface AdminOrderListFilters {
   paymentStatus?: PaymentStatus;
   // Milestone 206: fulfilment views (see courierFulfilment.service.ts).
   view?: FulfilmentView;
+  // Milestone 207: checkout views (see whereForCheckoutView above).
+  checkoutView?: CheckoutView;
 }
 
 export interface AdminOrderListResult {
@@ -228,6 +299,7 @@ export async function listOrdersForAdmin(filters: AdminOrderListFilters): Promis
   if (filters.status) conditions.push({ status: filters.status });
   if (filters.paymentStatus) conditions.push({ paymentStatus: filters.paymentStatus });
   if (filters.view) conditions.push(whereForFulfilmentView(filters.view));
+  if (filters.checkoutView) conditions.push(whereForCheckoutView(filters.checkoutView));
   const where: Prisma.OrderWhereInput = conditions.length ? { AND: conditions } : {};
 
   const [total, orders] = await Promise.all([

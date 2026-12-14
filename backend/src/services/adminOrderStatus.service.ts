@@ -18,6 +18,7 @@ import type { OrderEmailData } from "./email/email.types.js";
 import * as notificationEngine from "./notificationEngine.service.js";
 import { scheduleProductReviewRequestForDeliveredOrder } from "./productReviewRequest.service.js";
 import { releasePreorderDiscountRedemption } from "./preorderDiscountRedemption.service.js";
+import { releaseReservationOnAdminCancel } from "./checkoutLifecycle.service.js";
 
 // A business-rule failure (order not found, invalid status, disallowed
 // transition, invalid note) — distinct from an unexpected error, so
@@ -268,6 +269,13 @@ export async function updateOrderStatus(
       // (cancelled after payment but before fulfilment) — a no-op for
       // any order with no redemption row at all.
       await releasePreorderDiscountRedemption(tx, order.id);
+
+      // Milestone 207: an order created under the provisional checkout
+      // lifecycle also gives its stock and coupon back, exactly once.
+      // Historical orders (checkoutState null) are never restocked here.
+      if (order.checkoutState) {
+        await releaseReservationOnAdminCancel(tx, order.id, order.orderNumber);
+      }
     }
 
     const historyRow = await tx.orderStatusHistory.create({

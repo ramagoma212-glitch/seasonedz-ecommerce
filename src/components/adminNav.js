@@ -41,6 +41,8 @@ const NAV_LINKS = [
   // Milestone 205: delivery fees and the free-delivery threshold —
   // previously hardcoded config/*.ts constants, now admin-editable.
   { key: "delivery", href: "/admin/delivery-settings", label: "Delivery" },
+  // Milestone 207: checkout payment lifecycle settings.
+  { key: "checkout", href: "/admin/checkout-settings", label: "Checkout" },
   // Milestone 206: Courier Guy connection, booking rules, packaging, costs.
   { key: "courier", href: "/admin/courier-settings", label: "Courier" },
   // Milestone 206.7: internal product costs and profit. ADMIN only

@@ -12,6 +12,14 @@ import { scheduleNotification, cancelPendingNotificationByDedupeKey, type LazyRe
 // Brief section 32's own recommended V1 delay.
 const ABANDONMENT_DELAY_MS = 2 * 60 * 60 * 1000;
 
+// Milestone 207: automatic abandoned checkout reminder emails are
+// switched off by owner decision. Checkout intents are still captured
+// (for the Admin abandoned checkouts view), but no reminder is
+// scheduled, and any reminder already queued is cancelled instead of
+// sent. Turning this back on is a separate, owner-approved change.
+// Exposed as a mutable object only so the tests can cover both states.
+export const abandonedCheckoutReminderPolicy = { enabled: false };
+
 // productSlug (never the internal database id) — matching this whole
 // frontend's own established "product identity = slug" convention,
 // same as subscribeToStockAlert()/addToWishlist() (stockAlert.service.ts/
@@ -77,6 +85,8 @@ export async function captureCheckoutIntent(params: { email: unknown; customerId
     data: { email, customerId: params.customerId, cartSnapshot: items as unknown as Prisma.InputJsonValue, recoveryToken, status: CheckoutIntentStatus.ACTIVE },
   });
 
+  if (!abandonedCheckoutReminderPolicy.enabled) return;
+
   await scheduleNotification({
     eventType: "ABANDONED_CHECKOUT_REMINDER",
     templateName: "abandoned-checkout-reminder",
@@ -120,6 +130,10 @@ export async function markCheckoutIntentRecovered(email: string): Promise<void> 
 // orderNumber/affiliateId/productId reference fields don't cleanly fit
 // "which CheckoutIntent was this."
 export async function renderAbandonedCheckoutReminderContent(row: { dedupeKey: string; recipientCustomerId: string | null }): Promise<LazyRenderOutcome> {
+  if (!abandonedCheckoutReminderPolicy.enabled) {
+    return { kind: "cancel", reason: "Abandoned checkout reminder emails are switched off (Milestone 207)." };
+  }
+
   const intentId = row.dedupeKey.split(":")[1];
   if (!intentId) {
     return { kind: "cancel", reason: "Malformed dedupeKey — no CheckoutIntent id." };

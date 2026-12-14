@@ -64,6 +64,9 @@ import { clearReferralAttribution, markReferralAttributionPendingOrder } from ".
 import { submitEnquiry } from "./api/enquiriesApi.js";
 import { subscribeToNewsletter } from "./api/newsletterApi.js";
 import { retryPayfastPayment } from "./payfastRetry.js";
+import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalCheckout, saveCheckoutDraft, loadCheckoutDraft, CHECKOUT_DRAFT_FIELDS } from "./provisionalCheckout.js";
+import { releaseCheckout } from "./api/checkoutApi.js";
+import { setupAdminCheckoutActions } from "./adminCheckoutActions.js";
 import {
   registerCustomer,
   loginCustomer,
@@ -440,10 +443,16 @@ function mountApp() {
       setupAdminAudienceActions();
       setupAdminContextPreviewForm();
       setupMarketingLinkBuilder();
+      // Milestone 207: checkout lifecycle admin actions.
+      setupAdminCheckoutActions();
     });
   }
 
   window.addEventListener("popstate", onRouteChange);
+  // Milestone 207: see restoreCheckoutAfterPayment().
+  window.addEventListener("seasonedz:navigation", (event) => {
+    if (event.detail?.path === "/checkout") restoreCheckoutAfterPayment();
+  });
   onRouteChange();
   updateHeaderCounters();
 }
@@ -726,6 +735,8 @@ function setupProductActions() {
       adjustQuantity(actionEl, action === "qty-increase" ? 1 : -1);
     } else if (action === "retry-payfast") {
       handleRetryPayfast(actionEl);
+    } else if (action === "provisional-try-again") {
+      handleProvisionalTryAgain(actionEl);
     } else if (action === "admin-logout") {
       handleAdminLogout();
     } else if (action === "admin-logout-all") {
@@ -1990,6 +2001,19 @@ async function handleCheckoutSubmit(form) {
     const response = await createOrder(payload);
     const orderNumber = response.data.orderNumber;
 
+    // Milestone 207: a provisional PayFast checkout keeps the cart, the
+    // locker and the form details until the backend confirms payment (see
+    // js/provisionalCheckout.js). Only the purchased quantities are taken
+    // out of the cart then, on the payment result page.
+    const checkout = response.data.checkout;
+    if (checkout?.provisional && checkout.token) {
+      saveProvisionalCheckout({ orderNumber, token: checkout.token, reservationExpiresAt: checkout.reservationExpiresAt });
+      saveCheckoutDraft(data, form.dataset.couponCode || null);
+      markReferralAttributionPendingOrder(orderNumber);
+      await redirectToPayfast(orderNumber, form, { provisional: true });
+      return;
+    }
+
     clearCart();
     // Milestone 206.10: the order holds the locker now; a later checkout
     // in this tab starts fresh.
@@ -2055,10 +2079,17 @@ async function handleCheckoutSubmit(form) {
 // order already exists and the cart is cleared, so the form is replaced
 // with a visible error whose retry button re-initiates this same order
 // rather than letting a resubmit create a duplicate.
-async function redirectToPayfast(orderNumber, form) {
+async function redirectToPayfast(orderNumber, form, { provisional = false } = {}) {
   try {
     await retryPayfastPayment(orderNumber, "checkout");
   } catch (error) {
+    if (provisional) {
+      // Milestone 207: nothing was charged and the cart is still saved.
+      trackPaymentInitiationFailed(error instanceof ApiError ? error.status : null);
+      const message = error instanceof ApiError ? error.message : "We could not connect to PayFast right now.";
+      showCheckoutFormBanner(form, `We could not open PayFast. ${message} You have not been charged and your cart is still saved. Please try again.`);
+      return;
+    }
     trackPaymentInitiationFailed(error instanceof ApiError ? error.status : null);
     const message =
       error instanceof ApiError
@@ -2089,6 +2120,88 @@ async function redirectToPayfast(orderNumber, form) {
 // components/payfastRetry.js's error span), never marking anything as
 // failed/cancelled itself — only the backend's notify route can ever
 // do that.
+// Milestone 207: "Try again" after a payment attempt the backend has
+// settled as not paid. The old checkout is released (its stock and coupon
+// go back) and the customer returns to checkout with the cart, delivery
+// choice and details still saved, so everything is checked again there.
+async function handleProvisionalTryAgain(buttonEl) {
+  const orderNumber = buttonEl.dataset.orderNumber;
+  const record = orderNumber ? getProvisionalCheckout(orderNumber) : null;
+  const errorEl = document.querySelector("[data-try-again-error]");
+  if (errorEl) {
+    errorEl.hidden = true;
+    errorEl.textContent = "";
+  }
+  if (!record) {
+    navigateTo("/checkout");
+    return;
+  }
+  buttonEl.disabled = true;
+  try {
+    await releaseCheckout(orderNumber, record.token);
+    clearProvisionalCheckout(orderNumber);
+    navigateTo("/checkout");
+  } catch (error) {
+    buttonEl.disabled = false;
+    if (error instanceof ApiError && error.status === 404) {
+      clearProvisionalCheckout(orderNumber);
+      navigateTo("/checkout");
+      return;
+    }
+    if (errorEl) {
+      errorEl.hidden = false;
+      errorEl.textContent = error instanceof ApiError ? error.message : "We could not reach the order system. Please try again in a moment.";
+    }
+  }
+}
+
+// Milestone 207: on the checkout page, bring back the details saved before
+// a provisional PayFast attempt (this tab only), and point out a payment
+// that is still in progress so the customer checks it before paying again.
+function restoreCheckoutAfterPayment() {
+  const form = document.getElementById("checkout-form");
+  if (!form) return;
+
+  const pending = getProvisionalCheckout();
+  if (pending && !form.querySelector("[data-provisional-banner]")) {
+    const banner = document.createElement("div");
+    banner.className = "demo-notice";
+    banner.setAttribute("data-provisional-banner", "");
+    banner.setAttribute("role", "status");
+    const safeOrder = escapeHtml(pending.orderNumber);
+    banner.innerHTML = `<span class="demo-notice__icon" aria-hidden="true">&#8505;</span><div><strong>You have a payment in progress</strong><p>You started paying for order ${safeOrder}. Please <a href="/payment-success?orderNumber=${encodeURIComponent(pending.orderNumber)}">check its status</a> before paying again, so you are never charged twice.</p></div>`;
+    form.prepend(banner);
+  }
+
+  const draft = loadCheckoutDraft();
+  if (!draft) return;
+  for (const field of CHECKOUT_DRAFT_FIELDS) {
+    const value = draft[field];
+    if (!value) continue;
+    const inputs = form.querySelectorAll(`[name="${field}"]`);
+    if (!inputs.length) continue;
+    const first = inputs[0];
+    if (first.type === "radio") {
+      const radio = [...inputs].find((input) => input.value === value);
+      if (radio && !radio.checked) {
+        radio.checked = true;
+        radio.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    } else if (!first.value) {
+      first.value = value;
+      first.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+  if (draft.couponCode && !form.dataset.couponCode) {
+    const applyForm = document.querySelector("[data-coupon-apply-form]");
+    const codeInput = applyForm?.querySelector("#couponCodeInput");
+    if (applyForm && codeInput) {
+      codeInput.value = draft.couponCode;
+      handleCouponApply(applyForm);
+    }
+  }
+}
+
 async function handleRetryPayfast(buttonEl) {
   const orderNumber = buttonEl.dataset.orderNumber;
   if (!orderNumber) return;

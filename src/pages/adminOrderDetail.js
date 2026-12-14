@@ -22,6 +22,7 @@ import {
   renderAdminRedirecting,
 } from "../js/adminGuard.js";
 import { renderAdminNav } from "../components/adminNav.js";
+import { getOrderCheckoutDetail } from "../js/api/adminCheckoutApi.js";
 import { formatCurrency, formatDate, formatDateTime, humanizeEnum, renderStatusBadge } from "../js/adminFormat.js";
 import { escapeHtml } from "../js/search.js";
 import { preorderAvailabilityText } from "../js/preorder.js";
@@ -392,16 +393,82 @@ function renderStatusHistoryTimeline(history) {
   `;
 }
 
+// --- Milestone 207: checkout and payment attempts ------------------------------
+
+const CHECKOUT_STATE_TEXT = {
+  AWAITING_PAYMENT: "Provisional checkout, waiting for payment. Not a confirmed order yet.",
+  CONFIRMED: "Confirmed by a verified payment.",
+  EXPIRED: "Checkout ended without payment. Not an order.",
+  PAYMENT_EXCEPTION: "A payment needs review. See Payment exceptions.",
+};
+
+const ATTEMPT_STATUS_TEXT = {
+  INITIATED: "Not yet confirmed either way",
+  COMPLETE: "Paid",
+  FAILED: "Failed (PayFast)",
+  CANCELLED: "Cancelled (PayFast)",
+  NOT_PAID_CONFIRMED: "Confirmed not paid",
+};
+
+function renderCheckoutPanel(orderNumber, detail) {
+  if (!detail) return "";
+  const safeOrder = escapeHtml(orderNumber);
+  const attempts = detail.attempts || [];
+  const events = detail.events || [];
+  const openExceptions = (detail.exceptions || []).filter((x) => x.status === "OPEN");
+  return `
+    <div class="order-confirmation__card admin-checkout-panel">
+      <h3>Checkout and payment attempts</h3>
+      ${detail.isTestOrder ? `<div class="form-banner form-banner--error">Internal test order${detail.testNote ? `: ${escapeHtml(detail.testNote)}` : ""}. Left out of confirmed orders, revenue, profit and fulfilment.</div>` : ""}
+      <p>${detail.checkoutState ? escapeHtml(CHECKOUT_STATE_TEXT[detail.checkoutState] || detail.checkoutState) : "Placed before the Milestone 207 checkout lifecycle (historical order)."}
+      ${detail.reservationExpiresAt && detail.checkoutState === "AWAITING_PAYMENT" ? ` Stock held until ${formatDateTime(detail.reservationExpiresAt)}.` : ""}
+      ${detail.reservationReleasedAt ? ` Reservation released ${formatDateTime(detail.reservationReleasedAt)}.` : ""}</p>
+      ${openExceptions.length ? `<p><a href="/admin/payment-exceptions">${openExceptions.length} open payment exception${openExceptions.length === 1 ? "" : "s"}</a></p>` : ""}
+      ${
+        attempts.length
+          ? `<div class="admin-table-wrap"><table class="admin-table">
+              <thead><tr><th>Reference</th><th>Amount</th><th>Started</th><th>Result</th><th></th></tr></thead>
+              <tbody>${attempts
+                .map(
+                  (a) => `<tr>
+                    <td>${escapeHtml(a.reference)}</td>
+                    <td>${formatCurrency(a.amount)}</td>
+                    <td>${formatDateTime(a.initiatedAt)}${a.cancelReturnedAt ? "<br>Returned via cancel link" : ""}</td>
+                    <td>${escapeHtml(ATTEMPT_STATUS_TEXT[a.status] || a.status)}${a.resolvedBy ? `<br><small>${escapeHtml(a.resolvedBy)}</small>` : ""}</td>
+                    <td>${a.status === "INITIATED" ? `<button type="button" class="btn btn--secondary btn--sm" data-action="confirm-attempt-not-paid" data-reference="${escapeHtml(a.reference)}">Confirm not paid</button>` : ""}</td>
+                  </tr>`
+                )
+                .join("")}</tbody></table></div>`
+          : ""
+      }
+      ${
+        events.length
+          ? `<details><summary>Checkout history (${events.length})</summary><ul>${events
+              .map((e) => `<li>${formatDateTime(e.createdAt)}: ${escapeHtml(e.message)}</li>`)
+              .join("")}</ul></details>`
+          : ""
+      }
+      <p>
+        <button type="button" class="btn btn--secondary btn--sm" data-action="toggle-test-order" data-order-number="${safeOrder}" data-is-test="${detail.isTestOrder ? "true" : "false"}">${detail.isTestOrder ? "Unmark test order" : "Mark as internal test order"}</button>
+      </p>
+      <p class="form-banner form-banner--error" data-checkout-panel-error hidden></p>
+    </div>
+  `;
+}
+
 export async function renderAdminOrderDetail({ orderNumber } = {}) {
   if (!orderNumber) return renderNotFound("");
 
   try {
-    const [orderResponse, historyResponse, profilesResponse] = await Promise.all([
+    const [orderResponse, historyResponse, profilesResponse, checkoutResponse] = await Promise.all([
       getAdminOrder(orderNumber),
       getAdminOrderStatusHistory(orderNumber),
       // Packaging presets are a convenience; the panel works without them.
       listPackagingProfiles().catch(() => null),
+      // Milestone 207: payment attempts and checkout history (optional).
+      getOrderCheckoutDetail(orderNumber).catch(() => null),
     ]);
+    const checkoutDetail = checkoutResponse?.data || null;
     const packagingProfiles = profilesResponse?.data?.profiles || [];
     const order = orderResponse.data;
     const statusHistory = historyResponse.data.statusHistory;
@@ -427,6 +494,8 @@ export async function renderAdminOrderDetail({ orderNumber } = {}) {
         }
 
         ${successMessage ? `<div class="form-banner form-banner--success">${escapeHtml(successMessage)}</div>` : ""}
+
+        ${renderCheckoutPanel(order.orderNumber, checkoutDetail)}
 
         <div class="admin-order-detail__grid">
           <div class="order-confirmation__card">

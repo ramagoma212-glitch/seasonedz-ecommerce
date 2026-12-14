@@ -18,6 +18,15 @@ import { getPreorderProgrammeSettings } from "./preorderProgrammeSettings.servic
 import { hasActivePreorderDiscountRedemption, reservePreorderDiscount } from "./preorderDiscountRedemption.service.js";
 import { resolveCouponForOrder, redeemCoupon } from "./coupon.service.js";
 import { scheduleProductReviewRequestForDigitalOrder } from "./productReviewRequest.service.js";
+import {
+  CheckoutLifecycleError,
+  createCheckoutToken,
+  getCheckoutSettings,
+  prepareForNewProvisionalCheckout,
+  recordCheckoutEvent,
+  triggerOpportunisticHousekeeping,
+} from "./checkoutLifecycle.service.js";
+import { CheckoutState } from "@prisma/client";
 
 // A business-rule failure (product not found/inactive/out of stock,
 // insufficient stock, etc.) — distinct from an unexpected error, so
@@ -820,8 +829,33 @@ export function assertLockerChoice(input: Pick<ValidatedOrderInput, "deliveryMet
   if (result !== "ok") throw new OrderError(LOCKER_CHOICE_MESSAGES[result]);
 }
 
-export async function createOrder(input: ValidatedOrderInput, customerId: string | null = null): Promise<OrderOutput> {
+// Milestone 207: present only on a provisional PayFast checkout. The raw
+// token is returned once, to the customer's own browser, and never stored.
+export interface ProvisionalCheckoutOutput {
+  token: string;
+  reservationExpiresAt: string;
+}
+
+export async function createOrder(input: ValidatedOrderInput, customerId: string | null = null): Promise<OrderOutput & { provisionalCheckout?: ProvisionalCheckoutOutput }> {
   assertLockerChoice(input, courierGuyConfig.enabled && courierGuyConfig.lockerPickerEnabled && Boolean(courierGuyConfig.apiKey));
+
+  // Milestone 207: with provisional checkout switched on in Admin, a PayFast
+  // order is a provisional payment record until a verified ITN confirms it.
+  // Any earlier provisional checkout by the same customer is released first
+  // (so its stock and single-use coupon are free again), unless its payment
+  // is still uncertain, in which case this checkout is refused.
+  const checkoutSettings = input.paymentMethod === PaymentMethod.PAYFAST ? await getCheckoutSettings() : null;
+  const provisionalRequested = Boolean(checkoutSettings?.provisionalCheckoutEnabled);
+  if (provisionalRequested) {
+    triggerOpportunisticHousekeeping();
+    try {
+      await prepareForNewProvisionalCheckout(input.customer.email);
+    } catch (error) {
+      if (error instanceof CheckoutLifecycleError) throw new OrderError(error.message, error.statusCode);
+      throw error;
+    }
+  }
+
   const verifiedItems = await verifyItems(input.items);
 
   const subtotal = verifiedItems.reduce((sum, item) => sum.plus(item.lineTotal), new Prisma.Decimal(0));
@@ -951,6 +985,11 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
   const isZeroTotalOrder = total.lte(0);
   const paidAt = isZeroTotalOrder ? new Date() : null;
 
+  // A zero-total order needs no payment, so it is never provisional.
+  const isProvisional = provisionalRequested && !isZeroTotalOrder;
+  const checkoutToken = isProvisional ? createCheckoutToken() : null;
+  const reservationExpiresAt = isProvisional && checkoutSettings ? new Date(Date.now() + checkoutSettings.reservationMinutes * 60 * 1000) : null;
+
   const orderNumber = await generateOrderNumber();
 
   // timeout raised from Prisma's 5s default — each query in this
@@ -1029,6 +1068,9 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
         paymentStatus: isZeroTotalOrder ? PaymentStatus.PAID : PaymentStatus.PENDING,
         fulfilmentStatus: FulfilmentStatus.NOT_STARTED,
         paymentMethod: isZeroTotalOrder ? PaymentMethod.MANUAL : input.paymentMethod,
+        ...(isProvisional && checkoutToken
+          ? { checkoutState: CheckoutState.AWAITING_PAYMENT, reservationExpiresAt, checkoutTokenHash: checkoutToken.hash }
+          : {}),
         subtotal,
         giftWrapTotal,
         deliveryFee: chargedDeliveryFee,
@@ -1258,6 +1300,14 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
       }
     }
 
+    if (isProvisional) {
+      await recordCheckoutEvent(tx, {
+        orderId: createdOrder.id,
+        type: "CREATED",
+        message: `Provisional checkout created. Stock and discounts are reserved until ${reservationExpiresAt?.toISOString()} unless payment is confirmed.`,
+      });
+    }
+
     return createdOrder;
   }, { timeout: 20000 });
 
@@ -1271,7 +1321,11 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
     void scheduleProductReviewRequestForDigitalOrder(order.orderNumber, paidAt as Date).catch(() => {});
   }
 
-  return toOrderOutput(order);
+  const output = toOrderOutput(order);
+  if (isProvisional && checkoutToken && reservationExpiresAt) {
+    return { ...output, provisionalCheckout: { token: checkoutToken.token, reservationExpiresAt: reservationExpiresAt.toISOString() } };
+  }
+  return output;
 }
 
 export async function getOrderByNumber(orderNumber: string): Promise<OrderOutput | null> {

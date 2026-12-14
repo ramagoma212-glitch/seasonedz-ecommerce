@@ -924,8 +924,14 @@ test.describe("Admin order views, Courier Settings and Courier Costs", () => {
       });
     });
     await page.goto("/admin/orders?view=awaiting_packing");
-    await expect(page.locator(".admin-view-tabs__tab.is-active")).toContainText("Awaiting packing");
-    await expect(page.locator(".admin-view-tabs")).toContainText("Customer collection 4");
+    // Milestone 207: the page also has a row of checkout record tabs above
+    // this one, so the fulfilment row is picked by its own label.
+    const fulfilmentTabs = page.locator('nav.admin-view-tabs[aria-label="Order views"]');
+    await expect(fulfilmentTabs.locator(".admin-view-tabs__tab.is-active")).toContainText("Awaiting packing");
+    await expect(fulfilmentTabs).toContainText("Customer collection 4");
+    // A fulfilment view is chosen instead of a checkout record view.
+    await expect(page.locator('nav.admin-view-tabs[aria-label="Order records"]')).toBeVisible();
+    await expect(page.locator('nav.admin-view-tabs[aria-label="Order records"] .admin-view-tabs__tab.is-active')).toHaveCount(0);
     expect(requested).toContain("awaiting_packing");
   });
 

@@ -57,7 +57,9 @@ export async function initiatePayfastPaymentHandler(req: Request, res: Response,
     const context: PayfastInitiationContext | undefined =
       rawContext === "checkout" || rawContext === "retry" ? rawContext : undefined;
 
-    const result = await initiatePayfastPayment(orderNumber, context);
+    // Milestone 207: a provisional checkout also needs the customer's own
+    // checkout token (checked in payfast.service.ts). Legacy orders ignore it.
+    const result = await initiatePayfastPayment(orderNumber, context, body.checkoutToken);
 
     sendSuccess(res, {
       message: "PayFast payment prepared successfully",

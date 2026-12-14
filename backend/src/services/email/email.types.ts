@@ -31,6 +31,9 @@ export type EmailTemplateName =
   | "out-for-delivery"
   | "delivered"
   | "admin-delivery-exception"
+  // Milestone 207: internal admin alerts.
+  | "payment-exception-alert"
+  | "bank-transfer-follow-up"
   // Milestone 206.15.
   | "admin-courier-automation"
   | "affiliate-application-received"
