@@ -23,6 +23,7 @@ import {
   createCheckoutToken,
   getCheckoutSettings,
   prepareForNewProvisionalCheckout,
+  assertNoUnresolvedPayment,
   recordCheckoutEvent,
   triggerOpportunisticHousekeeping,
 } from "./checkoutLifecycle.service.js";
@@ -984,6 +985,18 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
   // real priced cart, since the condition is the total, not the input.
   const isZeroTotalOrder = total.lte(0);
   const paidAt = isZeroTotalOrder ? new Date() : null;
+
+  // Milestone 207: no second paid order, by any payment method, while one
+  // of this customer's PayFast payments is unresolved (see
+  // assertNoUnresolvedPayment). A zero-total order pays nothing.
+  if (!isZeroTotalOrder) {
+    try {
+      await assertNoUnresolvedPayment(input.customer.email, customerId);
+    } catch (error) {
+      if (error instanceof CheckoutLifecycleError) throw new OrderError(error.message, error.statusCode);
+      throw error;
+    }
+  }
 
   // A zero-total order needs no payment, so it is never provisional.
   const isProvisional = provisionalRequested && !isZeroTotalOrder;

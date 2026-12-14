@@ -263,16 +263,57 @@ test("cancel return is not proof: no new charge until reconciled; expiry never u
   assert.equal(status.canStartNewPayment, false);
   await assert.rejects(lifecycle.releaseForNewCheckout(third.order.orderNumber, third.token), (e: unknown) => e instanceof lifecycle.CheckoutLifecycleError && e.statusCode === 409);
   await assert.rejects(createOrder(orderInput(third.p.slug, 1, { email: thirdEmail })), (e: unknown) => e instanceof OrderError && e.statusCode === 409);
-  // Bank transfer is not a PayFast charge and stays available.
-  const bank = await createOrder(orderInput(third.p.slug, 1, { email: thirdEmail, method: "BANK_TRANSFER" }));
-  assert.equal(bank.provisionalCheckout ?? null, null);
+  // Switching to bank transfer is refused too: it could mean paying twice.
+  await assert.rejects(createOrder(orderInput(third.p.slug, 1, { email: thirdEmail.toUpperCase(), method: "BANK_TRANSFER" })), (e: unknown) => e instanceof OrderError && e.statusCode === 409 && /still waiting to hear about/.test(e.message));
   // A payment that still arrives is held for review, never rejected.
   const held = await processPayfastNotification(itn(`${third.order.orderNumber}-A1`, "100.00", "COMPLETE", uid("pf")), fakeReq);
   assert.match(held.message, /late payment recorded/i);
   assert.equal((await orderRow(third.order.orderNumber)).paymentExceptions[0]?.type, "PAID_AFTER_EXPIRY");
-  // Once reconciled by PayFast's notification, the same customer can use PayFast again.
+  // While that payment is under review, no new paid order either; once the store accepts it, the customer can buy again.
+  await assert.rejects(createOrder(orderInput(third.p.slug, 1, { email: thirdEmail })), (e: unknown) => e instanceof OrderError && e.statusCode === 409 && /our team is checking/.test(e.message));
+  const exceptionId = (await orderRow(third.order.orderNumber)).paymentExceptions[0]!.id;
+  await lifecycle.acceptPaymentException(exceptionId, "admin@example.invalid", "Paid in the PayFast dashboard.");
+  assert.equal((await orderRow(third.order.orderNumber)).checkoutState, CheckoutState.CONFIRMED);
+  await settle();
   const fourth = await provisionalOrder(5, 1, { email: thirdEmail });
   assert.ok(fourth.order.provisionalCheckout);
+});
+
+test("no second paid order by any payment method while a PayFast payment is unresolved", async () => {
+  const email = `${uid("anymethod")}@example.invalid`;
+  const { p, order, token } = await provisionalOrder(10, 1, { email });
+  await initiatePayfastPayment(order.orderNumber, "checkout", token);
+  const before = await stockOf(p.id);
+
+  // Unanswered attempt: bank transfer and PayFast are both refused; no order, no stock taken.
+  for (const method of ["BANK_TRANSFER", "PAYFAST"] as const) {
+    await assert.rejects(createOrder(orderInput(p.slug, 1, { email, method })), (e: unknown) => e instanceof OrderError && e.statusCode === 409, method);
+  }
+  assert.equal(await stockOf(p.id), before);
+  assert.equal(await prisma.order.count({ where: { customerEmail: email } }), 1);
+
+  // Nothing to pay (100% coupon): allowed, nobody can pay twice.
+  const free = await coupon(null, "PERCENTAGE", "100");
+  const zero = await createOrder(orderInput(p.slug, 1, { email, method: "BANK_TRANSFER", couponCode: free.code }));
+  assert.equal((await orderRow(zero.orderNumber)).paymentStatus, PaymentStatus.PAID);
+
+  // Another customer is unaffected.
+  const other = await createOrder(orderInput(p.slug, 1, { method: "BANK_TRANSFER" }));
+  assert.ok(other.orderNumber);
+
+  // After the store confirms the attempt was not paid, bank transfer works.
+  await lifecycle.confirmAttemptNotPaid(`${order.orderNumber}-A1`, "admin@example.invalid", "PayFast dashboard shows no payment.");
+  const bank = await createOrder(orderInput(p.slug, 1, { email, method: "BANK_TRANSFER" }));
+  assert.equal(bank.provisionalCheckout ?? null, null);
+
+  // A payment held for review (paid after its checkout ended) also blocks a new paid order.
+  const heldEmail = `${uid("held")}@example.invalid`;
+  const held = await provisionalOrder(10, 1, { email: heldEmail });
+  await initiatePayfastPayment(held.order.orderNumber, "checkout", held.token);
+  await lifecycle.expireProvisionalOrder((await orderRow(held.order.orderNumber)).id, "test: reservation ended", "EXPIRED");
+  await processPayfastNotification(itn(`${held.order.orderNumber}-A1`, "100.00", "COMPLETE", uid("pf")), fakeReq);
+  assert.equal((await orderRow(held.order.orderNumber)).checkoutState, CheckoutState.PAYMENT_EXCEPTION);
+  await assert.rejects(createOrder(orderInput(held.p.slug, 1, { email: heldEmail, method: "BANK_TRANSFER" })), (e: unknown) => e instanceof OrderError && e.statusCode === 409 && /our team is checking/.test(e.message));
 });
 
 test("a new checkout supersedes the customer's earlier provisional order that never reached PayFast", async () => {

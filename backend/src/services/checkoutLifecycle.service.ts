@@ -641,20 +641,38 @@ export async function prepareForNewProvisionalCheckout(customerEmail: string): P
     }
     await expireProvisionalOrder(order.id, "The customer started a new checkout. This one is replaced.", "SUPERSEDED");
   }
+}
 
-  // A checkout whose reservation ended while PayFast never answered keeps
-  // its attempt unconfirmed. Until it is reconciled (PayFast notification,
-  // lookup or an admin's "Confirm not paid"), no new PayFast charge starts.
-  const ended = await prisma.order.findMany({
+// Called by createOrder() for every new order that has something to pay,
+// whatever the payment method (PayFast, bank transfer or any other). While
+// one of this customer's PayFast payments is unresolved, a second order
+// could mean paying twice, so it is refused. Unresolved means: an attempt
+// PayFast has not answered (even after its reservation ended), or a
+// payment that arrived and is held for review. It clears only through a
+// PayFast notification, an admin's "Confirm not paid" or accepted/resolved
+// exception, or a verified lookup. A zero-total order pays nothing and is
+// not checked.
+export async function assertNoUnresolvedPayment(customerEmail: string, customerId: string | null): Promise<void> {
+  const owner: Prisma.OrderWhereInput[] = [{ customerEmail: { equals: customerEmail.trim(), mode: "insensitive" } }];
+  if (customerId) owner.push({ customerId });
+  const candidates = await prisma.order.findMany({
     where: {
-      checkoutState: CheckoutState.EXPIRED,
-      customerEmail: { equals: customerEmail.trim(), mode: "insensitive" },
-      paymentAttempts: { some: { status: PaymentAttemptStatus.INITIATED } },
+      AND: [
+        { OR: owner },
+        { OR: [{ checkoutState: CheckoutState.PAYMENT_EXCEPTION }, { paymentAttempts: { some: { status: PaymentAttemptStatus.INITIATED } } }] },
+      ],
     },
-    select: { id: true, orderNumber: true },
+    select: { id: true, orderNumber: true, checkoutState: true },
+    orderBy: { createdAt: "desc" },
     take: 10,
   });
-  for (const order of ended) {
+  for (const order of candidates) {
+    if (order.checkoutState === CheckoutState.PAYMENT_EXCEPTION) {
+      throw new CheckoutLifecycleError(
+        `We have received a payment for your earlier order ${order.orderNumber} that our team is checking. To make sure you never pay twice, please contact Seasonedz Group before placing another order.`,
+        409
+      );
+    }
     const latest = await latestAttemptFor(order.id);
     if (latest?.status !== PaymentAttemptStatus.INITIATED) continue;
     const resolution = await settleUncertainAttempt(order, latest);
