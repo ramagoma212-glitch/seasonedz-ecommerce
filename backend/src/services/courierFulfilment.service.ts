@@ -35,6 +35,8 @@ import {
   isLockerPickerAvailable,
 } from "./courierGuy.service.js";
 import { automationStage, isAutomaticBookingActive, type AutomationStage } from "./courierAutomation.service.js";
+import { CONFIRMED_ORDER_WHERE, COURIER_COST_SELECT, resolveCourierCosts } from "./profitability.service.js";
+import { monthSpan, parseMonth } from "./analyticsPeriod.js";
 import {
   canApproveDispatch,
   getCourierSettings,
@@ -894,43 +896,34 @@ export interface CourierCostReport {
   totals: { deliveryCharged: number; estimatedCourierCost: number; actualCourierCost: number; packagingCost: number; profitOrLoss: number; ordersOverCharge: number };
 }
 
+// Milestone 208: months start at midnight South African time.
 export function parseReportMonth(raw: unknown, now: Date = new Date()): { month: string; start: Date; end: Date } {
-  const fallback = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-  const month = typeof raw === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(raw) ? raw : fallback;
-  const [year, m] = month.split("-").map(Number);
-  return { month, start: new Date(Date.UTC(year!, m! - 1, 1)), end: new Date(Date.UTC(year!, m!, 1)) };
+  const month = parseMonth(raw, now);
+  const { start, end } = monthSpan(month);
+  return { month, start, end };
 }
 
-// Covers courier orders booked in the month (actual spend), plus paid
-// courier orders not yet booked (so estimates show up early).
+// Milestone 208: the same orders and the same courier cost as the Profit
+// report (confirmed courier orders placed in the month, test, cancelled
+// and refunded orders excluded, every parcel of a multi-parcel shipment
+// counted), so the two pages can never disagree.
 export async function getCourierCostReport(rawMonth: unknown): Promise<CourierCostReport> {
   const { month, start, end } = parseReportMonth(rawMonth);
   const orders = await prisma.order.findMany({
-    where: {
-      deliveryMethod: courierMethods,
-      OR: [{ shipping: { is: { courierBookedAt: { gte: start, lt: end } } } }, { createdAt: { gte: start, lt: end }, paymentStatus: PaymentStatus.PAID }],
-    },
+    where: { AND: [CONFIRMED_ORDER_WHERE, { deliveryMethod: courierMethods, createdAt: { gte: start, lt: end } }] },
     orderBy: { createdAt: "asc" },
-    select: {
-      orderNumber: true,
-      createdAt: true,
-      deliveryMethod: true,
-      deliveryFee: true,
-      shipping: { select: { courierCost: true, courierEstimatedCost: true, packagingCost: true } },
-    },
+    select: { orderNumber: true, createdAt: true, deliveryFee: true, ...COURIER_COST_SELECT },
   });
 
-  const rows = orders.map((order) => ({
-    orderNumber: order.orderNumber,
-    createdAt: order.createdAt,
-    deliveryMethod: order.deliveryMethod,
-    costs: computeDeliveryCosts({
-      deliveryFee: order.deliveryFee.toNumber(),
-      estimated: num(order.shipping?.courierEstimatedCost),
-      actual: num(order.shipping?.courierCost),
-      packaging: num(order.shipping?.packagingCost),
-    }),
-  }));
+  const rows = orders.map((order) => {
+    const courier = resolveCourierCosts(order);
+    return {
+      orderNumber: order.orderNumber,
+      createdAt: order.createdAt,
+      deliveryMethod: order.deliveryMethod,
+      costs: computeDeliveryCosts({ deliveryFee: order.deliveryFee.toNumber(), estimated: courier.estimated, actual: courier.actual, packaging: courier.packaging }),
+    };
+  });
 
   const round = (value: number) => Math.round(value * 100) / 100;
   const totals = rows.reduce(

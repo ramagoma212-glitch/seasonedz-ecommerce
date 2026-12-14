@@ -2625,3 +2625,195 @@
 [data-admin-courier-checks] code {
   overflow-wrap: anywhere;
 }
+
+/* Milestone 208: Analytics (admin). Compact cards, plain tables. */
+.analytics-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+  margin: var(--space-sm) 0 var(--space-md);
+}
+
+.analytics-tabs__tab {
+  padding: 0.35rem 0.75rem;
+  border: 1px solid var(--color-border, #d9d9d9);
+  border-radius: 999px;
+  font-size: var(--font-size-sm);
+  text-decoration: none;
+  color: inherit;
+  white-space: nowrap;
+}
+
+.analytics-tabs__tab--active {
+  background: var(--color-primary);
+  border-color: var(--color-primary);
+  color: #fff;
+}
+
+.analytics-period {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs);
+}
+
+.analytics-period .form-field__input {
+  width: auto;
+  min-width: 0;
+}
+
+.analytics-period__dates {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: var(--space-xs);
+}
+
+.analytics-period__dates[hidden] {
+  display: none;
+}
+
+.analytics-range,
+.analytics-definition {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-light);
+  margin: var(--space-xs) 0 var(--space-md);
+}
+
+.analytics-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(10.5rem, 1fr));
+  gap: var(--space-sm);
+  margin-bottom: var(--space-md);
+}
+
+.analytics-card {
+  border: 1px solid var(--color-border, #e3e3e3);
+  border-radius: 8px;
+  padding: var(--space-sm);
+  background: #fff;
+  min-width: 0;
+}
+
+.analytics-card__label {
+  font-size: var(--font-size-sm);
+  color: var(--color-text-light);
+}
+
+.analytics-card__value {
+  font-size: 1.35rem;
+  font-weight: 700;
+  margin-top: 0.15rem;
+  overflow-wrap: anywhere;
+}
+
+.analytics-cards--compact .analytics-card__value {
+  font-size: 1.1rem;
+}
+
+.analytics-card__change {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+}
+
+.analytics-card__muted {
+  font-weight: 400;
+  color: var(--color-text-light);
+}
+
+.analytics-card__note {
+  font-size: 0.75rem;
+  color: var(--color-text-light);
+  margin-top: 0.25rem;
+}
+
+.analytics-na {
+  color: var(--color-text-light);
+  font-style: italic;
+  font-weight: 400;
+}
+
+.analytics-card__value .analytics-na {
+  font-size: 1rem;
+}
+
+.analytics-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(18rem, 1fr));
+  gap: var(--space-md);
+}
+
+.analytics-table-block {
+  margin-bottom: var(--space-md);
+  min-width: 0;
+}
+
+.analytics-table-block__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-xs);
+}
+
+.analytics-subtitle {
+  font-size: 1rem;
+  margin: var(--space-sm) 0;
+}
+
+.analytics-table td,
+.analytics-table th {
+  white-space: nowrap;
+}
+
+.analytics-bar-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  min-width: 9rem;
+}
+
+.analytics-bar {
+  display: inline-block;
+  height: 0.5rem;
+  max-width: 5rem;
+  background: var(--color-primary);
+  border-radius: 2px;
+}
+
+.analytics-notes,
+.analytics-list {
+  font-size: var(--font-size-sm);
+  padding-left: 1.2rem;
+}
+
+.analytics-summary dt {
+  font-weight: 700;
+  margin-top: var(--space-sm);
+}
+
+.analytics-summary dd {
+  margin: 0.15rem 0 0;
+}
+
+.analytics-recommendations li {
+  margin-bottom: var(--space-sm);
+}
+
+.analytics-recommendations p {
+  margin: 0.2rem 0;
+}
+
+.analytics-recommendations__action {
+  font-weight: 600;
+}
+
+.analytics-setup {
+  margin: var(--space-md) 0;
+  font-size: var(--font-size-sm);
+}
+
+.analytics-setup summary {
+  cursor: pointer;
+  font-weight: 600;
+  color: var(--color-primary);
+}

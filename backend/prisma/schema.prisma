@@ -867,6 +867,9 @@ model Order {
   // Milestone 197: at most one redemption row per order — see
   // CouponRedemption's own header comment.
   couponRedemption CouponRedemption?
+  // Milestone 208: where the visitor came from (only when they accepted
+  // analytics). Absent for every older order and for visitors who did not.
+  attribution      OrderAttribution?
 
   // Milestone 207: provisional PayFast checkout. Null for every order
   // outside the provisional lifecycle (orders placed before it was
@@ -4173,4 +4176,51 @@ model CheckoutSettings {
 
   updatedAt           DateTime @updatedAt
   updatedByAdminEmail String?
+}
+
+// Milestone 208: traffic source of an order, recorded only when the visitor
+// had accepted analytics cookies. Never filled in for older orders.
+model OrderAttribution {
+  id      String @id @default(cuid())
+  orderId String @unique
+  order   Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+
+  // One of the channel keys in services/attribution.ts, decided when the
+  // order was placed.
+  channel      String
+  source       String?
+  medium       String?
+  campaign     String?
+  content      String?
+  term         String?
+  referrerHost String?
+  landingPath  String?
+  hasGclid     Boolean   @default(false)
+  hasFbclid    Boolean   @default(false)
+  // When the visit carrying this source happened (the browser's record).
+  visitedAt    DateTime?
+
+  createdAt DateTime @default(now())
+
+  @@index([channel])
+  @@index([campaign])
+}
+
+// Milestone 208: advertising spend entered by an admin from the platform's
+// own billing. Used only to calculate advertising return.
+model MarketingSpend {
+  id        String   @id @default(cuid())
+  spendDate DateTime @db.Date
+  // One of the platform keys in services/marketingSpend.service.ts.
+  platform  String
+  campaign  String?
+  amount    Decimal  @db.Decimal(10, 2)
+  notes     String?
+
+  createdByAdminEmail String
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([spendDate])
+  @@index([platform])
 }

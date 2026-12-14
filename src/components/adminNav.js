@@ -48,6 +48,8 @@ const NAV_LINKS = [
   // Milestone 206.7: internal product costs and profit. ADMIN only
   // (backend-enforced); a STAFF account sees the "no permission" page.
   { key: "profit", href: "/admin/profit", label: "Profit" },
+  // Milestone 208: business analytics. ADMIN only (enforced by the backend).
+  { key: "analytics", href: "/admin/analytics", label: "Analytics" },
   // Milestone 198: B2B outreach contact/campaign management —
   // Contacts/Campaigns/Suppression List/Sending History live under this
   // one flat link, with their own local sub-navigation

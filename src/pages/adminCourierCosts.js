@@ -30,6 +30,7 @@ export async function renderAdminCourierCosts({ query } = {}) {
         ${renderAdminNav("courier")}
         <a class="admin-back-link" href="/admin/courier-settings">&larr; Courier Settings</a>
         <h1 class="admin-page__title">Courier Costs</h1>
+        <p class="admin-page__subtitle">Confirmed courier orders placed this month (South African time), with every parcel counted. The same figures as the Profit report and Analytics.</p>
         <div class="admin-pagination">
           <a class="btn btn--secondary btn--sm" href="/admin/courier-costs?month=${shiftMonth(report.month, -1)}">Previous month</a>
           <span class="admin-pagination__label">${escapeHtml(report.month)}</span>

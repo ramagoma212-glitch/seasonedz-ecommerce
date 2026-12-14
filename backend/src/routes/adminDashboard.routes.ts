@@ -35,6 +35,20 @@ import {
 } from "../controllers/adminCourierChecks.controller.js";
 import { listProductCostsHandler, profitReportHandler, updateProductCostHandler, updateVariantCostHandler } from "../controllers/adminProfitability.controller.js";
 import {
+  analyticsCheckoutHandler,
+  analyticsDeliveryHandler,
+  analyticsMarketingHandler,
+  analyticsOverviewHandler,
+  analyticsProductsHandler,
+  analyticsSalesHandler,
+  analyticsStatusHandler,
+  analyticsWeeklyHandler,
+  createAdSpendHandler,
+  deleteAdSpendHandler,
+  listAdSpendHandler,
+  updateAdSpendHandler,
+} from "../controllers/adminAnalytics.controller.js";
+import {
   getDashboardHandler,
   getLowStockProductsHandler,
   getOrderDetailHandler,
@@ -163,6 +177,21 @@ router.get("/profitability/costs", listProductCostsHandler);
 router.put("/profitability/costs/products/:id", updateProductCostHandler);
 router.put("/profitability/costs/variants/:id", updateVariantCostHandler);
 router.get("/profitability/report", profitReportHandler);
+// Milestone 208: business analytics (ADMIN role only, checked in the
+// controller). Read-only apart from manual advertising spend entries.
+// Documented for future reporting tools in backend/ANALYTICS_M208.md.
+router.get("/analytics/status", analyticsStatusHandler);
+router.get("/analytics/overview", analyticsOverviewHandler);
+router.get("/analytics/sales", analyticsSalesHandler);
+router.get("/analytics/products", analyticsProductsHandler);
+router.get("/analytics/marketing", analyticsMarketingHandler);
+router.get("/analytics/checkout", analyticsCheckoutHandler);
+router.get("/analytics/delivery", analyticsDeliveryHandler);
+router.get("/analytics/weekly", analyticsWeeklyHandler);
+router.get("/analytics/ad-spend", listAdSpendHandler);
+router.post("/analytics/ad-spend", createAdSpendHandler);
+router.put("/analytics/ad-spend/:id", updateAdSpendHandler);
+router.delete("/analytics/ad-spend/:id", deleteAdSpendHandler);
 router.get("/courier/product-measurements", listProductMeasurementsHandler);
 router.put("/courier/product-measurements/products/:id", updateProductMeasurementsHandler);
 router.put("/courier/product-measurements/variants/:id", updateVariantMeasurementsHandler);

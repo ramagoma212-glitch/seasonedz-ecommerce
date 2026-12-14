@@ -7,6 +7,7 @@
 // order.service.ts, since it needs the database.
 
 import { PaymentMethod } from "@prisma/client";
+import { extractAttribution, type ValidatedAttribution } from "../services/attribution.js";
 import { env } from "../config/env.js";
 import { GIFT_MESSAGE_MAX_LENGTH } from "../config/giftWrap.js";
 import { DELIVERY_METHODS, COLLECTION_CITIES, type DeliveryMethodValue, type CollectionCityValue } from "../config/delivery.js";
@@ -98,6 +99,10 @@ export interface ValidatedOrderInput {
   // already documents. A missing/blank code is never a validation error
   // — it simply means no coupon was applied, same as an absent referral.
   couponCode: string | null;
+  // Milestone 208: where the visitor came from. Only sent by the browser
+  // when the visitor accepted analytics; anything malformed is dropped,
+  // never a validation error. Recorded on the order for reporting only.
+  attribution?: ValidatedAttribution | null;
 }
 
 export interface ValidatedLockerPickupPoint {
@@ -398,6 +403,7 @@ export function validateOrderRequest(body: unknown): OrderValidationResult {
       items: validatedItems,
       referralAttribution: extractReferralAttribution(root.referralAttribution),
       couponCode: isNonEmptyString(root.couponCode) ? root.couponCode.trim() : null,
+      attribution: extractAttribution(root.attribution),
     },
   };
 }

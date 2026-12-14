@@ -12,8 +12,9 @@
 //   3. for a bundle with no cost of its own, the sum of its parts' costs;
 //   4. otherwise unknown, and the order's profit is shown as incomplete.
 
-import { Prisma, PaymentStatus } from "@prisma/client";
+import { OrderStatus, Prisma, PaymentStatus } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
+import { monthSpan, parseMonth } from "./analyticsPeriod.js";
 import { variantLabel } from "./productMeasurements.service.js";
 import { courierGuyConfig } from "../config/courierGuy.js";
 
@@ -286,21 +287,79 @@ export function computeOrderProfit(input: {
   };
 }
 
+// --- The confirmed order rule (Milestone 208) -----------------------------------------
+
+// The one definition of a real sale, shared by Profit, Courier costs and
+// Analytics: paid, not an internal test, not cancelled or refunded. An
+// unpaid payment attempt is never a sale.
+export const CONFIRMED_ORDER_WHERE: Prisma.OrderWhereInput = {
+  paymentStatus: PaymentStatus.PAID,
+  isTestOrder: false,
+  status: { notIn: [OrderStatus.CANCELLED, OrderStatus.REFUNDED] },
+};
+
+// Milestone 208: months start at midnight South African time.
 export function parseReportPeriod(raw: unknown, now: Date = new Date()): { period: string; start: Date | null; end: Date | null } {
   if (raw === "all") return { period: "all", start: null, end: null };
-  const fallback = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, "0")}`;
-  const period = typeof raw === "string" && /^\d{4}-(0[1-9]|1[0-2])$/.test(raw) ? raw : fallback;
-  const [year, m] = period.split("-").map(Number);
-  return { period, start: new Date(Date.UTC(year!, m! - 1, 1)), end: new Date(Date.UTC(year!, m!, 1)) };
+  const period = parseMonth(raw, now);
+  const { start, end } = monthSpan(period);
+  return { period, start, end };
+}
+
+// --- Courier cost of one order (shared with Courier costs) ---------------------------
+
+export interface CourierCostSources {
+  deliveryMethod: string;
+  shipping: { courierCost: Prisma.Decimal | null; courierEstimatedCost: Prisma.Decimal | null; courierQuoteOptions: unknown; packagingCost: Prisma.Decimal | null } | null;
+  courierShipmentParts: { status: string; courierCost: Prisma.Decimal | null; quotedCost: Prisma.Decimal | null }[];
+}
+
+export const COURIER_COST_SELECT = {
+  deliveryMethod: true,
+  shipping: { select: { courierCost: true, courierEstimatedCost: true, courierQuoteOptions: true, packagingCost: true } },
+  courierShipmentParts: { select: { status: true, courierCost: true, quotedCost: true } },
+} satisfies Prisma.OrderSelect;
+
+// Actual cost from the booking (one parcel, or every booked parcel of a
+// multi-parcel shipment), else the estimate saved before booking.
+export function resolveCourierCosts(order: CourierCostSources): { actual: number | null; estimated: number | null; packaging: number | null } {
+  const parts = order.courierShipmentParts;
+  const bookedParts = parts.filter((p) => p.status === "BOOKED" && p.courierCost !== null);
+  const partsActual = bookedParts.length ? round2(bookedParts.reduce((sum, p) => sum + (p.courierCost as Prisma.Decimal).toNumber(), 0)) : null;
+  const partsQuoted = parts.length && parts.every((p) => p.quotedCost !== null) ? round2(parts.reduce((sum, p) => sum + (p.quotedCost as Prisma.Decimal).toNumber(), 0)) : null;
+  return {
+    actual: dec(order.shipping?.courierCost) ?? partsActual,
+    estimated: dec(order.shipping?.courierEstimatedCost) ?? partsQuoted ?? estimateFromSavedQuote(order.shipping?.courierQuoteOptions, estimateCodesFor(order.deliveryMethod)),
+    packaging: dec(order.shipping?.packagingCost),
+  };
+}
+
+// --- Per-order profit rows (the single source for every margin figure) ---------------
+
+export interface ProfitItemRow {
+  productId: string | null;
+  productSlug: string;
+  label: string;
+  productName: string;
+  quantity: number;
+  lineTotal: number;
+  unitCost: number | null;
+  costSource: ItemCostSource;
 }
 
 export interface ProfitReportRow {
   orderNumber: string;
   createdAt: Date;
   deliveryMethod: string;
+  paymentMethod: string;
   total: number;
+  discountTotal: number;
+  customerEmail: string;
   itemCount: number;
   missingCostItems: string[];
+  items: ProfitItemRow[];
+  courierActual: number | null;
+  courierEstimated: number | null;
   profit: OrderProfit;
 }
 
@@ -312,48 +371,23 @@ export interface ProfitReportProductRow {
   costOfGoods: number | null;
 }
 
-export interface ProfitReport {
-  period: string;
-  rows: ProfitReportRow[];
-  products: ProfitReportProductRow[];
-  totals: {
-    orders: number;
-    ordersWithCompleteCosts: number;
-    revenue: number;
-    goodsRevenue: number;
-    deliveryCharged: number;
-    costOfGoodsKnown: number;
-    courierCostKnown: number;
-    packagingCostKnown: number;
-    profitOfCompleteOrders: number;
-  };
-  delivery: {
-    courierOrders: number;
-    freeDeliveryOrders: number;
-    deliveryCharged: number;
-    courierCostKnown: number;
-    ordersWithCourierCost: number;
-    ordersWithoutCourierCost: number;
-    deliveryResultKnown: number;
-    ordersCostingMoreThanCharged: number;
-  };
-}
-
-export async function getProfitReport(rawPeriod: unknown): Promise<ProfitReport> {
-  const { period, start, end } = parseReportPeriod(rawPeriod);
+export async function loadProfitRows(where: Prisma.OrderWhereInput): Promise<ProfitReportRow[]> {
   const orders = await prisma.order.findMany({
-    // Milestone 207: internal test orders are not business revenue.
-    where: { paymentStatus: PaymentStatus.PAID, isTestOrder: false, ...(start && end ? { createdAt: { gte: start, lt: end } } : {}) },
+    where: { AND: [CONFIRMED_ORDER_WHERE, where] },
     orderBy: { createdAt: "asc" },
     select: {
       orderNumber: true,
       createdAt: true,
-      deliveryMethod: true,
+      paymentMethod: true,
       total: true,
       deliveryFee: true,
+      discountTotal: true,
+      customerEmail: true,
+      ...COURIER_COST_SELECT,
       items: {
         select: {
           productId: true,
+          productSlug: true,
           variantId: true,
           productName: true,
           variantLabel: true,
@@ -362,8 +396,6 @@ export async function getProfitReport(rawPeriod: unknown): Promise<ProfitReport>
           unitCostPrice: true,
         },
       },
-      shipping: { select: { courierCost: true, courierEstimatedCost: true, courierQuoteOptions: true, packagingCost: true } },
-      courierShipmentParts: { select: { status: true, courierCost: true, quotedCost: true } },
     },
   });
 
@@ -398,57 +430,89 @@ export async function getProfitReport(rawPeriod: unknown): Promise<ProfitReport>
     return { unitCost: null, costSource: "unknown" };
   }
 
-  const productRows = new Map<string, ProfitReportProductRow>();
-  const rows: ProfitReportRow[] = orders.map((order) => {
-    const items = order.items.map((item) => {
+  return orders.map((order) => {
+    const items: ProfitItemRow[] = order.items.map((item) => {
       const recorded = dec(item.unitCostPrice);
       const cost = recorded !== null ? { unitCost: recorded, costSource: "recorded" as const } : currentCost(item.productId, item.variantId);
-      const label = item.variantLabel ? `${item.productName} (${item.variantLabel})` : item.productName;
-      const key = `${item.productId ?? item.productName}|${item.variantId ?? ""}`;
-      const row = productRows.get(key) ?? { key, label, unitsSold: 0, revenue: 0, costOfGoods: 0 as number | null };
-      row.unitsSold += item.quantity;
-      row.revenue = round2(row.revenue + item.lineTotal.toNumber());
-      row.costOfGoods = row.costOfGoods === null || cost.unitCost === null ? null : round2(row.costOfGoods + cost.unitCost * item.quantity);
-      productRows.set(key, row);
-      return { label, quantity: item.quantity, ...cost };
+      return {
+        productId: item.productId,
+        productSlug: item.productSlug,
+        productName: item.productName,
+        label: item.variantLabel ? `${item.productName} (${item.variantLabel})` : item.productName,
+        quantity: item.quantity,
+        lineTotal: item.lineTotal.toNumber(),
+        ...cost,
+      };
     });
-
-    const parts = order.courierShipmentParts;
-    const bookedParts = parts.filter((p) => p.status === "BOOKED" && p.courierCost !== null);
-    const partsActual = bookedParts.length ? bookedParts.reduce((sum, p) => sum + (p.courierCost as Prisma.Decimal).toNumber(), 0) : null;
-    const partsQuoted = parts.length && parts.every((p) => p.quotedCost !== null) ? parts.reduce((sum, p) => sum + (p.quotedCost as Prisma.Decimal).toNumber(), 0) : null;
-
+    const courier = resolveCourierCosts(order);
     const profit = computeOrderProfit({
       total: order.total.toNumber(),
       deliveryFee: order.deliveryFee.toNumber(),
       deliveryMethod: order.deliveryMethod,
       items,
-      courierActual: dec(order.shipping?.courierCost) ?? (partsActual === null ? null : round2(partsActual)),
-      courierEstimated:
-        dec(order.shipping?.courierEstimatedCost) ??
-        (partsQuoted === null ? null : round2(partsQuoted)) ??
-        estimateFromSavedQuote(order.shipping?.courierQuoteOptions, estimateCodesFor(order.deliveryMethod)),
-      packagingCost: dec(order.shipping?.packagingCost),
+      courierActual: courier.actual,
+      courierEstimated: courier.estimated,
+      packagingCost: courier.packaging,
     });
     return {
       orderNumber: order.orderNumber,
       createdAt: order.createdAt,
       deliveryMethod: order.deliveryMethod,
+      paymentMethod: order.paymentMethod,
       total: order.total.toNumber(),
+      discountTotal: order.discountTotal.toNumber(),
+      customerEmail: order.customerEmail,
       itemCount: items.reduce((n, i) => n + i.quantity, 0),
       missingCostItems: [...new Set(items.filter((i) => i.unitCost === null).map((i) => i.label))],
+      items,
+      courierActual: courier.actual,
+      courierEstimated: courier.estimated,
       profit,
     };
   });
+}
 
-  const sum = (values: (number | null)[]) => round2(values.reduce<number>((acc, v) => acc + (v ?? 0), 0));
+export interface ProfitTotals {
+  orders: number;
+  ordersWithCompleteCosts: number;
+  revenue: number;
+  goodsRevenue: number;
+  deliveryCharged: number;
+  costOfGoodsKnown: number;
+  courierCostKnown: number;
+  packagingCostKnown: number;
+  profitOfCompleteOrders: number;
+  revenueOfCompleteOrders: number;
+}
+
+export interface DeliveryTotals {
+  courierOrders: number;
+  freeDeliveryOrders: number;
+  deliveryCharged: number;
+  courierCostKnown: number;
+  ordersWithCourierCost: number;
+  ordersWithoutCourierCost: number;
+  deliveryResultKnown: number;
+  ordersCostingMoreThanCharged: number;
+}
+
+const sum = (values: (number | null)[]) => round2(values.reduce<number>((acc, v) => acc + (v ?? 0), 0));
+
+export function summariseProfit(rows: ProfitReportRow[]): { totals: ProfitTotals; delivery: DeliveryTotals; products: ProfitReportProductRow[] } {
   const courierRows = rows.filter((r) => COURIER_METHODS.has(r.deliveryMethod));
   const complete = rows.filter((r) => r.profit.costsComplete);
-
+  const productRows = new Map<string, ProfitReportProductRow>();
+  for (const row of rows) {
+    for (const item of row.items) {
+      const key = `${item.productId ?? item.productName}|${item.label}`;
+      const p = productRows.get(key) ?? { key, label: item.label, unitsSold: 0, revenue: 0, costOfGoods: 0 as number | null };
+      p.unitsSold += item.quantity;
+      p.revenue = round2(p.revenue + item.lineTotal);
+      p.costOfGoods = p.costOfGoods === null || item.unitCost === null ? null : round2(p.costOfGoods + item.unitCost * item.quantity);
+      productRows.set(key, p);
+    }
+  }
   return {
-    period,
-    rows,
-    products: [...productRows.values()].sort((a, b) => b.revenue - a.revenue),
     totals: {
       orders: rows.length,
       ordersWithCompleteCosts: complete.length,
@@ -459,6 +523,7 @@ export async function getProfitReport(rawPeriod: unknown): Promise<ProfitReport>
       courierCostKnown: sum(rows.map((r) => r.profit.courierCost)),
       packagingCostKnown: sum(rows.map((r) => r.profit.packagingCost)),
       profitOfCompleteOrders: sum(complete.map((r) => r.profit.profit)),
+      revenueOfCompleteOrders: sum(complete.map((r) => r.total)),
     },
     delivery: {
       courierOrders: courierRows.length,
@@ -470,5 +535,22 @@ export async function getProfitReport(rawPeriod: unknown): Promise<ProfitReport>
       deliveryResultKnown: sum(courierRows.map((r) => r.profit.deliveryResult)),
       ordersCostingMoreThanCharged: courierRows.filter((r) => r.profit.deliveryResult !== null && r.profit.deliveryResult < 0).length,
     },
+    products: [...productRows.values()].sort((a, b) => b.revenue - a.revenue),
   };
+}
+
+export interface ProfitReport {
+  period: string;
+  rows: ProfitReportRow[];
+  products: ProfitReportProductRow[];
+  totals: ProfitTotals;
+  delivery: DeliveryTotals;
+}
+
+export async function getProfitReport(rawPeriod: unknown): Promise<ProfitReport> {
+  const { period, start, end } = parseReportPeriod(rawPeriod);
+  const rows = await loadProfitRows(start && end ? { createdAt: { gte: start, lt: end } } : {});
+  const summary = summariseProfit(rows);
+  // The Profit page lists orders; customer emails are not needed there.
+  return { period, rows: rows.map((r) => ({ ...r, customerEmail: "" })), ...summary };
 }

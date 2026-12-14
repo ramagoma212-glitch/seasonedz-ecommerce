@@ -6,6 +6,7 @@
 // a client-supplied amount (gift-wrap fee included — see
 // order.service.ts's verifyItems()) would defeat the point.
 
+import { getAttributionForOrder } from "../attribution.js";
 import { apiGet, apiPost } from "../apiClient.js";
 import { mapPaymentMethodToBackend } from "./mappers.js";
 import { getStoredReferralAttribution } from "../referral.js";
@@ -26,6 +27,8 @@ export function buildOrderPayload({ customer, deliveryMethod, deliveryAddress, c
   const hasLocker = deliveryMethod === "COURIER_LOCKER" && Boolean(lockerPickupPoint?.id);
   const requiresAddress = (deliveryMethod === "COURIER_LOCKER" && !hasLocker) || deliveryMethod === "COURIER_DOOR";
   const referralAttribution = getStoredReferralAttribution();
+  // Milestone 208: null unless the visitor accepted analytics cookies.
+  const attribution = getAttributionForOrder();
 
   return {
     customer: {
@@ -51,6 +54,7 @@ export function buildOrderPayload({ customer, deliveryMethod, deliveryAddress, c
     ...(deliveryMethod === "COLLECTION" ? { collectionCity } : {}),
     ...(hasLocker ? { lockerPickupPoint } : {}),
     paymentMethod: mapPaymentMethodToBackend(paymentMethod),
+    ...(attribution ? { attribution } : {}),
     items: items.map((item) => ({
       productSlug: item.slug,
       quantity: item.quantity,

@@ -493,6 +493,8 @@ const routeDefs = [
   { pattern: "/admin/courier-settings", render: lazyPage(() => import("../pages/adminCourierSettings.js"), (m) => m.renderAdminCourierSettings), title: "Courier Settings", noindex: true },
   // Milestone 206.7: internal product costs and profit (ADMIN role only).
   { pattern: "/admin/profit", render: lazyPage(() => import("../pages/adminProfit.js"), (m) => m.renderAdminProfit), title: "Profit", noindex: true },
+  // Milestone 208: business analytics (ADMIN role only).
+  { pattern: "/admin/analytics", render: lazyPage(() => import("../pages/adminAnalytics.js"), (m) => m.renderAdminAnalytics), title: "Analytics", noindex: true },
   { pattern: "/admin/product-costs", render: lazyPage(() => import("../pages/adminProfit.js"), (m) => m.renderAdminProductCosts), title: "Product Costs", noindex: true },
   // Milestone 206.8: owner courier checks (read-only, ADMIN only).
   { pattern: "/admin/courier-checks", render: lazyPage(() => import("../pages/adminCourierChecks.js"), (m) => m.renderAdminCourierChecks), title: "Courier Checks", noindex: true },

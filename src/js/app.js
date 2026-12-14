@@ -68,6 +68,8 @@ import { retryPayfastPayment } from "./payfastRetry.js";
 import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalCheckout, saveCheckoutDraft, loadCheckoutDraft, clearCheckoutDraft, applyRememberChoice, CHECKOUT_DRAFT_FIELDS } from "./provisionalCheckout.js";
 import { releaseCheckout } from "./api/checkoutApi.js";
 import { setupAdminCheckoutActions } from "./adminCheckoutActions.js";
+import { setupAdminAnalyticsActions } from "./adminAnalyticsActions.js";
+import { initializeAttribution } from "./attribution.js";
 import {
   registerCustomer,
   loginCustomer,
@@ -346,6 +348,8 @@ function mountApp() {
   // unconditionally.
   setupCookieConsent();
   initializeAnalytics();
+  // Milestone 208: traffic source for order reporting (consent-gated).
+  initializeAttribution();
   // Milestone 186: Metricool Web Analytics — additional site analytics
   // alongside GA4, same consent gate, same "safe to call unconditionally"
   // contract (see js/metricool.js's own header comment).
@@ -446,6 +450,8 @@ function mountApp() {
       setupMarketingLinkBuilder();
       // Milestone 207: checkout lifecycle admin actions.
       setupAdminCheckoutActions();
+      // Milestone 208: analytics period filter, CSV export, advertising spend.
+      setupAdminAnalyticsActions();
     });
   }
 

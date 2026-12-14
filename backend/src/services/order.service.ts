@@ -1091,6 +1091,8 @@ export async function createOrder(input: ValidatedOrderInput, customerId: string
         total,
         containsPreorder,
         latestPreorderReleaseAt,
+        // Milestone 208: reporting only, never affects price, stock or payment.
+        ...(input.attribution ? { attribution: { create: input.attribution } } : {}),
         items: {
           create: verifiedItems.map((item, index) => ({
             productId: item.productId,

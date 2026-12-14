@@ -277,8 +277,9 @@ test("report month parsing falls back safely", () => {
   assert.equal(parseReportMonth("2026-13", new Date("2026-12-12T00:00:00Z")).month, "2026-12");
   assert.equal(parseReportMonth("drop table", new Date("2026-12-12T00:00:00Z")).month, "2026-12");
   const { start, end } = parseReportMonth("2026-12");
-  assert.equal(start.toISOString(), "2026-12-01T00:00:00.000Z");
-  assert.equal(end.toISOString(), "2027-01-01T00:00:00.000Z");
+  // Milestone 208: months start at midnight South African time.
+  assert.equal(start.toISOString(), "2026-11-30T22:00:00.000Z");
+  assert.equal(end.toISOString(), "2026-12-31T22:00:00.000Z");
 });
 
 // --- Checkout locker validation ----------------------------------------------------

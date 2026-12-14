@@ -81,11 +81,12 @@ test("courier order with no quote yet: delivery result and profit unknown", () =
   assert.equal(p.profit, null);
 });
 
-test("report period: a month, or all time", () => {
+test("report period: a month in South African time, or all time", () => {
   const now = new Date(Date.UTC(2026, 11, 13));
   assert.equal(parseReportPeriod("all").start, null);
-  assert.equal(parseReportPeriod("2026-07").start?.toISOString(), "2026-07-01T00:00:00.000Z");
-  assert.equal(parseReportPeriod("2026-07").end?.toISOString(), "2026-08-01T00:00:00.000Z");
+  // Milestone 208: midnight in Johannesburg is 22:00 UTC the day before.
+  assert.equal(parseReportPeriod("2026-07").start?.toISOString(), "2026-06-30T22:00:00.000Z");
+  assert.equal(parseReportPeriod("2026-07").end?.toISOString(), "2026-07-31T22:00:00.000Z");
   assert.equal(parseReportPeriod("bad", now).period, "2026-12");
 });
 
