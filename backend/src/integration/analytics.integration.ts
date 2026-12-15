@@ -7,7 +7,8 @@
 import "./localDbOnly.js";
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { clearGa4Cache } from "../services/ga4.service.js";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
 import { validateOrderRequest } from "../validators/order.validator.js";
@@ -226,6 +227,43 @@ test("weekly summary: Monday to Sunday, evidence-based recommendations, at most 
   assert.ok(w.recommendations.length >= 1 && w.recommendations.length <= 5);
   assert.ok(w.recommendations.some((r) => r.title === "Add missing product costs"));
   assert.ok(w.recommendations.every((r) => r.evidence && r.action));
+});
+
+test("a refused Search Console request leaves GA4 and order figures intact", async () => {
+  const saved = globalThis.fetch;
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  let refused = 0;
+  clearGa4Cache();
+  try {
+    process.env.GA4_PROPERTY_ID = "123456789";
+    process.env.GA4_SERVICE_ACCOUNT_JSON = JSON.stringify({
+      client_email: "isolated@example.invalid",
+      private_key: privateKey.export({ type: "pkcs8", format: "pem" })
+    });
+    process.env.GSC_ENABLED = "true";
+    globalThis.fetch = async url => {
+      if (String(url).startsWith("https://oauth2.googleapis.com/")) return Response.json({ access_token: "fixture" });
+      if (String(url).startsWith("https://analyticsdata.googleapis.com/")) return Response.json({
+        reports: [{ rows: [{ dimensionValues: [{ value: "current" }], metricValues: [{ value: "12" }, { value: "9" }, { value: "15" }] }] }]
+      });
+      if (String(url).includes("searchAnalytics/query")) refused++;
+      return Response.json({ error: "private failure detail" }, { status: 403 });
+    };
+    const report = await analytics.getOverview(JUNE);
+    assert.ok(refused > 0);
+    assert.deepEqual(report.searchConsole, { status: "unavailable" });
+    assert.equal(report.ga4.status, "ok");
+    assert.equal(report.metrics.sessions.value, 15);
+    assert.equal(report.metrics.confirmedOrders.value, 4);
+    assert.equal(report.metrics.revenue.value, 500);
+    assert.ok(!JSON.stringify(report).includes("private failure detail"));
+  } finally {
+    globalThis.fetch = saved;
+    process.env.GSC_ENABLED = "false";
+    process.env.GA4_PROPERTY_ID = "";
+    process.env.GA4_SERVICE_ACCOUNT_JSON = "";
+    clearGa4Cache();
+  }
 });
 
 after(async () => {

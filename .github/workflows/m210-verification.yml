@@ -28,6 +28,7 @@ jobs:
     env:
       DATABASE_URL: postgresql://postgres:disposable_local_only@127.0.0.1:5432/m210_test
       DIRECT_URL: postgresql://postgres:disposable_local_only@127.0.0.1:5432/m210_test
+      BACKEND_PUBLIC_URL: http://127.0.0.1:5000
       EMAIL_ENABLED: "false"
       COURIER_GUY_ENABLED: "false"
       COURIER_GUY_BOOKING_ENABLED: "false"
