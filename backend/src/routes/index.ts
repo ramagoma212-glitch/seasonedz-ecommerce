@@ -14,6 +14,7 @@ import checkoutRoutes from "./checkout.routes.js";
 import adminCheckoutRoutes from "./adminCheckout.routes.js";
 import adminAuthRoutes from "./adminAuth.routes.js";
 import adminDashboardRoutes from "./adminDashboard.routes.js";
+import agentRoutes from "./agent.routes.js";
 import customerRoutes from "./customer.routes.js";
 import downloadsRoutes from "./downloads.routes.js";
 import newsletterRoutes from "./newsletter.routes.js";
@@ -61,6 +62,8 @@ router.use("/admin/checkout", adminCheckoutRoutes);
 // router level in adminDashboard.routes.ts) — no write/mutation admin
 // route exists anywhere under /api/admin yet.
 router.use("/admin", adminDashboardRoutes);
+// Milestone 209: ChatGPT connection (access-key authenticated, server-to-server only).
+router.use("/agent/v1", agentRoutes);
 // Version 7, Milestone 127: customer auth backend foundation —
 // register/login/logout/me only, no order history yet, and not linked
 // from any public frontend page yet. Fully separate from adminAuth

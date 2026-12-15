@@ -48,6 +48,7 @@ import {
   listAdSpendHandler,
   updateAdSpendHandler,
 } from "../controllers/adminAnalytics.controller.js";
+import { agentOverviewHandler, approveAgentRequestHandler, createAgentKeyHandler, rejectAgentRequestHandler, revokeAgentKeyHandler } from "../controllers/adminAgent.controller.js";
 import {
   getDashboardHandler,
   getLowStockProductsHandler,
@@ -192,6 +193,12 @@ router.get("/analytics/ad-spend", listAdSpendHandler);
 router.post("/analytics/ad-spend", createAdSpendHandler);
 router.put("/analytics/ad-spend/:id", updateAdSpendHandler);
 router.delete("/analytics/ad-spend/:id", deleteAdSpendHandler);
+// Milestone 209: ChatGPT connection (ADMIN role only, checked in the controller).
+router.get("/agent", agentOverviewHandler);
+router.post("/agent/keys", createAgentKeyHandler);
+router.post("/agent/keys/:id/revoke", revokeAgentKeyHandler);
+router.post("/agent/requests/:id/approve", approveAgentRequestHandler);
+router.post("/agent/requests/:id/reject", rejectAgentRequestHandler);
 router.get("/courier/product-measurements", listProductMeasurementsHandler);
 router.put("/courier/product-measurements/products/:id", updateProductMeasurementsHandler);
 router.put("/courier/product-measurements/variants/:id", updateVariantMeasurementsHandler);

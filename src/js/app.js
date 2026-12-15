@@ -69,6 +69,7 @@ import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalChecko
 import { releaseCheckout } from "./api/checkoutApi.js";
 import { setupAdminCheckoutActions } from "./adminCheckoutActions.js";
 import { setupAdminAnalyticsActions } from "./adminAnalyticsActions.js";
+import { setupAdminChatgptActions } from "./adminChatgptActions.js";
 import { initializeAttribution } from "./attribution.js";
 import {
   registerCustomer,
@@ -452,6 +453,8 @@ function mountApp() {
       setupAdminCheckoutActions();
       // Milestone 208: analytics period filter, CSV export, advertising spend.
       setupAdminAnalyticsActions();
+      // Milestone 209: ChatGPT connection (keys, approvals).
+      setupAdminChatgptActions();
     });
   }
 

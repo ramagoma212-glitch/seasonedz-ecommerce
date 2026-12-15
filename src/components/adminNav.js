@@ -50,6 +50,8 @@ const NAV_LINKS = [
   { key: "profit", href: "/admin/profit", label: "Profit" },
   // Milestone 208: business analytics. ADMIN only (enforced by the backend).
   { key: "analytics", href: "/admin/analytics", label: "Analytics" },
+  // Milestone 209: ChatGPT connection. ADMIN only (enforced by the backend).
+  { key: "chatgpt", href: "/admin/chatgpt", label: "ChatGPT" },
   // Milestone 198: B2B outreach contact/campaign management —
   // Contacts/Campaigns/Suppression List/Sending History live under this
   // one flat link, with their own local sub-navigation
