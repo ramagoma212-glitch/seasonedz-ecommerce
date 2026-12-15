@@ -48,7 +48,7 @@ import {
   listAdSpendHandler,
   updateAdSpendHandler,
 } from "../controllers/adminAnalytics.controller.js";
-import { agentOverviewHandler, approveAgentRequestHandler, createAgentKeyHandler, rejectAgentRequestHandler, revokeAgentKeyHandler } from "../controllers/adminAgent.controller.js";
+import { agentOverviewHandler, agentRequestFileHandler, approveAgentRequestHandler, createAgentKeyHandler, rejectAgentRequestHandler, revokeAgentKeyHandler } from "../controllers/adminAgent.controller.js";
 import {
   getDashboardHandler,
   getLowStockProductsHandler,
@@ -199,6 +199,7 @@ router.post("/agent/keys", createAgentKeyHandler);
 router.post("/agent/keys/:id/revoke", revokeAgentKeyHandler);
 router.post("/agent/requests/:id/approve", approveAgentRequestHandler);
 router.post("/agent/requests/:id/reject", rejectAgentRequestHandler);
+router.get("/agent/requests/:id/file", agentRequestFileHandler);
 router.get("/courier/product-measurements", listProductMeasurementsHandler);
 router.put("/courier/product-measurements/products/:id", updateProductMeasurementsHandler);
 router.put("/courier/product-measurements/variants/:id", updateVariantMeasurementsHandler);

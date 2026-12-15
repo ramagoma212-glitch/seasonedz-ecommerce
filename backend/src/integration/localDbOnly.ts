@@ -45,6 +45,12 @@ const SAFE_ENV: Record<string, string> = {
   ADMIN_NOTIFICATION_EMAIL: "integration-admin@example.invalid",
   RENDER: "",
   NODE_ENV: "development",
+  // Milestone 209: never upload test images to the real storage bucket or
+  // call Google Analytics from a test run.
+  SUPABASE_URL: "",
+  SUPABASE_SERVICE_ROLE_KEY: "",
+  GA4_PROPERTY_ID: "",
+  GA4_SERVICE_ACCOUNT_JSON: "",
 };
 for (const [key, value] of Object.entries(SAFE_ENV)) process.env[key] = value;
 

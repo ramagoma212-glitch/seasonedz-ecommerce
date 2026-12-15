@@ -1,4 +1,4 @@
-// Milestone 209: ChatGPT connection (proof of concept).
+// Milestone 209: ChatGPT connection.
 //
 // A ChatGPT plugin (hosted on ChatGPT Sites) calls /api/agent/v1 from its
 // server code with an access key. The key:
@@ -6,47 +6,33 @@
 //     SHA-256 hash is stored;
 //   - carries individual permissions (AGENT_SCOPES) and can be revoked at
 //     any moment, taking effect on the next call;
-//   - can only READ or REQUEST. A requested change (here: a new coupon)
-//     does nothing until an admin approves it in Seasonedz Admin after
-//     their own password and one-time-code login. So even a leaked key,
-//     or a plugin endpoint someone else could reach, cannot change the
-//     store on its own.
+//   - can only READ or REQUEST. A requested change does nothing until an
+//     admin approves it in Seasonedz Admin after their own password and
+//     one-time-code login. So even a leaked key, or a plugin endpoint
+//     someone else could reach, cannot change the store on its own.
 // Every call and every admin decision is written to AgentAuditLog.
-// No customer data is exposed by this proof of concept.
+//
+// Phase 2 adds products, prices, stock, images, categories, bundles,
+// coupon deactivation and campaign briefs as request types (see
+// agent/agentActions.ts) and read access to orders without customer
+// contact details, reports and campaigns (agent/agentReads.ts).
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
-import { CouponError, createCoupon, normalizeCouponCode } from "./coupon.service.js";
+import { AGENT_ACTIONS, type Change, type PreparedAction } from "./agent/agentActions.js";
+import { AgentAccessError, toAgentError } from "./agent/agentErrors.js";
+import { isAgentScope, type AgentScope } from "./agent/agentScopes.js";
 
-export const AGENT_SCOPES = {
-  "coupons:read": "View coupons",
-  "coupons:request": "Request new coupons (each needs your approval in Admin)",
-} as const;
-export type AgentScope = keyof typeof AGENT_SCOPES;
+export { AGENT_SCOPES, type AgentScope } from "./agent/agentScopes.js";
+export { AgentAccessError } from "./agent/agentErrors.js";
+export { COUPON_REQUEST_LIMITS, validateCouponRequest, type CouponRequestPayload } from "./agent/agentCoupons.js";
 
 const KEY_PREFIX = "sz_agent_";
 const REQUEST_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_EXPIRY_DAYS = 365;
-
-// Business safety limits for coupons requested through ChatGPT. Anything
-// outside them must be created in Seasonedz Admin directly.
-export const COUPON_REQUEST_LIMITS = {
-  maxPercentage: 50,
-  maxFixedAmount: 200,
-  maxValidityDays: 90,
-  maxTotalUses: 500,
-  maxUsesPerCustomer: 5,
-} as const;
-
-export class AgentAccessError extends Error {
-  statusCode: number;
-  constructor(message: string, statusCode = 400) {
-    super(message);
-    this.name = "AgentAccessError";
-    this.statusCode = statusCode;
-  }
-}
+export const MAX_PENDING_PER_KEY = 30;
+const APPROVAL_PLACE = "Seasonedz Admin > ChatGPT";
 
 export const hashAgentKey = (key: string) => createHash("sha256").update(key, "utf8").digest("hex");
 
@@ -107,7 +93,7 @@ export function validateNewKey(raw: unknown): { name: string; scopes: AgentScope
   const body = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
   const name = typeof body.name === "string" ? body.name.trim() : "";
   if (name.length < 3 || name.length > 60) throw new AgentAccessError("Give the key a name of 3 to 60 characters, for example \"ChatGPT Sites plugin\".");
-  const scopes = Array.isArray(body.scopes) ? [...new Set(body.scopes.filter((s): s is AgentScope => typeof s === "string" && s in AGENT_SCOPES))] : [];
+  const scopes = Array.isArray(body.scopes) ? [...new Set(body.scopes.filter(isAgentScope))] : [];
   if (!scopes.length) throw new AgentAccessError("Choose at least one permission.");
   const days = Number(body.expiresInDays ?? 90);
   if (!Number.isInteger(days) || days < 1 || days > MAX_EXPIRY_DAYS) throw new AgentAccessError(`The key must expire within 1 to ${MAX_EXPIRY_DAYS} days.`);
@@ -139,6 +125,7 @@ export async function revokeAgentKey(id: string, adminEmail: string): Promise<Ag
   if (updated.count) {
     // Pending requests from a revoked key can no longer be approved.
     await prisma.agentActionRequest.updateMany({ where: { keyId: id, status: "PENDING" }, data: { status: "REJECTED", failureReason: "The access key was revoked.", decidedAt: new Date(), decidedByAdminEmail: adminEmail } });
+    await deleteDecidedFiles();
     await recordAgentAudit({ keyId: id, actor: adminEmail, action: "key.revoke", target: row.name, outcome: "OK" });
   }
   return keyView(row);
@@ -158,10 +145,10 @@ export async function authenticateAgentKey(rawHeader: unknown, now = new Date())
   if (!row.lastUsedAt || now.getTime() - row.lastUsedAt.getTime() > 60_000) {
     await prisma.agentAccessKey.update({ where: { id: row.id }, data: { lastUsedAt: now } }).catch(() => {});
   }
-  return { id: row.id, name: row.name, scopes: row.scopes.filter((s): s is AgentScope => s in AGENT_SCOPES) };
+  return { id: row.id, name: row.name, scopes: row.scopes.filter(isAgentScope) };
 }
 
-// --- Coupons (API) ----------------------------------------------------------------------
+// --- Coupons (API, read) ----------------------------------------------------------------
 
 export async function listCouponsForAgent() {
   const coupons = await prisma.coupon.findMany({
@@ -185,80 +172,77 @@ export async function listCouponsForAgent() {
   }));
 }
 
-export interface CouponRequestPayload {
-  code: string;
-  description: string | null;
-  discountType: "PERCENTAGE" | "FIXED_AMOUNT";
-  discountValue: number;
-  expiresAt: string;
-  maxTotalUses: number;
-  maxUsesPerCustomer: number;
-  minimumOrderSubtotal: number | null;
-  freeDelivery: boolean;
+// --- Requests ---------------------------------------------------------------------------
+
+// Stored in AgentActionRequest.payload. Requests made before phase 2
+// (coupons only) stored the coupon fields directly, without "v".
+interface StoredPayload {
+  v: 2;
+  data: Record<string, unknown>;
+  expect: Record<string, unknown> | null;
+  changes: Change[];
+  warnings: string[];
+  dedupeKey: string | null;
 }
 
-const L = COUPON_REQUEST_LIMITS;
-const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
-
-// Pure: shape, business safety limits and a readable summary.
-export function validateCouponRequest(raw: unknown, now = new Date()): { payload: CouponRequestPayload; summary: string } {
-  const b = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const code = typeof b.code === "string" ? normalizeCouponCode(b.code) : "";
-  if (!/^[A-Z0-9_-]{3,32}$/.test(code)) throw new AgentAccessError("Coupon code must be 3 to 32 letters, numbers, hyphens or underscores.");
-  const description = typeof b.description === "string" && b.description.trim() ? b.description.trim().slice(0, 200) : null;
-  const discountType = b.discountType;
-  if (discountType !== "PERCENTAGE" && discountType !== "FIXED_AMOUNT") throw new AgentAccessError("discountType must be PERCENTAGE or FIXED_AMOUNT.");
-  const discountValue = Number(b.discountValue);
-  if (!Number.isFinite(discountValue) || discountValue <= 0) throw new AgentAccessError("discountValue must be a number above 0.");
-  if (Math.abs(discountValue * 100 - Math.round(discountValue * 100)) > 1e-6) throw new AgentAccessError("discountValue can have at most two decimals.");
-  if (discountType === "PERCENTAGE" && discountValue > L.maxPercentage) throw new AgentAccessError(`Through ChatGPT a coupon can give at most ${L.maxPercentage}% off. Create larger discounts in Seasonedz Admin.`);
-  if (discountType === "FIXED_AMOUNT" && discountValue > L.maxFixedAmount) throw new AgentAccessError(`Through ChatGPT a coupon can give at most R${L.maxFixedAmount} off. Create larger discounts in Seasonedz Admin.`);
-  const expires = typeof b.expiresAt === "string" && DATE_RE.test(b.expiresAt) ? b.expiresAt : "";
-  const expiryInstant = expires ? new Date(`${expires}T21:59:59.000Z`) : null; // end of that day, South African time
-  if (!expiryInstant || Number.isNaN(expiryInstant.getTime()) || expiryInstant.toISOString().slice(0, 10) !== expires) throw new AgentAccessError("expiresAt is required, as YYYY-MM-DD.");
-  if (expiryInstant <= now) throw new AgentAccessError("expiresAt must be in the future.");
-  if (expiryInstant.getTime() - now.getTime() > L.maxValidityDays * 24 * 60 * 60 * 1000) throw new AgentAccessError(`Through ChatGPT a coupon can run for at most ${L.maxValidityDays} days.`);
-  const maxTotalUses = Number(b.maxTotalUses);
-  if (!Number.isInteger(maxTotalUses) || maxTotalUses < 1 || maxTotalUses > L.maxTotalUses) throw new AgentAccessError(`maxTotalUses is required, between 1 and ${L.maxTotalUses}.`);
-  const maxUsesPerCustomer = b.maxUsesPerCustomer === undefined ? 1 : Number(b.maxUsesPerCustomer);
-  if (!Number.isInteger(maxUsesPerCustomer) || maxUsesPerCustomer < 1 || maxUsesPerCustomer > L.maxUsesPerCustomer) throw new AgentAccessError(`maxUsesPerCustomer must be between 1 and ${L.maxUsesPerCustomer}.`);
-  const minimumOrderSubtotal = b.minimumOrderSubtotal === undefined || b.minimumOrderSubtotal === null ? null : Number(b.minimumOrderSubtotal);
-  if (minimumOrderSubtotal !== null && (!Number.isFinite(minimumOrderSubtotal) || minimumOrderSubtotal < 0 || minimumOrderSubtotal > 100000)) throw new AgentAccessError("minimumOrderSubtotal must be a number of rand, 0 or more.");
-  const freeDelivery = b.freeDelivery === true;
-
-  const payload: CouponRequestPayload = { code, description, discountType, discountValue, expiresAt: expires, maxTotalUses, maxUsesPerCustomer, minimumOrderSubtotal, freeDelivery };
-  const value = discountType === "PERCENTAGE" ? `${discountValue}% off` : `R${discountValue.toFixed(2)} off`;
-  const summary = [
-    `Coupon ${code}: ${value}${freeDelivery ? " plus free delivery" : ""}`,
-    minimumOrderSubtotal ? `on orders of R${minimumOrderSubtotal.toFixed(2)} or more` : null,
-    `valid until ${expires}`,
-    `${maxTotalUses} uses in total, ${maxUsesPerCustomer} per customer`,
-  ]
-    .filter(Boolean)
-    .join(", ");
-  return { payload, summary: `${summary}.` };
+function readPayload(type: string, raw: Prisma.JsonValue, summary: string): StoredPayload {
+  const p = (raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
+  if (p.v === 2) return p as unknown as StoredPayload;
+  return { v: 2, data: p, expect: null, changes: [{ label: type === "CREATE_COUPON" ? "Coupon" : type, from: null, to: summary }], warnings: [], dedupeKey: null };
 }
 
-const APPROVAL_PLACE = "Seasonedz Admin > ChatGPT";
+type RequestRow = { id: string; type: string; summary: string; status: string; payload: Prisma.JsonValue; result: Prisma.JsonValue; failureReason: string | null; expiresAt: Date; decidedAt: Date | null; createdAt: Date };
 
-function requestView(r: { id: string; type: string; summary: string; status: string; result: Prisma.JsonValue; failureReason: string | null; expiresAt: Date; decidedAt: Date | null; createdAt: Date }) {
-  return { requestId: r.id, type: r.type, summary: r.summary, status: r.status, result: r.result ?? null, reason: r.failureReason, expiresAt: r.expiresAt, decidedAt: r.decidedAt, createdAt: r.createdAt };
+function requestView(r: RequestRow) {
+  const payload = readPayload(r.type, r.payload, r.summary);
+  return { requestId: r.id, type: r.type, summary: r.summary, status: r.status, changes: payload.changes, warnings: payload.warnings, result: r.result ?? null, reason: r.failureReason, expiresAt: r.expiresAt, decidedAt: r.decidedAt, createdAt: r.createdAt };
 }
 
-export async function requestCoupon(key: AuthenticatedAgentKey, raw: unknown, now = new Date()) {
-  const { payload, summary } = validateCouponRequest(raw, now);
-  const existing = await prisma.coupon.findUnique({ where: { code: payload.code }, select: { id: true } });
-  if (existing) throw new AgentAccessError(`A coupon called ${payload.code} already exists. Choose another code.`, 409);
-  const pendingSame = await prisma.agentActionRequest.findFirst({ where: { status: "PENDING", type: "CREATE_COUPON", payload: { path: ["code"], equals: payload.code }, expiresAt: { gt: now } }, select: { id: true } });
-  if (pendingSame) throw new AgentAccessError(`A request for ${payload.code} is already waiting for approval (${pendingSame.id}).`, 409);
-  const row = await prisma.agentActionRequest.create({
-    data: { keyId: key.id, type: "CREATE_COUPON", payload: payload as unknown as Prisma.InputJsonValue, summary, expiresAt: new Date(now.getTime() + REQUEST_TTL_MS) },
-  });
-  return { ...requestView(row), status: "PENDING_OWNER_APPROVAL", message: `Requested. The coupon is NOT live yet: the owner must approve it in ${APPROVAL_PLACE} within 24 hours.` };
+async function deleteDecidedFiles() {
+  await prisma.agentPendingFile.deleteMany({ where: { request: { status: { not: "PENDING" } } } }).catch(() => {});
 }
 
 async function expireStale(now = new Date()) {
-  await prisma.agentActionRequest.updateMany({ where: { status: "PENDING", expiresAt: { lte: now } }, data: { status: "EXPIRED", failureReason: "Not approved within 24 hours." } });
+  const expired = await prisma.agentActionRequest.updateMany({ where: { status: "PENDING", expiresAt: { lte: now } }, data: { status: "EXPIRED", failureReason: "Not approved within 24 hours." } });
+  if (expired.count) await deleteDecidedFiles();
+}
+
+export async function createAgentRequest(key: AuthenticatedAgentKey, type: unknown, raw: unknown, now = new Date()) {
+  const action = typeof type === "string" ? AGENT_ACTIONS[type] : undefined;
+  if (!action) throw new AgentAccessError(`Unknown request type. Use one of: ${Object.keys(AGENT_ACTIONS).join(", ")}.`);
+  if (!key.scopes.includes(action.scope)) throw new AgentAccessError(`This key does not have the "${action.scope}" permission needed for ${action.type}.`, 403);
+  await expireStale(now);
+  const pending = await prisma.agentActionRequest.count({ where: { keyId: key.id, status: "PENDING" } });
+  if (pending >= MAX_PENDING_PER_KEY) throw new AgentAccessError(`${pending} requests are already waiting for the owner. Wait until some are approved or rejected.`, 429);
+
+  let prepared: PreparedAction;
+  try {
+    prepared = await action.prepare(raw, now);
+  } catch (error) {
+    throw toAgentError(error) ?? error;
+  }
+  if (prepared.dedupeKey) {
+    const same = await prisma.agentActionRequest.findFirst({ where: { status: "PENDING", type: action.type, payload: { path: ["dedupeKey"], equals: prepared.dedupeKey }, expiresAt: { gt: now } }, select: { id: true } });
+    if (same) throw new AgentAccessError(`The same request is already waiting for approval (${same.id}).`, 409);
+  }
+  const payload: StoredPayload = { v: 2, data: prepared.data, expect: prepared.expect, changes: prepared.changes, warnings: prepared.warnings, dedupeKey: prepared.dedupeKey };
+  const file = prepared.file;
+  const row = await prisma.agentActionRequest.create({
+    data: {
+      keyId: key.id,
+      type: action.type,
+      payload: payload as unknown as Prisma.InputJsonValue,
+      summary: prepared.summary.slice(0, 500),
+      expiresAt: new Date(now.getTime() + REQUEST_TTL_MS),
+      ...(file ? { file: { create: { mimeType: file.mimeType, sizeBytes: file.sizeBytes, width: file.width, height: file.height, sha256: file.sha256, data: file.buffer } } } : {}),
+    },
+  });
+  return { ...requestView(row), status: "PENDING_OWNER_APPROVAL", message: `Requested. Nothing has changed yet: the owner must approve it in ${APPROVAL_PLACE} within 24 hours.` };
+}
+
+// Kept for the original coupon endpoint.
+export function requestCoupon(key: AuthenticatedAgentKey, raw: unknown, now = new Date()) {
+  return createAgentRequest(key, "CREATE_COUPON", raw, now);
 }
 
 export async function getRequestForAgent(key: AuthenticatedAgentKey, id: string) {
@@ -268,48 +252,68 @@ export async function getRequestForAgent(key: AuthenticatedAgentKey, id: string)
   return requestView(row);
 }
 
+export async function listRequestsForAgent(key: AuthenticatedAgentKey, status?: unknown) {
+  await expireStale();
+  const where: Prisma.AgentActionRequestWhereInput = { keyId: key.id };
+  if (typeof status === "string" && ["PENDING", "APPROVED", "REJECTED", "EXPIRED", "FAILED"].includes(status)) where.status = status;
+  const rows = await prisma.agentActionRequest.findMany({ where, orderBy: { createdAt: "desc" }, take: 50 });
+  return rows.map(requestView);
+}
+
 // --- Requests (Admin) -------------------------------------------------------------------
 
 export async function listAgentRequests() {
   await expireStale();
-  const rows = await prisma.agentActionRequest.findMany({ orderBy: { createdAt: "desc" }, take: 100, include: { key: { select: { name: true } } } });
-  return rows.map((r) => ({ ...requestView(r), keyName: r.key.name, payload: r.payload, decidedByAdminEmail: r.decidedByAdminEmail }));
+  const rows = await prisma.agentActionRequest.findMany({
+    orderBy: { createdAt: "desc" },
+    take: 100,
+    include: { key: { select: { name: true } }, file: { select: { mimeType: true, sizeBytes: true, width: true, height: true } } },
+  });
+  return rows.map((r) => ({ ...requestView(r), keyName: r.key.name, data: readPayload(r.type, r.payload, r.summary).data, file: r.file, decidedByAdminEmail: r.decidedByAdminEmail }));
 }
 
-export async function approveAgentRequest(id: string, adminEmail: string, now = new Date()) {
+// The held image of a pending request, for the owner to look at before
+// approving. Admin only; never reachable with an access key.
+export async function getAgentRequestFile(id: string): Promise<{ mimeType: string; data: Buffer }> {
+  const file = await prisma.agentPendingFile.findUnique({ where: { requestId: id }, select: { mimeType: true, data: true } });
+  if (!file) throw new AgentAccessError("No image is held for this request.", 404);
+  return { mimeType: file.mimeType, data: Buffer.from(file.data) };
+}
+
+export async function approveAgentRequest(id: string, adminEmail: string, options: { now?: Date; adminUserId?: string | null } = {}) {
+  const now = options.now ?? new Date();
   await expireStale(now);
-  const request = await prisma.agentActionRequest.findUnique({ where: { id }, include: { key: true } });
+  const request = await prisma.agentActionRequest.findUnique({ where: { id }, include: { key: true, file: true } });
   if (!request) throw new AgentAccessError("Request not found.", 404);
   if (request.status !== "PENDING") throw new AgentAccessError(`This request is already ${request.status.toLowerCase()}.`, 409);
   if (request.key.revokedAt) throw new AgentAccessError("The access key that made this request was revoked.", 409);
+  const action = AGENT_ACTIONS[request.type];
+  if (!action) throw new AgentAccessError(`Unknown request type ${request.type}.`, 409);
   // Claim it exactly once.
   const claimed = await prisma.agentActionRequest.updateMany({ where: { id, status: "PENDING" }, data: { status: "APPROVED", decidedByAdminEmail: adminEmail, decidedAt: now } });
   if (!claimed.count) throw new AgentAccessError("This request was decided a moment ago.", 409);
 
-  const p = request.payload as unknown as CouponRequestPayload;
+  const payload = readPayload(request.type, request.payload, request.summary);
   try {
-    // The same function, validation and checks as creating a coupon in Admin.
-    const coupon = await createCoupon({
-      code: p.code,
-      description: p.description ?? `Requested through ChatGPT, approved by ${adminEmail}`,
-      isActive: true,
-      discountType: p.discountType,
-      discountValue: p.discountValue,
-      minimumOrderSubtotal: p.minimumOrderSubtotal,
-      expiresAt: new Date(`${p.expiresAt}T21:59:59.000Z`).toISOString(),
-      maxTotalUses: p.maxTotalUses,
-      maxUsesPerCustomer: p.maxUsesPerCustomer,
-      customerEligibility: "ALL",
-      freeDelivery: p.freeDelivery,
+    const { result, message } = await action.execute({
+      data: payload.data,
+      expect: payload.expect,
+      file: request.file ? { buffer: Buffer.from(request.file.data), mimeType: request.file.mimeType, sizeBytes: request.file.sizeBytes } : null,
+      adminEmail,
+      adminUserId: options.adminUserId ?? null,
+      requestId: id,
     });
-    const result = { couponId: coupon.id, code: coupon.code };
-    await prisma.agentActionRequest.update({ where: { id }, data: { result } });
-    await recordAgentAudit({ keyId: request.keyId, actor: adminEmail, action: "request.approve", target: `coupon ${coupon.code}`, outcome: "OK", detail: { requestId: id, summary: request.summary } });
-    return { status: "APPROVED", ...result };
+    await prisma.agentActionRequest.update({ where: { id }, data: { result: result as Prisma.InputJsonValue } });
+    await deleteDecidedFiles();
+    await recordAgentAudit({ keyId: request.keyId, actor: adminEmail, action: "request.approve", target: request.summary, outcome: "OK", detail: { requestId: id, type: request.type, result: result as Prisma.InputJsonValue } });
+    return { status: "APPROVED", message, ...result } as { status: "APPROVED"; message: string; [field: string]: unknown };
   } catch (error) {
-    const reason = error instanceof CouponError ? error.message : "The coupon could not be created.";
-    await prisma.agentActionRequest.update({ where: { id }, data: { status: "FAILED", failureReason: reason } });
-    await recordAgentAudit({ keyId: request.keyId, actor: adminEmail, action: "request.approve", target: `coupon ${p.code}`, outcome: "ERROR", detail: { requestId: id, reason } });
+    const known = toAgentError(error);
+    const reason = known?.message ?? "The change could not be made. Nothing was changed.";
+    await prisma.agentActionRequest.update({ where: { id }, data: { status: "FAILED", failureReason: reason.slice(0, 500) } });
+    await deleteDecidedFiles();
+    await recordAgentAudit({ keyId: request.keyId, actor: adminEmail, action: "request.approve", target: request.summary, outcome: "ERROR", detail: { requestId: id, type: request.type, reason } });
+    if (!known) console.error(`[agent] approving request ${id} (${request.type}) failed:`, error instanceof Error ? error.message : error);
     throw new AgentAccessError(reason, 409);
   }
 }
@@ -318,6 +322,7 @@ export async function rejectAgentRequest(id: string, adminEmail: string, rawNote
   const note = typeof rawNote === "string" && rawNote.trim() ? rawNote.trim().slice(0, 300) : "Rejected by the owner.";
   const updated = await prisma.agentActionRequest.updateMany({ where: { id, status: "PENDING" }, data: { status: "REJECTED", failureReason: note, decidedByAdminEmail: adminEmail, decidedAt: new Date() } });
   if (!updated.count) throw new AgentAccessError("Only a request that is still waiting can be rejected.", 409);
+  await deleteDecidedFiles();
   const row = await prisma.agentActionRequest.findUnique({ where: { id } });
   await recordAgentAudit({ keyId: row?.keyId, actor: adminEmail, action: "request.reject", target: row?.summary ?? id, outcome: "OK", detail: { requestId: id, note } });
 }
@@ -326,3 +331,4 @@ export async function listAgentAudit(limit = 100) {
   const rows = await prisma.agentAuditLog.findMany({ orderBy: { createdAt: "desc" }, take: Math.min(Math.max(limit, 1), 500) });
   return rows.map((r) => ({ id: r.id, at: r.createdAt, actor: r.actor, action: r.action, target: r.target, outcome: r.outcome, detail: r.detail, ipAddress: r.ipAddress }));
 }
+
