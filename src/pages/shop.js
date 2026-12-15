@@ -167,6 +167,9 @@ export async function renderShop({ query, showLongFormContent = false } = {}) {
       </p>
       ${activeCategory ? "" : `<p class="stub-page__text">Shopping for Christmas? <a href="/christmas-gift-guide">See our gift guide, sorted by price</a>.</p>`}
 
+      ${activeCategory?.slug === "schools-and-wholesale" && !results.length
+        ? `<p class="stub-page__text">Buying for a group? <a href="/schools/">Explore school orders</a> or <a href="/wholesale/">ask about wholesale supply</a>.</p>`
+        : ""}
       <div class="shop-layout">
         ${renderFilterToggle()}
         <aside class="filter-panel" id="${FILTER_PANEL_ID}" aria-label="Filter products">
