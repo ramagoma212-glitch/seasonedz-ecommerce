@@ -7,7 +7,6 @@
 import "./localDbOnly.js";
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { clearGa4Cache } from "../services/ga4.service.js";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { prisma } from "../config/prisma.js";

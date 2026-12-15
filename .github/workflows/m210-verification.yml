@@ -50,13 +50,14 @@ jobs:
           npm ci
       - run: npm run build
       - name: Create throwaway local schema
+        id: schema
         run: ./node_modules/.bin/prisma db push --skip-generate
       - name: All unit tests
         run: |
           shopt -s globstar
           ./node_modules/.bin/tsx --test --test-concurrency=1 src/**/*.test.ts
       - name: All local integrations
-        if: success() || failure()
+        if: always() && steps.schema.outcome == 'success' && !cancelled()
         run: |
           test ! -e .env
           test "$DATABASE_URL" = "$DIRECT_URL"
