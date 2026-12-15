@@ -20,8 +20,9 @@
 // deliberately gets none rather than a forced, weaker link.
 export const CATEGORY_SEO_CONTENT = {
   "bible-colouring-books": {
+    bundleGuide: "Compare the two-book Bible set and individual books with markers",
     metaDescription:
-      "Christian colouring books for kids, ages 6 to 10. Old and New Testament Bible colouring books for Sunday school, family devotion time and homeschooling in South Africa.",
+      "Shop Bible colouring books for kids aged 6 to 10 in South Africa. Choose Old or New Testament activities for Sunday school, homeschooling or family devotions.",
     relatedArticle: { href: "/blog/bible-colouring-books-in-sunday-school", label: "Using Bible Colouring Books in Sunday School" },
     body: [
       "Seasonedz Group makes Bible colouring books for children who are learning the Old and New Testament stories for the first time. Little Hands, Big Faith is written for ages 6 to 10, with simple line art a child can colour independently and short, age appropriate text alongside each scene.",
@@ -32,6 +33,7 @@ export const CATEGORY_SEO_CONTENT = {
     ],
   },
   "kids-colouring-books": {
+    bundleGuide: "Find the ABC book with rotating crayons",
     metaDescription:
       "ABC colouring book for kids with alphabet tracing and fun facts. A foundation phase activity book for Grade R, homeschooling and early learning in South Africa.",
     relatedArticle: { href: "/blog/colouring-books-support-early-learning", label: "How Colouring Books Support Early Childhood Learning" },

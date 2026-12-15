@@ -36,11 +36,27 @@
 // listed here is a real, currently live product/bundle, checked
 // against the live catalogue before writing this.
 export const productSeoContent = {
+  "abc-book-and-markers-bundle": {
+    pageTitle: "ABC Colouring Book and 12 Rotating Crayons",
+    metaDescription: "Buy the ABC colouring book with 12 rotating crayons. Help children trace letters, practise handwriting and colour pictures with one ready-to-use set.",
+  },
+  "bible-colouring-book-bundle": {
+    pageTitle: "Bible Colouring Book Set | Old and New Testament",
+    metaDescription: "Get both Little Hands, Big Faith colouring books for ages 6 to 10. Read, write, pray and colour through the Old and New Testaments at home or Sunday school.",
+  },
+  "mindfulness-book-and-markers-bundle": {
+    pageTitle: "Adult Mindfulness Colouring Book and 24 Markers",
+    metaDescription: "Pair the A4 Mindfulness Colouring Book for Adults with 24 acrylic markers. Choose from 45 designs for a quiet creative break or give the set as a gift.",
+  },
   "little-hands-big-faith-new-testament-bible-colouring-book": {
     pageTitle: "New Testament Bible Colouring Book for Kids",
+    metaDescription: "Explore the New Testament with Little Hands, Big Faith. Children aged 6 to 10 can read Bible stories, write, pray and colour at home or Sunday school.",
+    bundleLink: { slug: "bible-colouring-book-bundle", label: "Both Old and New Testament colouring books" },
   },
   "little-hands-big-faith-old-testament-bible-colouring-book": {
     pageTitle: "Old Testament Bible Colouring Book for Kids",
+    metaDescription: "Explore the Old Testament with Little Hands, Big Faith. Children aged 6 to 10 can read Bible stories, write, pray and colour at home or Sunday school.",
+    bundleLink: { slug: "bible-colouring-book-bundle", label: "Both Old and New Testament colouring books" },
   },
   "mindfulness-colouring-book-for-adults": {
     pageTitle: "Mindfulness Colouring Book for Adults",
@@ -87,6 +103,8 @@ export const productSeoContent = {
   // was) — see the milestone's own final report for this reasoning.
   "abc-colouring-book-for-kids-with-fun-facts": {
     pageTitle: "ABC Colouring Book for Kids with Fun Facts",
+    metaDescription: "Trace A to Z, practise numbers 0 to 9 and colour pictures in this A4 alphabet activity book for kids. Order online for delivery across South Africa.",
+    bundleLink: { slug: "abc-book-and-markers-bundle", label: "ABC book with 12 rotating crayons" },
   },
   "new-testament-bible-colouring-book-and-24-acrylic-markers-bundle-for-kids-ages-6-to-10": {
     pageTitle: "New Testament Bible Colouring Book & Markers Bundle",
