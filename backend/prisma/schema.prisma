@@ -4254,7 +4254,8 @@ model AgentActionRequest {
   id                  String         @id @default(cuid())
   keyId               String
   key                 AgentAccessKey @relation(fields: [keyId], references: [id], onDelete: Cascade)
-  // CREATE_COUPON (more types come with the full integration).
+  // CREATE_COUPON, CREATE_PRODUCT, UPDATE_PRICES, ... (see
+  // services/agent/agentActions.ts for the full list).
   type                String
   payload             Json
   summary             String
@@ -4266,9 +4267,27 @@ model AgentActionRequest {
   decidedByAdminEmail String?
   decidedAt           DateTime?
   createdAt           DateTime       @default(now())
+  file                AgentPendingFile?
 
   @@index([status, createdAt])
   @@index([keyId, createdAt])
+}
+
+// Milestone 209 phase 2: an image ChatGPT asked to add to a product, held
+// privately until the owner approves the request (then uploaded through
+// the normal product image pipeline) and deleted once the request is
+// decided or expires. Never served publicly.
+model AgentPendingFile {
+  id        String             @id @default(cuid())
+  requestId String             @unique
+  request   AgentActionRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  mimeType  String
+  sizeBytes Int
+  width     Int
+  height    Int
+  sha256    String
+  data      Bytes
+  createdAt DateTime           @default(now())
 }
 
 // Milestone 209: every call made with an access key, and every admin

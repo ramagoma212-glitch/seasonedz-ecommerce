@@ -3,7 +3,8 @@
 // audit log.
 import type { NextFunction, Request, Response } from "express";
 import { sendError, sendSuccess } from "../utils/apiResponse.js";
-import { AGENT_SCOPES, AgentAccessError, COUPON_REQUEST_LIMITS, approveAgentRequest, createAgentKey, listAgentAudit, listAgentKeys, listAgentRequests, rejectAgentRequest, revokeAgentKey } from "../services/agentAccess.service.js";
+import { AGENT_SCOPES, AgentAccessError, COUPON_REQUEST_LIMITS, approveAgentRequest, createAgentKey, getAgentRequestFile, listAgentAudit, listAgentKeys, listAgentRequests, rejectAgentRequest, revokeAgentKey } from "../services/agentAccess.service.js";
+import { AGENT_LIMITS, describeActions } from "../services/agent/agentActions.js";
 
 function adminOnly(work: (req: Request, res: Response) => Promise<void>) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
@@ -30,7 +31,7 @@ function adminOnly(work: (req: Request, res: Response) => Promise<void>) {
 
 export const agentOverviewHandler = adminOnly(async (_req, res) => {
   const [keys, requests, audit] = await Promise.all([listAgentKeys(), listAgentRequests(), listAgentAudit(100)]);
-  sendSuccess(res, { message: "ChatGPT connection", data: { keys, requests, audit, permissions: AGENT_SCOPES, couponLimits: COUPON_REQUEST_LIMITS } });
+  sendSuccess(res, { message: "ChatGPT connection", data: { keys, requests, audit, permissions: AGENT_SCOPES, couponLimits: COUPON_REQUEST_LIMITS, limits: AGENT_LIMITS, requestTypes: describeActions() } });
 });
 
 export const createAgentKeyHandler = adminOnly(async (req, res) => {
@@ -44,11 +45,22 @@ export const revokeAgentKeyHandler = adminOnly(async (req, res) => {
 });
 
 export const approveAgentRequestHandler = adminOnly(async (req, res) => {
-  const result = await approveAgentRequest(String(req.params.id ?? ""), req.adminUser!.email);
-  sendSuccess(res, { message: `Approved. Coupon ${result.code} is live.`, data: result });
+  const result = await approveAgentRequest(String(req.params.id ?? ""), req.adminUser!.email, { adminUserId: req.adminUser!.id });
+  sendSuccess(res, { message: `Approved. ${result.message}`, data: result });
 });
 
 export const rejectAgentRequestHandler = adminOnly(async (req, res) => {
   await rejectAgentRequest(String(req.params.id ?? ""), req.adminUser!.email, (req.body ?? {}).note);
   sendSuccess(res, { message: "Request rejected.", data: null });
+});
+
+// The image a pending request would add, so the owner can see it before
+// approving. Served only to a signed-in admin, never cached, and with a
+// type taken from the file's own bytes (checked when it was received).
+export const agentRequestFileHandler = adminOnly(async (req, res) => {
+  const file = await getAgentRequestFile(String(req.params.id ?? ""));
+  res.setHeader("Content-Type", file.mimeType);
+  res.setHeader("Content-Disposition", "inline");
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.send(file.data);
 });

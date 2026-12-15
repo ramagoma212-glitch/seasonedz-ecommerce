@@ -8,6 +8,7 @@ import helmet from "helmet";
 import cookieParser from "cookie-parser";
 import { allowedOrigins, env } from "./config/env.js";
 import routes from "./routes/index.js";
+import { AGENT_IMAGE_REQUEST_PATH } from "./routes/agent.routes.js";
 import { notFoundMiddleware } from "./middleware/notFound.middleware.js";
 import { errorMiddleware } from "./middleware/error.middleware.js";
 import { generalRateLimiter } from "./middleware/rateLimit.middleware.js";
@@ -64,7 +65,12 @@ export function createApp(): Express {
   // has no effect on any existing customer-facing route.
   app.use(cookieParser(env.adminSessionSecret));
 
-  app.use(express.json({ limit: "1mb" }));
+  // Milestone 209: the one exception is the ChatGPT image request, which
+  // carries a photo as base64 (up to 5 MB). It is parsed with its own
+  // larger limit inside routes/agent.routes.ts, only after the access key
+  // has been checked. Every other route keeps the 1 MB limit.
+  const jsonParser = express.json({ limit: "1mb" });
+  app.use((req, res, next) => (req.path === AGENT_IMAGE_REQUEST_PATH ? next() : jsonParser(req, res, next)));
   // extended: false (the querystring parser, not qs) — every JSON API
   // route on this backend already reads JSON bodies, not urlencoded
   // ones, so this only matters for PayFast's ITN notification (Version

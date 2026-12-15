@@ -94,7 +94,7 @@ export interface CampaignBriefInput {
   additionalInstructions?: unknown;
 }
 
-interface ParsedCampaignFields {
+export interface ParsedCampaignFields {
   productId: string;
   audienceId: string;
   pillarId: string;
@@ -114,7 +114,7 @@ interface ParsedCampaignFields {
 // (Target Audience, Content Pillar, Platform Requirements all assume a
 // real selection exists). Everything else stays optional, same as the
 // brief's own "Recommended fields" list implies for the free-text ones.
-function parseCampaignFields(rawInput: unknown): ParsedCampaignFields {
+export function parseCampaignFields(rawInput: unknown): ParsedCampaignFields {
   if (typeof rawInput !== "object" || rawInput === null) {
     throw new CampaignBriefError("Request body must be an object.");
   }
@@ -458,7 +458,7 @@ export async function regenerateCampaignBrief(id: string, adminUserId: string | 
 // ARCHIVED itself is excluded here on purpose: the dedicated
 // archiveCampaignBrief() below is the only way in, and there is no way
 // back out (an archived brief must be treated as done).
-const ALLOWED_STATUS_TRANSITIONS: Record<CampaignBriefStatus, CampaignBriefStatus[]> = {
+export const ALLOWED_STATUS_TRANSITIONS: Record<CampaignBriefStatus, CampaignBriefStatus[]> = {
   DRAFT: [CampaignBriefStatus.READY_FOR_ZEELY],
   READY_FOR_ZEELY: [CampaignBriefStatus.CREATED_IN_ZEELY, CampaignBriefStatus.DRAFT],
   CREATED_IN_ZEELY: [CampaignBriefStatus.APPROVED, CampaignBriefStatus.READY_FOR_ZEELY],

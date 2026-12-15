@@ -89,7 +89,7 @@ export function optionalTrimmedString(raw: unknown, fieldName: string, maxLength
 // through sanitizeHtml() unchanged (nothing to strip or escape beyond
 // the entities it already handles), so this needs no separate
 // "is this old data" branch.
-function optionalDescriptionHtml(raw: unknown): string | null {
+export function optionalDescriptionHtml(raw: unknown): string | null {
   if (raw === undefined || raw === null) return null;
   if (typeof raw !== "string") {
     throw new AdminProductError("description must be a string.");
@@ -200,7 +200,7 @@ async function assertDigitalProductHasFileIfActive(productId: string | null, pro
 // rendered as HTML by any consumer of this field (the future admin
 // and storefront UIs must keep escaping it, matching this project's
 // existing escapeHtml() discipline).
-function parseFeatures(raw: unknown): string[] | undefined {
+export function parseFeatures(raw: unknown): string[] | undefined {
   if (raw === undefined || raw === null) return undefined;
   if (!Array.isArray(raw)) {
     throw new AdminProductError("features must be an array of short text bullet points.");

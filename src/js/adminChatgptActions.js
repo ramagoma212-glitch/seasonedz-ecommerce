@@ -1,7 +1,7 @@
 // Milestone 209: ChatGPT page actions (delegated once). The new access key
 // is shown in place, once; re-rendering the page would lose it, which is
 // intended: it is never stored in the browser.
-import { approveAgentRequest, createAgentKey, rejectAgentRequest, revokeAgentKey } from "./api/adminAgentApi.js";
+import { approveAgentRequest, createAgentKey, getAgentRequestImage, rejectAgentRequest, revokeAgentKey } from "./api/adminAgentApi.js";
 import { setPendingAdminMessage } from "./adminGuard.js";
 import { rerenderCurrentRoute } from "./router.js";
 import { ApiError } from "./apiClient.js";
@@ -51,8 +51,8 @@ async function createKey(form) {
 async function run(button, work, message) {
   button.disabled = true;
   try {
-    await work();
-    setPendingAdminMessage(message);
+    const result = await work();
+    setPendingAdminMessage(typeof message === "function" ? message(result) : message);
     rerenderCurrentRoute();
   } catch (error) {
     button.disabled = false;
@@ -72,9 +72,24 @@ export function setupAdminChatgptActions() {
   document.addEventListener("click", (event) => {
     const approve = event.target.closest?.('[data-action="agent-approve"]');
     if (approve) {
-      if (!window.confirm(`Approve and create now?\n\n${approve.dataset.summary}`)) return;
-      run(approve, () => approveAgentRequest(approve.dataset.requestId), "Approved. The coupon is live and listed in Coupons.");
+      if (!window.confirm(`Approve this change now?\n\n${approve.dataset.summary}`)) return;
+      run(approve, () => approveAgentRequest(approve.dataset.requestId), (result) => result?.message || "Approved.");
       return;
+    }
+    const show = event.target.closest?.('[data-action="agent-show-image"]');
+    if (show) {
+      const slot = document.querySelector(`[data-agent-image-slot="${CSS.escape(show.dataset.requestId)}"]`);
+      show.disabled = true;
+      getAgentRequestImage(show.dataset.requestId).then(
+        (url) => {
+          if (slot) slot.innerHTML = `<img src="${escapeHtml(url)}" alt="Image ChatGPT asked to add" />`;
+          show.hidden = true;
+        },
+        (error) => {
+          show.disabled = false;
+          showBanner(errorText(error));
+        }
+      );
     }
     const reject = event.target.closest?.('[data-action="agent-reject"]');
     if (reject) {
