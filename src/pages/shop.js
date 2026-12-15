@@ -167,6 +167,9 @@ export async function renderShop({ query, showLongFormContent = false } = {}) {
       </p>
       ${activeCategory ? "" : `<p class="stub-page__text">Shopping for Christmas? <a href="/christmas-gift-guide">See our gift guide, sorted by price</a>.</p>`}
 
+      ${activeCategory?.slug === "schools-and-wholesale" && !results.length
+        ? `<p class="stub-page__text">Buying for a group? <a href="/schools/">Explore school orders</a> or <a href="/wholesale/">ask about wholesale supply</a>.</p>`
+        : ""}
       <div class="shop-layout">
         ${renderFilterToggle()}
         <aside class="filter-panel" id="${FILTER_PANEL_ID}" aria-label="Filter products">
@@ -199,6 +202,11 @@ export async function renderShop({ query, showLongFormContent = false } = {}) {
           ? `
       <section class="category-seo-content" aria-label="About ${escapeHtml(displayName)}">
         ${seoContent.body.map((paragraph) => `<p>${escapeHtml(paragraph)}</p>`).join("")}
+        ${
+          seoContent.bundleGuide
+            ? `<p class="category-seo-content__related"><a href="/category/bundles/">${escapeHtml(seoContent.bundleGuide)}</a></p>`
+            : ""
+        }
         ${
           seoContent.relatedArticle
             ? `<p class="category-seo-content__related"><a href="${escapeHtml(seoContent.relatedArticle.href)}">Read: ${escapeHtml(seoContent.relatedArticle.label)}</a></p>`

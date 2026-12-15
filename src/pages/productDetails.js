@@ -719,6 +719,9 @@ export async function renderProductDetails({ slug, query } = {}) {
 
       ${renderProductReviewsSection(product, reviewData)}
 
+      ${seoContent?.bundleLink && products.some(item => item.slug === seoContent.bundleLink.slug)
+        ? `<p class="section">Prefer a set? <a href="/product/${escapeHtml(seoContent.bundleLink.slug)}/">${escapeHtml(seoContent.bundleLink.label)}</a></p>`
+        : ""}
       ${renderRelatedProducts(product, products)}
     </section>
   `;
