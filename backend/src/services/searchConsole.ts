@@ -10,6 +10,13 @@ function metrics(row: Row) {
   return { clicks, impressions, ctr, position };
 }
 
+// Only publish reviewed commercial phrases. No arbitrary search text reaches reports or agents.
+const phrases = new Set([
+  "seasonedz group", "bible colouring book", "bible colouring books", "christmas colouring book",
+  "acrylic markers", "colouring books for adults", "adult colouring books", "alphabet tracing",
+  "colouring books for kids", "mindfulness colouring book", "colouring book bundles"
+]);
+
 export async function readSearch(from: string, to: string, request: typeof fetch, jwt: string) {
   const signal = AbortSignal.timeout(5500);
   const token = await request("https://oauth2.googleapis.com/token", {
@@ -36,7 +43,7 @@ export async function readSearch(from: string, to: string, request: typeof fetch
   if (!totals[0]) return { ...context, status: "empty" };
   const queries = rows.flatMap(row => {
     const term = row.keys?.[0];
-    if (typeof term !== "string" || !term.trim() || term.length > 100 || /[@<>]|(?:\d[\s().+-]*){5}|^[\s=+\-]/.test(term)) return [];
+    if (typeof term !== "string" || !phrases.has(term)) return [];
     return [{ query: term, ...metrics(row) }];
   }).slice(0, 10);
   return { ...context, status: "ok", totals: metrics(totals[0]), queries };

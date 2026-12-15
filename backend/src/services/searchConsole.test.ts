@@ -12,7 +12,7 @@ const mock = (rows: unknown[], status = 200): typeof fetch => async (url, init) 
   assert.equal(request.endDate, dates[1]);
   assert.equal(request.dataState, "final");
   return Response.json({ rows: request.dimensions.length
-    ? ["bible colouring book", "a@b.co.za", "012-345-6789", "<script>"].map(key => ({ ...stats, clicks: 1, keys: [key] }))
+    ? ["bible colouring book", "a@b.co.za", "012-345-6789", "Jane Example", "private medical question", "=formula", "bible colouring book john", "<script>"].map(key => ({ ...stats, clicks: 1, keys: [key] }))
     : rows }, { status });
 };
 

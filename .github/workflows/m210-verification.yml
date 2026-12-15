@@ -1,0 +1,63 @@
+name: M210 isolated backend
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/m210-verification.yml'
+permissions:
+  contents: read
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_DB: m210_test
+          POSTGRES_PASSWORD: disposable_local_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d m210_test"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: backend
+    env:
+      DATABASE_URL: postgresql://postgres:disposable_local_only@127.0.0.1:5432/m210_test
+      DIRECT_URL: postgresql://postgres:disposable_local_only@127.0.0.1:5432/m210_test
+      EMAIL_ENABLED: "false"
+      COURIER_GUY_ENABLED: "false"
+      COURIER_GUY_BOOKING_ENABLED: "false"
+      COURIER_GUY_AUTO_BOOKING_ENABLED: "false"
+      PAYFAST_MODE: sandbox
+      PAYFAST_ENABLED: "false"
+      GSC_ENABLED: "false"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: |
+          test ! -e .env
+          test "$DATABASE_URL" = "$DIRECT_URL"
+          test "$DATABASE_URL" = "postgresql://postgres:disposable_local_only@127.0.0.1:5432/m210_test"
+          npm ci
+      - run: npm run build
+      - name: Create throwaway local schema
+        run: ./node_modules/.bin/prisma db push --skip-generate
+      - name: All unit tests
+        run: |
+          shopt -s globstar
+          ./node_modules/.bin/tsx --test --test-concurrency=1 src/**/*.test.ts
+      - name: All local integrations
+        if: success() || failure()
+        run: |
+          test ! -e .env
+          test "$DATABASE_URL" = "$DIRECT_URL"
+          test "$DATABASE_URL" = "postgresql://postgres:disposable_local_only@127.0.0.1:5432/m210_test"
+          ./node_modules/.bin/tsx --test --test-concurrency=1 src/integration/*.integration.ts
