@@ -74,10 +74,10 @@ export function readGa4Config(env: NodeJS.ProcessEnv = process.env): Ga4Config {
 
 const base64url = (input: Buffer | string) => Buffer.from(input).toString("base64").replace(/=+$/, "").replace(/\+/g, "-").replace(/\//g, "_");
 
-export function buildServiceAccountJwt(account: ServiceAccount, now: Date = new Date(), scope: typeof SCOPE | "https://www.googleapis.com/auth/webmasters.readonly" = SCOPE): string {
+export function buildServiceAccountJwt(account: ServiceAccount, now: Date = new Date()): string {
   const iat = Math.floor(now.getTime() / 1000);
   const header = base64url(JSON.stringify({ alg: "RS256", typ: "JWT" }));
-  const claims = base64url(JSON.stringify({ iss: account.clientEmail, scope, aud: TOKEN_URL, iat, exp: iat + 3600 }));
+  const claims = base64url(JSON.stringify({ iss: account.clientEmail, scope: SCOPE, aud: TOKEN_URL, iat, exp: iat + 3600 }));
   const signer = createSign("RSA-SHA256");
   signer.update(`${header}.${claims}`);
   return `${header}.${claims}.${base64url(signer.sign(account.privateKey))}`;

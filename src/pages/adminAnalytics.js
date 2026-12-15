@@ -167,20 +167,7 @@ function renderOverview(data, status) {
         : ""
     }
     ${renderGa4Setup(status)}
-    ${renderSearchConsole(data.searchConsole)}
   `;
-}
-
-function renderSearchConsole(report) {
-  if (!report || report.status === "disabled") return "";
-  if (report.status !== "ok") return `<p class="analytics-definition">Google Search Console · ${report.status === "empty" ? "No final data for these dates." : "Unavailable. Check API and property access."}</p>`;
-  const stats = r => `${e(r.clicks)} clicks · ${e(r.impressions)} impressions · ${e((r.ctr * 100).toFixed(1))}% CTR · average position ${e(r.position.toFixed(1))}`;
-  return `<section class="analytics-table-block">
-    <h3>Google Search Console · Web</h3>
-    <p>${stats(report.totals)}</p>
-    <p class="analytics-definition">${e(report.site)} · ${e(report.from)} to ${e(report.to)} (Pacific time). Final data can lag. Fetched ${e(report.fetchedAt)}. Selected queries exclude some private searches and do not add up to the totals.</p>
-    <ul>${report.queries.map(row => `<li><strong>${e(row.query)}</strong> · ${stats(row)}</li>`).join("")}</ul>
-  </section>`;
 }
 
 function renderGa4Setup(status) {

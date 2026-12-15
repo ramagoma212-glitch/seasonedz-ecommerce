@@ -1,4 +1,3 @@
-import { getSearchConsole } from "./searchConsole.js";
 // Milestone 208: business analytics for Admin (ADMIN role only) and the
 // read-only reporting endpoints future agents will use.
 //
@@ -127,14 +126,13 @@ function periodFigures(rows: ProfitReportRow[]) {
 }
 
 export async function getOverview(range: ReportRange) {
-  const [rows, prevRows, first, refunds, prevRefunds, ga4, searchConsole] = await Promise.all([
+  const [rows, prevRows, first, refunds, prevRefunds, ga4] = await Promise.all([
     loadProfitRows(inSpan(range)),
     loadProfitRows(inSpan(range.previous)),
     firstConfirmedOrderByEmail(),
     refundsIn(range),
     refundsIn(range.previous),
     ga4For(range),
-    getSearchConsole(range.from, range.to),
   ]);
   const cur = periodFigures(rows);
   const prev = periodFigures(prevRows);
@@ -147,7 +145,6 @@ export async function getOverview(range: ReportRange) {
 
   return {
     range: rangeView(range),
-    searchConsole,
     ga4: ga4View(ga4),
     metrics: {
       visitors: metric(ga4ok ? ga4.totals!.users : null, ga4ok ? ga4.previousTotals!.users : null, "count", "estimated", "ga4", ga4ok ? consentNote : ga4.reason),
