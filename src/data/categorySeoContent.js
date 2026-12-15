@@ -22,7 +22,7 @@ export const CATEGORY_SEO_CONTENT = {
   "bible-colouring-books": {
     bundleGuide: "Compare the two-book Bible set and individual books with markers",
     metaDescription:
-      "Shop Bible colouring books for kids aged 6 to 10 in South Africa. Choose Old or New Testament activities for Sunday school, homeschooling or family devotions.",
+      "Shop Christian colouring books for kids aged 6 to 10 in South Africa. Choose Old or New Testament Bible colouring books for Sunday school or home.",
     relatedArticle: { href: "/blog/bible-colouring-books-in-sunday-school", label: "Using Bible Colouring Books in Sunday School" },
     body: [
       "Seasonedz Group makes Bible colouring books for children who are learning the Old and New Testament stories for the first time. Little Hands, Big Faith is written for ages 6 to 10, with simple line art a child can colour independently and short, age appropriate text alongside each scene.",
