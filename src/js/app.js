@@ -96,7 +96,7 @@ import { disconnectProvider } from "./api/socialAuthApi.js";
 import { requestGuestDownload } from "./api/guestDownloadApi.js";
 import { FREE_DELIVERY_THRESHOLD, COURIER_LOCKER_FEE, COURIER_DOOR_FEE, getDeliveryMethodLabel } from "../config/delivery.js";
 import { getDeliveryNote } from "../components/orderSummary.js";
-import { escapeHtml } from "./search.js";
+import { buildHref, escapeHtml } from "./search.js";
 import { getConsent, needsConsentPrompt, acceptAllConsent, rejectNonEssentialConsent, saveConsent } from "./consent.js";
 import { renderCookieConsentBanner, renderCookiePreferencesModal } from "../components/cookieConsent.js";
 import { setupPasswordVisibilityToggles } from "./passwordToggle.js";
@@ -611,17 +611,9 @@ function setupFilterControls() {
     const filterEl = event.target.closest("[data-filter]");
     if (!filterEl) return;
 
-    const path = window.location.pathname;
-    const params = new URLSearchParams(window.location.search);
-
-    if (filterEl.value) {
-      params.set(filterEl.dataset.filter, filterEl.value);
-    } else {
-      params.delete(filterEl.dataset.filter);
-    }
-
-    const nextQuery = params.toString();
-    navigateTo(`${path}${nextQuery ? `?${nextQuery}` : ""}`);
+    navigateTo(buildHref(window.location.pathname, window.location.search, {
+      [filterEl.dataset.filter]: filterEl.value,
+    }));
   });
 }
 
@@ -761,6 +753,8 @@ function setupProductActions() {
       handleToggleGiftViewMore(actionEl);
     } else if (action === "toggle-view-more") {
       handleToggleViewMore(actionEl);
+    } else if (action === "start-enquiry") {
+      document.querySelector('form[data-enquiry-type] input[name="name"]')?.focus();
     } else if (action === "scroll-to-newsletter") {
       handleScrollToNewsletter();
     } else if (action === "request-download") {

@@ -13,6 +13,10 @@ export function renderWholesale() {
         store, church shop or gift range.
       </p>
 
+      <p>Tell us which titles you want to stock, how many copies you need and where we should deliver. Include your preferred contact method in the message.</p>
+      <button type="button" class="btn btn--primary" data-action="start-enquiry">Ask for a wholesale quote</button>
+      <p>Requesting a quote does not place an order or take payment. <a href="/privacy-policy">How we handle your information</a></p>
+
       <div class="info-page__body">
         <h2>Wholesale Partnerships</h2>
         <p>

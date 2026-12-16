@@ -190,6 +190,15 @@ export function buildHref(path, query, overrides = {}) {
     else params.delete(key);
   });
 
+  // On a category landing page the route owns the category. A second
+  // category in the query would be overwritten by renderCategoryPage.
+  if (/^\/category\/[^/]+\/?$/.test(path)) {
+    if (Object.hasOwn(overrides, "category")) {
+      path = overrides.category ? `/category/${encodeURIComponent(overrides.category)}/` : "/shop";
+    }
+    params.delete("category");
+  }
+
   const queryString = params.toString();
   return `${path}${queryString ? `?${queryString}` : ""}`;
 }
