@@ -66,6 +66,9 @@ export async function renderShop({ query, showLongFormContent = false } = {}) {
   // generic /shop?category= view (seoContent is only ever set when
   // showLongFormContent is true), and the BreadcrumbList JSON-LD below
   // all keep reading activeCategory.name exactly as before.
+  const filterPath = showLongFormContent && activeCategory
+    ? `/category/${encodeURIComponent(activeCategory.slug)}/`
+    : "/shop";
   const displayName = seoContent?.pageTitle || activeCategory?.name;
 
   if (activeCategory) {
@@ -167,17 +170,17 @@ export async function renderShop({ query, showLongFormContent = false } = {}) {
       </p>
       ${activeCategory ? "" : `<p class="stub-page__text">Shopping for Christmas? <a href="/christmas-gift-guide">See our gift guide, sorted by price</a>.</p>`}
 
-      ${activeCategory?.slug === "schools-and-wholesale" && !results.length
+      ${activeCategory?.slug === "schools-and-wholesale"
         ? `<p class="stub-page__text">Buying for a group? <a href="/schools/">Explore school orders</a> or <a href="/wholesale/">ask about wholesale supply</a>.</p>`
         : ""}
       <div class="shop-layout">
         ${renderFilterToggle()}
         <aside class="filter-panel" id="${FILTER_PANEL_ID}" aria-label="Filter products">
-          ${renderFilterBar({ path: "/shop", query, categories, ageRanges, tags })}
+          ${renderFilterBar({ path: filterPath, query, categories, ageRanges, tags })}
         </aside>
 
         <div class="shop-main">
-          ${renderActiveFilters({ path: "/shop", query, categories })}
+          ${renderActiveFilters({ path: filterPath, query, categories })}
 
           <div class="shop-toolbar">
             ${renderProductCount({ count: results.length, categoryName: activeCategory?.name, term })}

@@ -13,6 +13,10 @@ export function renderSchools() {
         primary schools, teachers, aftercare centres and learning centres.
       </p>
 
+      <p>For a preschool class, tell us the ages and number of learners. For Sunday school, tell us whether you prefer Old Testament stories, New Testament stories or both. Include your town and the date you need the books.</p>
+      <button type="button" class="btn btn--primary" data-action="start-enquiry">Ask for a group quote</button>
+      <p>Requesting a quote does not place an order or take payment. <a href="/privacy-policy">How we handle your information</a></p>
+
       <div class="info-page__body">
         <h2>Built for the Classroom</h2>
         <p>
