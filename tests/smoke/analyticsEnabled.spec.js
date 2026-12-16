@@ -341,6 +341,7 @@ test.describe("GA4 ecommerce events (Milestone 183, Part E/F)", () => {
     await grantAnalyticsConsent(page);
     await mockCatalog(page);
     await page.goto(`/product/${PHYSICAL_SLUG}`);
+    await expect(page.locator("h1")).toHaveText("Mock GA4 Test Book");
     expect(await getGtagEvents(page, "add_to_cart")).toHaveLength(0);
 
     await page.locator('[data-action="add-to-cart"]').click();
@@ -702,5 +703,149 @@ test.describe("GA4 purchase event (Milestone 183 / 183A, Part J)", () => {
 
     const [purchase] = await getGtagEvents(page, "purchase");
     expect(purchase.items[0]).toMatchObject({ item_id: PHYSICAL_SLUG, quantity: 1, price: 200 });
+  });
+});
+
+test.describe("Enquiries, landing pages and traffic labels (Milestone 213)", () => {
+  const getConfig = (page) => page.evaluate(() => [...(window.dataLayer || [])].find((entry) => entry[0] === "config")?.[2]);
+
+  test("accepting cookies on the landing page still records that page and product, once, and sends nothing before", async ({ page }) => {
+    await mockCatalog(page);
+    await page.goto(`/product/${PHYSICAL_SLUG}/?utm_source=facebook`);
+    await expect(page.locator("h1")).toHaveText("Mock GA4 Test Book");
+    expect(await page.evaluate(() => window.dataLayer)).toBeUndefined();
+
+    await page.locator('[data-cookie-consent-banner] [data-action="cookie-accept"]').click();
+    await expect.poll(() => getGtagEvents(page, "page_view")).toHaveLength(1);
+    expect((await getGtagEvents(page, "page_view"))[0].page_location).toContain("utm_source=facebook");
+    expect(await getGtagEvents(page, "view_item")).toHaveLength(1);
+  });
+
+  test("declining cookies discards what was seen, for good", async ({ page }) => {
+    await mockCatalog(page);
+    await page.goto(`/product/${PHYSICAL_SLUG}/`);
+    await page.locator('[data-cookie-consent-banner] [data-action="cookie-reject"]').click();
+    await page.locator('.site-footer a[href="/faq"]').first().click();
+    await expect(page).toHaveURL(/\/faq$/);
+    expect(await page.evaluate(() => window.dataLayer)).toBeUndefined();
+  });
+
+  test("a school enquiry records one generate_lead with its type and quantity only, and only once accepted", async ({ page }) => {
+    await grantAnalyticsConsent(page);
+    await mockCatalog(page);
+    let accept = false;
+    await page.route("**/api/enquiries", (route) =>
+      accept
+        ? route.fulfill({ status: 201, contentType: "application/json", body: JSON.stringify({ success: true, message: "OK", data: { id: "enq-1" } }) })
+        : route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ success: false, message: "Failed" }) })
+    );
+    await page.goto("/schools/");
+    await page.fill("#schoolName", "Thandi Private");
+    await page.fill("#schoolOrg", "Secret Primary");
+    await page.fill("#schoolEmail", "thandi.private@example.com");
+    await page.fill("#schoolQuantity", "30");
+    await page.fill("#schoolMessage", "Confidential message");
+    const submit = page.getByRole("button", { name: "Send School Enquiry" });
+    await submit.click();
+    await expect(page.locator("[data-enquiry-banner]")).toBeVisible();
+    expect(await getGtagEvents(page, "generate_lead")).toHaveLength(0);
+
+    accept = true;
+    await submit.click();
+    await expect(page.locator(".demo-form__result")).toContainText("enq-1");
+    expect(await getGtagEvents(page, "generate_lead")).toEqual([{ lead_type: "school", lead_quantity: 30 }]);
+    expect(JSON.stringify(await page.evaluate(() => window.dataLayer.map((entry) => [...(entry.length ? entry : [])])))).not.toMatch(/Thandi|Secret Primary|private@|Confidential/);
+  });
+
+  test("WhatsApp clicks and printable downloads are recorded", async ({ page, context }) => {
+    await grantAnalyticsConsent(page);
+    await context.route(/wa\.me|printables\/.*\.pdf/, (route) => route.fulfill({ status: 200, contentType: "text/html", body: "" }));
+    await page.goto("/schools/");
+    await page.getByRole("link", { name: "Ask on WhatsApp" }).click();
+    expect((await getGtagEvents(page, "contact_click"))[0]).toMatchObject({ contact_method: "whatsapp" });
+    await page.goto("/free-printables/");
+    await page.getByRole("link", { name: "Print This Sheet (PDF)" }).first().click();
+    expect(await getGtagEvents(page, "printable_download")).toEqual([{ printable_name: "alphabet-tracing-a-to-e" }]);
+  });
+
+  for (const path of [
+    "/account/reset-password?token=SECRET123",
+    "/account/verify-email?token=SECRET123",
+    "/download/SECRET123",
+    "/unsubscribe?token=SECRET123",
+    "/cart?recover=SECRET123",
+    "/admin/reset-password?token=SECRET123",
+    "/admin/activate?token=SECRET123",
+    "/shop/#access_token=SECRET123",
+  ]) {
+    test(`no tracking script runs at all on ${path.replace("SECRET123", "...")}, and the next page is tracked without it`, async ({ page }) => {
+      const trackers = [];
+      page.on("request", (request) => /googletagmanager|metricool/.test(request.url()) && trackers.push(request.url()));
+      await page.route("**/tracker.metricool.com/**", (route) => route.fulfill({ status: 200, contentType: "application/javascript", body: "" }));
+      await grantAnalyticsConsent(page);
+      await page.goto(path);
+      await expect(page.locator("main h1, main form").first()).toBeVisible();
+      await page.waitForTimeout(500);
+      expect(trackers).toEqual([]);
+      expect(await page.evaluate(() => window.dataLayer)).toBeUndefined();
+
+      await page.locator('.site-footer a[href="/about"]').first().click();
+      await expect.poll(() => getGtagEvents(page, "page_view")).toHaveLength(1);
+      await page.evaluate(() => (window.location.href = "/faq/"));
+      await page.waitForURL("**/faq/");
+      await expect.poll(() => getGtagEvents(page, "page_view")).toHaveLength(1);
+      expect(await page.evaluate(() => document.referrer)).not.toContain("SECRET123");
+      expect(await page.evaluate(() => JSON.stringify(window.dataLayer.map((entry) => [...(entry.length ? entry : [])])))).not.toContain("SECRET123");
+    });
+  }
+
+  test("order numbers, unknown parameters and fragments are left out, campaign tags are kept", async ({ page }) => {
+    await grantAnalyticsConsent(page);
+    const locationOn = async (path) => {
+      await page.goto(path);
+      await expect.poll(() => getGtagEvents(page, "page_view")).toHaveLength(1);
+      const [{ page_location: location, page_path: pagePath }] = await getGtagEvents(page, "page_view");
+      return [new URL(location).pathname + new URL(location).search + new URL(location).hash, pagePath];
+    };
+    expect(await locationOn("/order-confirmation?order=SZ-1&utm_source=email")).toEqual(["/order-confirmation?utm_source=email", "/order-confirmation"]);
+    expect(await locationOn("/account/orders/SZ-1")).toEqual(["/account/orders/:orderNumber", "/account/orders/:orderNumber"]);
+    expect(await locationOn("/shop/?category=kids&utm_campaign=x&anything=1#part")).toEqual(["/shop/?category=kids&utm_campaign=x", "/shop/"]);
+    expect(await locationOn("/search?q=someone@example.com")).toEqual(["/search", "/search"]);
+  });
+
+  test("an outside script that hooks browser history never sees the app's navigations", async ({ page }) => {
+    await page.goto("/");
+    await page.evaluate(() => {
+      window.seen = [];
+      const original = history.pushState;
+      history.pushState = function (...args) {
+        window.seen.push("push");
+        return original.apply(this, args);
+      };
+      window.addEventListener("popstate", () => window.seen.push("pop"));
+    });
+    await page.locator('.site-footer a[href="/about"]').first().click();
+    await expect(page.locator("h1")).toHaveText("About Seasonedz Group");
+    await page.goBack();
+    await expect(page.locator("h1")).toHaveText("Colouring Books Made With Purpose");
+    expect(await page.evaluate(() => window.seen)).toEqual([]);
+  });
+
+  test("automated browsers are labelled automated, and a marked owner browser internal", async ({ page, browser, baseURL }) => {
+    await grantAnalyticsConsent(page);
+    await page.goto("/");
+    expect((await getConfig(page)).traffic_type).toBe("automated");
+
+    const context = await browser.newContext({ baseURL, userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/130.0 Safari/537.36" });
+    const person = await context.newPage();
+    await person.route("**/googletagmanager.com/gtag/js**", (route) => route.fulfill({ status: 200, contentType: "application/javascript", body: "" }));
+    await person.addInitScript(() => Object.defineProperty(navigator, "webdriver", { get: () => false }));
+    await grantAnalyticsConsent(person);
+    await person.goto("/");
+    expect((await getConfig(person)).traffic_type).toBeUndefined();
+    await person.goto("/?seasonedz_traffic=internal");
+    await person.goto("/");
+    expect((await getConfig(person)).traffic_type).toBe("internal");
+    await context.close();
   });
 });

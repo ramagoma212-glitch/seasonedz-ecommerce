@@ -262,7 +262,10 @@ test("validateFeedIdentifiers fails when a variant SKU collides with another pro
 // into this file would have to add a reference this test would catch
 // immediately.
 test("generate-static-routes.mjs (the Merchant feed generator) has no code path into affiliate products", () => {
-  const source = readFileSync(fileURLToPath(new URL("./generate-static-routes.mjs", import.meta.url)), "utf8");
+  const source = readFileSync(fileURLToPath(new URL("./generate-static-routes.mjs", import.meta.url)), "utf8")
+    // The address of the public terms page is the one allowed mention: it
+    // is a page this script writes, not a product source.
+    .replace('"/affiliate-terms",', "");
   assert.doesNotMatch(source.toLowerCase(), /affiliate/, "the Merchant feed generator must never reference anything affiliate-related");
 });
 
@@ -322,4 +325,28 @@ test("a variant with neither gtin nor isbn falls back to g:mpn via its own sku, 
   const xml = buildMerchantFeedXml([languageVariableProduct()]);
   assert.match(xml, /<g:mpn>NT-EN<\/g:mpn>/);
   assert.doesNotMatch(xml, /<g:gtin>/);
+});
+
+// Milestone 213: richer listings.
+test("the feed uses the product's own full description as plain text, falling back to the short one", () => {
+  const xml = buildMerchantFeedXml([baseProduct({ description: "<p>Trace &amp; colour</p><p>letters <strong>A to Z</strong>,&nbsp;with facts &lt;3 and a certificate at the end.</p>" })]);
+  assert.match(xml, /<description>Trace &amp; colour letters A to Z, with facts &lt;3 and a certificate at the end\.<\/description>/);
+  assert.match(buildMerchantFeedXml([baseProduct({ description: "" })]), /<description>A genuine test product description\.<\/description>/);
+  assert.ok(buildMerchantFeedXml([baseProduct({ description: "x".repeat(6000) })]).match(/<description>(x+)</)[1].length === 5000);
+});
+
+test("gallery images are listed once each, never repeating the main image, ten at most", () => {
+  const main = baseProduct().image;
+  const gallery = [main, ...Array.from({ length: 12 }, (_, i) => `https://example.supabase.co/${i}.png`), "https://example.supabase.co/0.png"];
+  const extra = [...buildMerchantFeedXml([baseProduct({ gallery })]).matchAll(/<g:additional_image_link>(.*?)</g)].map((m) => m[1]);
+  assert.equal(extra.length, 10);
+  assert.equal(new Set(extra).size, 10);
+  assert.ok(!extra.includes(main));
+});
+
+test("a preorder with a release date is sent as preorder with that date, never as in stock", () => {
+  const xml = buildMerchantFeedXml([baseProduct({ isPreorder: true, preorderReleaseAt: "2027-02-01T00:00:00.000Z" })]);
+  assert.match(xml, /<g:availability>preorder<\/g:availability>/);
+  assert.match(xml, /<g:availability_date>2027-02-01T00:00:00\.000Z<\/g:availability_date>/);
+  assert.doesNotMatch(buildMerchantFeedXml([baseProduct()]), /availability_date/);
 });

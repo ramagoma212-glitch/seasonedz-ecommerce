@@ -26,7 +26,26 @@ import { defineConfig } from "vite";
 // site-wide until it was reverted; see adminBundle.js's own header
 // comment for the full story. A single chunk has nothing to circle
 // back to.
-function adminManualChunks(id) {
+// Milestone 213: Rollup also moves whatever an explicit chunk imports
+// INTO that chunk, so shared customer modules (apiClient.js, storage.js,
+// ...) ended up inside "admin" and every shopper had to download it.
+// Everything the customer entry point imports statically is therefore
+// pinned to its own "storefront" chunk first; "admin" can then only ever
+// import from it, never the other way round (so no circular chunk).
+let storefrontModules = null;
+function getStorefrontModules(getModuleInfo, getModuleIds) {
+  if (storefrontModules) return storefrontModules;
+  const seen = new Set();
+  const visit = (id) => {
+    if (seen.has(id)) return;
+    seen.add(id);
+    (getModuleInfo(id)?.importedIds || []).forEach(visit);
+  };
+  for (const id of getModuleIds()) if (id.replace(/\\/g, "/").endsWith("/src/js/app.js")) visit(id);
+  return (storefrontModules = seen);
+}
+
+function adminManualChunks(id, { getModuleInfo, getModuleIds }) {
   const adminModules = [
     "src/js/api/adminAuthApi.js",
     "src/js/api/adminUsersApi.js",
@@ -45,10 +64,17 @@ function adminManualChunks(id) {
     "src/js/adminFormat.js",
     "src/pages/adminProductForm.js",
     "src/js/descriptionEditor.js",
+    "src/js/adminCheckoutActions.js",
+    "src/js/adminAnalyticsActions.js",
+    "src/js/adminChatgptActions.js",
+    "src/js/api/adminCheckoutApi.js",
+    "src/js/api/adminAnalyticsApi.js",
+    "src/js/api/adminAgentApi.js",
   ];
 
   const normalized = id.replace(/\\/g, "/");
   if (adminModules.some((path) => normalized.endsWith(path))) return "admin";
+  if (normalized.includes("/src/") && !normalized.endsWith(".css") && getStorefrontModules(getModuleInfo, getModuleIds).has(id)) return "storefront";
   return undefined;
 }
 

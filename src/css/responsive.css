@@ -800,21 +800,37 @@
    sizing/centering to New Releases, so no separate breakpoint rules
    are needed here. */
 
-/* Version 7, Milestone 171H: cookie consent banner — Accept/Reject/
-   Manage stack full-width on narrow phones (per the milestone brief's
-   own allowance), staying comfortably tappable and never overflowing.
-   Buttons already wrap onto their own row at any width via flex-wrap
-   (components.css); this only changes them from side-by-side chips to
-   full-width stacked buttons below ~480px, where three chips would
-   otherwise get uncomfortably cramped. */
+/* Milestone 213: cookie consent banner on phones. Reject and Accept sit
+   side by side at identical size, with Manage underneath, so the banner
+   takes far less of the screen while every choice stays as visible and
+   tappable as the others. */
 @media (max-width: 480px) {
+  .cookie-consent-banner {
+    padding: var(--space-sm) var(--space-md);
+  }
+
+  .cookie-consent-banner__inner {
+    gap: var(--space-sm);
+  }
+
+  .cookie-consent-banner__copy {
+    flex-basis: 100%;
+    line-height: 1.4;
+  }
+
   .cookie-consent-banner__actions {
-    flex-direction: column;
-    align-items: stretch;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    width: 100%;
   }
 
   .cookie-consent-banner__actions .btn {
-    width: 100%;
+    padding-inline: var(--space-xs);
+  }
+
+  .cookie-consent-banner__actions [data-action="cookie-manage"] {
+    grid-row: 2;
+    grid-column: 1 / -1;
   }
 
   .cookie-preferences-modal__actions {
@@ -824,5 +840,38 @@
 
   .cookie-preferences-modal__actions .btn {
     width: 100%;
+  }
+}
+
+/* Milestone 213: on phones the quantity and Add to Cart row stays at the
+   bottom of the screen until the customer reaches its normal place on the
+   page, so the product can be bought without hunting for the button. */
+@media (max-width: 767px) {
+  .product-details__purchase-row {
+    position: sticky;
+    bottom: 0;
+    z-index: 900;
+    flex-wrap: nowrap;
+    gap: var(--space-sm);
+    margin-inline: calc(var(--space-md) * -1);
+    padding: var(--space-sm) var(--space-md);
+    background-color: var(--color-bg);
+    border-top: 1px solid var(--color-border);
+  }
+
+  .product-details__purchase-row #productQuantityLabel {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .product-details__purchase-row .product-details__add-to-cart {
+    min-width: 0;
+  }
+
+  body:has(.product-details__purchase-row) .chat-widget__launcher {
+    bottom: 80px;
   }
 }

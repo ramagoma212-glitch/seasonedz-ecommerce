@@ -7,6 +7,12 @@
 
 import { businessInfo } from "../data/businessInfo.js";
 
+// Milestone 213: opens WhatsApp with the question already written, for
+// customers who would rather message than fill in a form.
+export function renderWhatsappQuoteLink(message) {
+  return `<a class="btn btn--secondary" href="${businessInfo.whatsappUrl}?text=${encodeURIComponent(message)}" target="_blank" rel="noopener noreferrer">Ask on WhatsApp</a>`;
+}
+
 export function renderContactSupportNote(lead) {
   return `
     <p class="contact-support-note">

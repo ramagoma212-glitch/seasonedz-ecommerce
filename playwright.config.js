@@ -133,7 +133,7 @@ export default defineConfig({
       // VITE_API_BASE_URL and VITE_GA_MEASUREMENT_ID are deliberately
       // left unset (see file header).
       command:
-        "npm run build && node scripts/generate-static-routes.mjs && node -e \"require('fs').copyFileSync('dist/index.html','dist/404.html')\" && node tests/helpers/server.mjs dist " +
+        "npm run build && node scripts/generate-static-routes.mjs && node tests/helpers/server.mjs dist " +
         LOCAL_PORT,
       url: `${LOCAL_BASE_URL}/`,
       reuseExistingServer: !process.env.CI,
@@ -151,14 +151,14 @@ export default defineConfig({
       // dist-analytics-test/shop/index.html file to serve), so this
       // spec's own direct navigations to non-root routes actually
       // load the app instead of a bare 404.
-      command: `npm run build -- --outDir dist-analytics-test && node scripts/generate-static-routes.mjs dist-analytics-test && node -e "require('fs').copyFileSync('dist-analytics-test/index.html','dist-analytics-test/404.html')" && node tests/helpers/server.mjs dist-analytics-test ${LOCAL_ANALYTICS_PORT}`,
+      command: `npm run build -- --outDir dist-analytics-test && node scripts/generate-static-routes.mjs dist-analytics-test && node tests/helpers/server.mjs dist-analytics-test ${LOCAL_ANALYTICS_PORT}`,
       url: `${LOCAL_ANALYTICS_BASE_URL}/`,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,
       env: { VITE_GA_MEASUREMENT_ID: ANALYTICS_TEST_MEASUREMENT_ID },
     },
     {
-      command: `npm run build -- --outDir dist-chatbot-test && node scripts/generate-static-routes.mjs dist-chatbot-test && node -e "require('fs').copyFileSync('dist-chatbot-test/index.html','dist-chatbot-test/404.html')" && node tests/helpers/server.mjs dist-chatbot-test ${LOCAL_CHATBOT_PORT}`,
+      command: `npm run build -- --outDir dist-chatbot-test && node scripts/generate-static-routes.mjs dist-chatbot-test && node tests/helpers/server.mjs dist-chatbot-test ${LOCAL_CHATBOT_PORT}`,
       url: `${LOCAL_CHATBOT_BASE_URL}/`,
       reuseExistingServer: !process.env.CI,
       timeout: 120_000,

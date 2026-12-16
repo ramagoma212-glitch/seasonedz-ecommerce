@@ -39,9 +39,10 @@
 // gtag (ad-blocked), a network failure, or a bad input never breaks
 // Product/Cart/Checkout/Order Confirmation for the customer.
 
-import { hasConsent, subscribeToConsentChanges } from "./consent.js";
+import { hasConsent, needsConsentPrompt, subscribeToConsentChanges } from "./consent.js";
 import { getStorageItem, setStorageItem } from "./storage.js";
 import { getNavigationEpoch } from "./router.js";
+import { getSafeLocation, getSafePath, getSafeReferrer, isUntrackedAddress } from "./trackingPrivacy.js";
 
 const MEASUREMENT_ID = (import.meta.env.VITE_GA_MEASUREMENT_ID || "").trim();
 const CURRENCY = "ZAR";
@@ -54,7 +55,7 @@ const CURRENCY = "ZAR";
 const PURCHASE_TRACKED_KEY = "seasonedz_ga_purchase_tracked";
 
 let gtagLoaded = false;
-let analyticsAllowed = false; // consent + config gates, re-evaluated on every consent change
+let analyticsAllowed = false; // consent, config and address gates, re-evaluated on every consent change and navigation
 let initialized = false;
 
 // One dedup guard for every "fires once per real page view" ecommerce
@@ -69,6 +70,14 @@ let initialized = false;
 // they never need this — they're wired to one-shot action handlers.
 const firedThisNavigation = new Map();
 
+// Milestone 213: what happened on the page now open before the customer
+// answered the cookie question. Kept only in memory and only for that one
+// page. Nothing is sent, and Google's script is not even loaded, unless
+// they accept while still on it; declining or leaving discards it. Without
+// this, the landing page of every new visitor (and with it the product
+// they viewed and where they came from) was never measured.
+let beforeConsent = { epoch: -1, events: [] };
+
 function isConfigured() {
   return MEASUREMENT_ID.length > 0;
 }
@@ -78,7 +87,21 @@ function isDevMode() {
 }
 
 function shouldBeActive() {
-  return isConfigured() && !isDevMode() && hasConsent("analytics");
+  return isConfigured() && !isDevMode() && hasConsent("analytics") && !isUntrackedAddress();
+}
+
+// Milestone 213: called on every navigation and consent change. Google's
+// script records some things by itself (scrolling, outbound clicks, form
+// use, history changes), reading the address, the referrer and form
+// targets directly. So it is told the cleaned address before anything
+// else, and is switched off completely, with Google's own documented
+// flag, wherever the address holds a secret (see trackingPrivacy.js).
+function refreshAnalyticsState() {
+  analyticsAllowed = shouldBeActive();
+  window[`ga-disable-${MEASUREMENT_ID}`] = !analyticsAllowed;
+  if (!analyticsAllowed) return;
+  ensureGtagLoaded();
+  safeGtag("set", { page_location: getSafeLocation(), page_referrer: getSafeReferrer() });
 }
 
 function ensureGtagLoaded() {
@@ -121,9 +144,29 @@ function ensureGtagLoaded() {
   // never GA4's own automatic pageview, so there is exactly one
   // page_view per real navigation, never a double count on load.
   window.gtag("js", new Date());
-  window.gtag("config", MEASUREMENT_ID, { send_page_view: false });
+  window.gtag("config", MEASUREMENT_ID, { send_page_view: false, page_location: getSafeLocation(), page_referrer: getSafeReferrer(), ...(getTrafficType() ? { traffic_type: getTrafficType() } : {}) });
 
   gtagLoaded = true;
+}
+
+// Labels visits that are not customers with GA4's own traffic_type
+// parameter, so a data filter can separate them in reports without
+// anything being hidden or lost here. "internal": this browser has used
+// the admin area, or was marked by opening any page with
+// ?seasonedz_traffic=internal (undo with ?seasonedz_traffic=customer).
+// "automated": test browsers and other scripted visits.
+const INTERNAL_TRAFFIC_KEY = "seasonedz_internal_traffic";
+
+function getTrafficType() {
+  if (navigator.webdriver || /headless|lighthouse|pagespeed|bot\b|crawler|spider/i.test(navigator.userAgent)) return "automated";
+  return getStorageItem(INTERNAL_TRAFFIC_KEY, false) ? "internal" : null;
+}
+
+function rememberInternalTraffic() {
+  const requested = new URLSearchParams(window.location.search).get("seasonedz_traffic");
+  const { pathname } = window.location;
+  if (requested === "customer") setStorageItem(INTERNAL_TRAFFIC_KEY, false);
+  else if (requested === "internal" || (pathname.startsWith("/admin") && !pathname.startsWith("/admin/login"))) setStorageItem(INTERNAL_TRAFFIC_KEY, true);
 }
 
 function safeGtag(...args) {
@@ -137,7 +180,11 @@ function safeGtag(...args) {
 }
 
 function sendEvent(name, params) {
-  safeGtag("event", name, params);
+  if (analyticsAllowed) return safeGtag("event", name, params);
+  if (!isConfigured() || isDevMode() || !needsConsentPrompt() || isUntrackedAddress()) return;
+  const epoch = getNavigationEpoch();
+  if (beforeConsent.epoch !== epoch) beforeConsent = { epoch, events: [] };
+  beforeConsent.events.push([name, params]);
 }
 
 function fireOncePerNavigation(key, run) {
@@ -242,12 +289,14 @@ export function initializeAnalytics() {
   // file keeps re-checking analyticsAllowed on every safeGtag() call,
   // it never assumes a granted-at-init state stays true forever.
   subscribeToConsentChanges((consentRecord) => {
-    analyticsAllowed = shouldBeActive();
-    if (analyticsAllowed) ensureGtagLoaded();
+    refreshAnalyticsState();
+    if (analyticsAllowed && beforeConsent.epoch === getNavigationEpoch()) beforeConsent.events.forEach(([name, params]) => sendEvent(name, params));
+    beforeConsent = { epoch: -1, events: [] };
   });
 
   try {
     window.addEventListener("seasonedz:navigation", (event) => {
+      rememberInternalTraffic();
       trackPageView(event.detail || {});
     });
   } catch {
@@ -261,12 +310,12 @@ export function initializeAnalytics() {
 // parameters already on it (Part L — never stripped by this SPA's own
 // routing, confirmed by audit) are captured on the very first page
 // view of a session exactly like a traditional multi-page site.
-export function trackPageView({ path, title } = {}) {
+export function trackPageView({ title } = {}) {
   try {
-    if (!analyticsAllowed) return;
+    if (isConfigured() && !isDevMode()) refreshAnalyticsState();
     sendEvent("page_view", {
-      page_location: window.location.href,
-      page_path: path || window.location.pathname,
+      page_location: getSafeLocation(),
+      page_path: getSafePath(),
       page_title: title || document.title,
     });
   } catch {
@@ -359,6 +408,29 @@ export function trackCheckoutValidationError(fieldNames, deliveryMethod) {
 
 export function trackPaymentInitiationFailed(status) {
   sendEvent("payment_initiation_failed", { payment_type: "payfast", error_status: status ? String(status) : "network" });
+}
+
+// Milestone 213: enquiry conversions. Sent only after the backend has
+// accepted the enquiry or sign-up, and only ever with the form's type and
+// the quantity asked for, never a name, email, organisation or message.
+export function trackEnquiry(type, quantity) {
+  sendEvent("generate_lead", {
+    lead_type: String(type || "").toLowerCase(),
+    ...(Number.isInteger(quantity) ? { lead_quantity: quantity } : {}),
+  });
+}
+
+export function trackNewsletterSignUp() {
+  sendEvent("sign_up", { method: "newsletter" });
+}
+
+// WhatsApp, phone and email links: enquiries that never reach a form.
+export function trackContactClick(method) {
+  sendEvent("contact_click", { contact_method: method, page_path: getSafePath() });
+}
+
+export function trackPrintableDownload(name) {
+  sendEvent("printable_download", { printable_name: String(name || "") });
 }
 
 // Part J — the most important event. `order` is always the real,

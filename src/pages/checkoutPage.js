@@ -12,7 +12,7 @@ import { renderContactSupportNote } from "../components/contactSupportNote.js";
 import { renderCartCompositionNotice } from "../components/cartCompositionNotice.js";
 import { PAYMENT_METHODS } from "../js/orders.js";
 import { getCurrentCustomer } from "../js/api/customerApi.js";
-import { getCatalog } from "../js/api/productsApi.js";
+import { getCatalog, refreshCartPrices } from "../js/api/productsApi.js";
 import { escapeHtml } from "../js/search.js";
 import { DELIVERY_METHODS, COLLECTION_CITIES, calculateDeliveryFee as calculateDeliveryFeeForMethod } from "../config/delivery.js";
 import { withBase } from "../js/paths.js";
@@ -421,9 +421,7 @@ export function checkoutSubmitLabel(paymentMethod, estimatedTotal) {
 }
 
 export async function renderCheckoutPage() {
-  const { items, composition } = getCartSummary();
-
-  if (!items.length) {
+  if (!getCartSummary().items.length) {
     return `
       <section class="stub-page container">
         <h1 class="stub-page__title">Checkout</h1>
@@ -440,7 +438,7 @@ export async function renderCheckoutPage() {
   // Version 7, Milestone 129: never blocks or delays checkout on a
   // slow/failed lookup beyond this one awaited call — a guest sees
   // exactly the same page either way, just without prefilled fields.
-  const [customer, liveFees, lockerPickerAvailable] = await Promise.all([getLoggedInCustomerSafely(), getDeliveryFeesSafely(), isLockerPickerAvailableSafely()]);
+  const [customer, liveFees, lockerPickerAvailable] = await Promise.all([getLoggedInCustomerSafely(), getDeliveryFeesSafely(), isLockerPickerAvailableSafely(), refreshCartPrices()]);
   const rates = { courierLockerFee: liveFees.lockerFee, courierDoorFee: liveFees.doorFee, freeDeliveryThreshold: liveFees.threshold };
   // Version 7, Milestone 180, Part A: derived from this exact same
   // lookup — never a second, separately-guessable check. A failed/slow
@@ -459,7 +457,7 @@ export async function renderCheckoutPage() {
   // estimate either way; the backend independently recalculates the
   // authoritative fee at order-creation time from verified DB-priced
   // items and the delivery method actually submitted.
-  const { subtotal, giftWrapTotal, deliveryFee, physicalSubtotal } = getCartSummary(null, isRegisteredCustomer);
+  const { items, composition, subtotal, giftWrapTotal, deliveryFee, physicalSubtotal } = getCartSummary(null, isRegisteredCustomer);
   trackBeginCheckout(items, subtotal);
 
   // Version 7, Milestone 171E: best-effort, same discipline as the

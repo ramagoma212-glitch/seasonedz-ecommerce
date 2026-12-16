@@ -152,18 +152,20 @@ jobs:
         # dist/sitemap.xml listing those same real product/blog URLs
         # (Version 7, Milestone 89). Needs network access to the live
         # products API, which this runner has.
+        #
+        # Milestone 213: also writes each page's real content into its
+        # HTML, and dist/404.html, the app shell GitHub Pages serves for
+        # every address without its own file (cart, checkout, account,
+        # ...), so those still work on a direct visit. Needs the same
+        # VITE_* values as the Build step above, or the pre-built content
+        # would not match what the app then shows. With an API address
+        # set, the script fails this job if any page or the Merchant feed
+        # could not be built from live data, so an incomplete site is
+        # never deployed over a working one.
+        env:
+          VITE_API_BASE_URL: https://api.seasonedzgroup.co.za/api
+          VITE_PAYFAST_ENABLED: "true"
         run: node scripts/generate-static-routes.mjs
-
-      - name: Add SPA fallback for GitHub Pages (404.html)
-        # GitHub Pages is static hosting with no server-side rewrites —
-        # a direct visit to a real path like /shop returns Pages' own
-        # 404 unless a 404.html exists. Copying the built index.html to
-        # 404.html makes Pages serve the same app shell for any
-        # unmatched path (Version 7, Milestone 88A path-routing
-        # migration); router.js then reads window.location.pathname on
-        # load and renders the right page, exactly as it already does
-        # for a normal in-app navigation.
-        run: cp dist/index.html dist/404.html
 
       - name: Setup Pages
         if: github.event_name != 'pull_request'

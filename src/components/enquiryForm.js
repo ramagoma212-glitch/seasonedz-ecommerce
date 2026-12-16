@@ -33,6 +33,7 @@ export function renderEnquiryForm({
   showQuantityField = false,
   quantityRequired = false,
   showProvinceField = false,
+  messagePlaceholder = "",
 }) {
   return `
     <form class="contact-form demo-form" data-enquiry-type="${type}" novalidate>
@@ -112,7 +113,7 @@ export function renderEnquiryForm({
 
       <div class="form-field">
         <label class="form-field__label" for="${idPrefix}Message">Message<span class="form-field__required" aria-hidden="true"> *</span></label>
-        <textarea id="${idPrefix}Message" name="message" class="form-field__input form-field__textarea" rows="4" required></textarea>
+        <textarea id="${idPrefix}Message" name="message" class="form-field__input form-field__textarea" rows="4" placeholder="${messagePlaceholder}" required></textarea>
         <span class="form-field__error" data-error-for="message"></span>
       </div>
 

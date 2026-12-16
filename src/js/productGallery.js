@@ -62,6 +62,7 @@ export function buildGalleryInner(images, productName) {
             width="800"
             height="800"
             loading="eager"
+            fetchpriority="high"
             decoding="async"
           />
         </button>

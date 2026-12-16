@@ -49,7 +49,7 @@
 // apart over time.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getCategorySeoContent } from "../src/data/categorySeoContent.js";
 import { getProductSeoContent } from "../src/data/productSeoContent.js";
@@ -82,6 +82,7 @@ const PUBLIC_STATIC_ROUTES = [
   "/schools",
   "/wholesale",
   "/distributor",
+  "/free-printables",
   "/blog",
   "/christmas-gift-guide",
 ];
@@ -345,7 +346,7 @@ function replaceMetaContent(html, identifyingAttr, newContent) {
 // carrying this same tag forward unnecessarily; stripped here so e.g.
 // a direct /shop or /contact visit never preloads an image it will
 // never display.
-const HERO_PRELOAD_PATTERN = /\s*<link\s+rel="preload"\s+as="image"\s+href="\/images\/home\/seasonedz-group-educational-colouring-books-hero\.webp"\s+fetchpriority="high"\s*\/>\n?/;
+const HERO_PRELOAD_PATTERN = /\s*<link\s+rel="preload"\s+as="image"\s+href="\/images\/home\/seasonedz-group-educational-colouring-books-hero\.webp"[^>]*\/>\n?/;
 
 export function applyRouteMetadata(html, { routePath, title, description, ogImage }) {
   const canonicalUrl = `${SITE_URL}${withTrailingSlash(routePath)}`;
@@ -475,13 +476,19 @@ function buildOffers(product, canonicalUrl) {
 // land on) would misrepresent the product. `inLanguage` is never added
 // either, on either version — audited against schema.org and confirmed
 // invalid on Product (see productDetails.js's own comment).
+// Milestone 213: main image first, then the rest of the gallery, so Google
+// can show more than one picture of the same product.
+function getProductImages(product) {
+  return [...new Set([product.image, ...(product.gallery || [])])].filter(Boolean);
+}
+
 export function buildProductJsonLd(product, canonicalUrl) {
   return {
     "@context": "https://schema.org",
     "@type": "Product",
     name: product.name,
     description: product.shortDescription,
-    image: product.image,
+    image: getProductImages(product),
     url: canonicalUrl,
     category: product.category?.name,
     brand: { "@type": "Brand", name: SITE_NAME },
@@ -578,12 +585,84 @@ export function buildBlogPostingJsonLd(post) {
   };
 }
 
-function writeRouteFile(routePath, shellHtml, metadata) {
+// Milestone 213: puts each page's real content (header, text, products,
+// links, footer) inside <div id="app">, where every generated file used
+// to be empty until JavaScript had run. The HTML comes from the site's own
+// page functions, bundled for Node from src/prerender/entry.js, so there
+// is no second copy of any page to maintain. Call it with the same VITE_*
+// variables as the `vite build` before it, or the two would disagree.
+const PRERENDER_OUT = join(ROOT, "node_modules/.prerender");
+const APP_SHELL_PATTERN = /<div id="app">(<!--prerendered-->[\s\S]*<!--\/prerendered-->)?<\/div>/;
+
+export function insertPrerenderedApp(html, appHtml) {
+  return html.replace(APP_SHELL_PATTERN, () => `<div id="app">${appHtml ? `<!--prerendered-->${appHtml}<!--/prerendered-->` : ""}</div>`);
+}
+
+// Returns an async (routePath) => html|null. Never throws: a page that
+// can't be prerendered is published the way it always was.
+async function createPrerenderer() {
+  try {
+    const outDir = join(PRERENDER_OUT, basename(DIST));
+    const { build } = await import("vite");
+    await build({
+      root: ROOT,
+      configFile: false,
+      logLevel: "error",
+      build: { ssr: join(ROOT, "src/prerender/entry.js"), outDir, emptyOutDir: true, copyPublicDir: false, target: "esnext" },
+    });
+    const { renderRoute, getCatalogSource } = await import(`${pathToFileURL(join(outDir, "entry.js")).href}?t=${Date.now()}`);
+    // Without an API address (the test builds) the site itself shows its
+    // built-in sample products, so the pages should too. With one, sample
+    // products must never be published.
+    if (process.env.VITE_API_BASE_URL && (await getCatalogSource()) !== "api") throw new Error("live catalogue unavailable");
+    return async (routePath) => {
+      try {
+        return await renderRoute(routePath);
+      } catch (error) {
+        console.warn(`[generate-static-routes] ${routePath} not prerendered (${error.message}).`);
+        return null;
+      }
+    };
+  } catch (error) {
+    console.warn(`[generate-static-routes] Prerendering skipped (${error.message}).`);
+    return async () => null;
+  }
+}
+
+// Milestone 213: a real build (one with VITE_API_BASE_URL) must publish
+// real content everywhere or not be published at all. Anything recorded
+// here ends the run with an error, which stops the deployment and leaves
+// the site that is already online untouched. The test builds have no API
+// address and keep the older, forgiving behaviour.
+const STRICT = Boolean(process.env.VITE_API_BASE_URL);
+const problems = [];
+
+// Render can be restarting at the very moment a deployment builds.
+async function waitForApi({ attempts = 8, delayMs = 15000 } = {}) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const responses = await Promise.all([PRODUCTS_API_URL, CATEGORIES_API_URL].map((url) => fetch(url, { signal: AbortSignal.timeout(30000) })));
+      if (responses.every((response) => response.ok)) return;
+    } catch {
+      // Not reachable yet.
+    }
+    console.warn(`[generate-static-routes] Live API not ready (attempt ${attempt} of ${attempts}).`);
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+}
+
+async function prerenderPage(prerender, routePath) {
+  const appHtml = await prerender(routePath);
+  if (!appHtml) problems.push(`${routePath} has no prerendered content`);
+  return appHtml;
+}
+
+async function writeRouteFile(routePath, { shellHtml, prerender }, metadata) {
   const targetDir = join(DIST, routePath.replace(/^\//, ""));
   mkdirSync(targetDir, { recursive: true });
   const withMetadata = applyRouteMetadata(shellHtml, { routePath, title: metadata.title, description: metadata.description, ogImage: metadata.ogImage });
   const withStructuredData = insertJsonLdBlocks(withMetadata, metadata.jsonLdBlocks);
-  writeFileSync(join(targetDir, "index.html"), withStructuredData);
+  writeFileSync(join(targetDir, "index.html"), insertPrerenderedApp(withStructuredData, await prerenderPage(prerender, routePath)));
 }
 
 // No <lastmod>/<changefreq>/<priority> — this project has no reliable
@@ -728,8 +807,42 @@ export function validateFeedIdentifiers(products) {
   return true;
 }
 
+// Milestone 213: the product's own full description as plain text (the
+// short one is only a sentence or two, and Google matches searches against
+// this field). Google's limit is 5000 characters.
+function buildFeedDescription(product) {
+  const entities = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", ndash: "-", mdash: "-", rsquo: "'", lsquo: "'", ldquo: '"', rdquo: '"', middot: "·", bull: "•", hellip: "..." };
+  const text = String(product.description || "")
+    .replace(/<\/(p|h[1-6]|li|ul|ol|div)>|<br\s*\/?>/gi, " ")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&#(\d+);/g, (_match, code) => String.fromCodePoint(Number(code)))
+    .replace(/&([a-z]+);/gi, (match, name) => entities[name.toLowerCase()] ?? match)
+    .replace(/\s+/g, " ")
+    .trim();
+  const description = text.length > (product.shortDescription || "").length ? text : product.shortDescription || product.name;
+  return description.slice(0, 5000);
+}
+
+function buildAdditionalImages(images, mainImage) {
+  return [...new Set(images || [])]
+    .filter((image) => image && image !== mainImage)
+    .slice(0, 10)
+    .map((image) => `    <g:additional_image_link>${escapeXml(image)}</g:additional_image_link>`);
+}
+
+// A preorder is neither "in stock" nor "out of stock" to Google, and needs
+// the date it will be available.
+function buildAvailability(product, inStock) {
+  if (product.isPreorder && product.preorderReleaseAt) {
+    return [
+      "    <g:availability>preorder</g:availability>",
+      `    <g:availability_date>${escapeXml(new Date(product.preorderReleaseAt).toISOString())}</g:availability_date>`,
+    ];
+  }
+  return [`    <g:availability>${inStock ? "in stock" : "out of stock"}</g:availability>`];
+}
+
 function buildItemXml(product) {
-  const availability = product.stockStatus === "Out of Stock" ? "out of stock" : "in stock";
   const link = `${SITE_URL}/product/${product.slug}/`;
   const priceValue = Number(product.price).toFixed(2);
 
@@ -737,10 +850,11 @@ function buildItemXml(product) {
     "  <item>",
     `    <g:id>${escapeXml(product.sku)}</g:id>`,
     `    <title>${escapeXml(product.name)}</title>`,
-    `    <description>${escapeXml(product.shortDescription || product.name)}</description>`,
+    `    <description>${escapeXml(buildFeedDescription(product))}</description>`,
     `    <link>${escapeXml(link)}</link>`,
     `    <g:image_link>${escapeXml(product.image)}</g:image_link>`,
-    `    <g:availability>${availability}</g:availability>`,
+    ...buildAdditionalImages(product.gallery, product.image),
+    ...buildAvailability(product, product.stockStatus !== "Out of Stock"),
     `    <g:price>${priceValue} ZAR</g:price>`,
     "    <g:brand>Seasonedz Group</g:brand>",
     "    <g:condition>new</g:condition>",
@@ -791,7 +905,6 @@ function buildVariantIdentifierFields(variant) {
 }
 
 function buildVariantItemXml(product, variant) {
-  const availability = variant.stockQuantity > 0 ? "in stock" : "out of stock";
   const link = `${SITE_URL}/product/${product.slug}/?variant=${encodeURIComponent(variant.id)}`;
   const priceValue = Number(variant.price).toFixed(2);
   const optionLabel = Object.values(variant.optionValues || {}).join(" / ");
@@ -801,10 +914,11 @@ function buildVariantItemXml(product, variant) {
     "  <item>",
     `    <g:id>${escapeXml(variant.sku)}</g:id>`,
     `    <title>${escapeXml(title)}</title>`,
-    `    <description>${escapeXml(product.shortDescription || product.name)}</description>`,
+    `    <description>${escapeXml(buildFeedDescription(product))}</description>`,
     `    <link>${escapeXml(link)}</link>`,
     `    <g:image_link>${escapeXml(variant.imageUrl || product.image)}</g:image_link>`,
-    `    <g:availability>${availability}</g:availability>`,
+    ...buildAdditionalImages(variant.images, variant.imageUrl || product.image),
+    ...buildAvailability(product, variant.stockQuantity > 0),
     `    <g:price>${priceValue} ZAR</g:price>`,
     "    <g:brand>Seasonedz Group</g:brand>",
     "    <g:condition>new</g:condition>",
@@ -886,7 +1000,17 @@ async function main() {
     console.error("[generate-static-routes] dist/index.html not found — run `npm run build` first.");
     process.exit(1);
   }
-  const shellHtml = readFileSync(INDEX_HTML_PATH, "utf8");
+  if (STRICT) await waitForApi();
+  // Stripping any earlier prerendered content keeps a second run harmless.
+  const homeHtml = insertPrerenderedApp(readFileSync(INDEX_HTML_PATH, "utf8"), null);
+  const prerender = await createPrerenderer();
+  const site = { shellHtml: homeHtml, prerender };
+
+  writeFileSync(INDEX_HTML_PATH, insertPrerenderedApp(homeHtml, await prerenderPage(prerender, "/")));
+  // GitHub Pages serves this file for every other address (cart, checkout,
+  // account, admin, typing mistakes); the app then renders the right page.
+  // It must stay empty, and never needs the homepage's banner preload.
+  writeFileSync(join(DIST, "404.html"), homeHtml.replace(HERO_PRELOAD_PATTERN, "\n"));
 
   // Milestone 200: "/shop" is handled separately, below, once `products`
   // is available — it's the one PUBLIC_STATIC_ROUTES entry that owns a
@@ -899,11 +1023,12 @@ async function main() {
   for (const route of PUBLIC_STATIC_ROUTES) {
     if (route === "/shop") continue;
     const { title, description } = getStaticRouteMeta(route);
-    writeRouteFile(route, shellHtml, { title, description, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
+    await writeRouteFile(route, site, { title, description, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
   }
   console.log(`[generate-static-routes] Generated ${PUBLIC_STATIC_ROUTES.length - 1} public static route(s) with route-specific metadata.`);
 
   const { products, source } = await getProductsForRoutes();
+  if (source !== "live API") problems.push("products did not come from the live API");
 
   // Milestone 200: mirrors shop.js's own runtime structured data for an
   // active category (buildCategoryCollectionPageJsonLd), but for the
@@ -923,7 +1048,7 @@ async function main() {
             buildCategoryCollectionPageJsonLd(shopTitle, shopCanonicalUrl, enrichedProducts),
           ]
         : [];
-    writeRouteFile("/shop", shellHtml, { title: shopTitle, description: shopDescription, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: shopJsonLdBlocks });
+    await writeRouteFile("/shop", site, { title: shopTitle, description: shopDescription, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: shopJsonLdBlocks });
   }
   for (const product of products) {
     const routePath = `/product/${product.slug}`;
@@ -943,16 +1068,17 @@ async function main() {
       // with what the client-side render sets once JS runs.
       const pageDescription = seoContent?.metaDescription || product.shortDescription;
       const jsonLdBlocks = [buildProductJsonLd(product, canonicalUrl), buildBreadcrumbJsonLd(buildProductBreadcrumbTrail(product))];
-      writeRouteFile(routePath, shellHtml, { title: pageTitle, description: pageDescription, ogImage: product.image, jsonLdBlocks });
+      await writeRouteFile(routePath, site, { title: pageTitle, description: pageDescription, ogImage: product.image, jsonLdBlocks });
     } else {
       // Local-fallback build: file still generated (HTTP 200 fix
       // preserved), generic metadata only — see isEnrichedProduct().
-      writeRouteFile(routePath, shellHtml, { title: "Product", description: DEFAULT_DESCRIPTION, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
+      await writeRouteFile(routePath, site, { title: "Product", description: DEFAULT_DESCRIPTION, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
     }
   }
   console.log(`[generate-static-routes] Generated ${products.length} product route(s) from ${source}${source === "live API" ? " with route-specific metadata and JSON-LD" : ""}.`);
 
   const { categories, source: categorySource } = await getIndexableCategories();
+  if (categorySource !== "live API") problems.push("categories did not come from the live API");
   for (const category of categories) {
     const routePath = `/category/${category.slug}`;
     if (isEnrichedCategory(category)) {
@@ -975,9 +1101,9 @@ async function main() {
         buildBreadcrumbJsonLd(buildCategoryBreadcrumbTrail({ name: category.name, slug: category.slug })),
         buildCategoryCollectionPageJsonLd(categoryDisplayName, canonicalUrl, categoryProducts),
       ];
-      writeRouteFile(routePath, shellHtml, { title: categoryDisplayName, description, ogImage, jsonLdBlocks });
+      await writeRouteFile(routePath, site, { title: categoryDisplayName, description, ogImage, jsonLdBlocks });
     } else {
-      writeRouteFile(routePath, shellHtml, { title: "Category", description: DEFAULT_DESCRIPTION, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
+      await writeRouteFile(routePath, site, { title: "Category", description: DEFAULT_DESCRIPTION, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
     }
   }
   console.log(`[generate-static-routes] Generated ${categories.length} category route(s) from ${categorySource}${categorySource === "live API" ? " with route-specific metadata and Breadcrumb JSON-LD" : ""}.`);
@@ -986,7 +1112,7 @@ async function main() {
   if (blogPosts) {
     for (const post of blogPosts) {
       const canonicalUrl = `${SITE_URL}${withTrailingSlash(`/blog/${post.slug}`)}`;
-      writeRouteFile(`/blog/${post.slug}`, shellHtml, {
+      await writeRouteFile(`/blog/${post.slug}`, site, {
         title: post.title,
         description: post.excerpt,
         ogImage: resolveAssetUrl(post.image),
@@ -1019,6 +1145,13 @@ async function main() {
   if (feedProducts) {
     writeFileSync(join(DIST, "google-merchant-feed.xml"), buildMerchantFeedXml(feedProducts));
     console.log(`[generate-static-routes] Generated google-merchant-feed.xml with ${feedProducts.length} product(s).`);
+  } else {
+    problems.push("the Merchant feed was not written");
+  }
+
+  if (STRICT && problems.length) {
+    console.error(`[generate-static-routes] STOPPED: this build is incomplete and must not be published.\n  - ${problems.join("\n  - ")}`);
+    process.exit(1);
   }
 }
 

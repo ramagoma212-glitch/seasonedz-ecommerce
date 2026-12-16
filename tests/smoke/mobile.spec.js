@@ -51,6 +51,17 @@ test.describe("Mobile smoke checks", () => {
     await expect(page).not.toHaveURL(/category=/);
   });
 
+  test("the menu closes after choosing a page from it", async ({ page }) => {
+    await page.goto("/");
+    const toggle = page.locator(".site-header__mobile-toggle");
+    await toggle.click();
+    await expect(toggle).toHaveAttribute("aria-expanded", "true");
+    await page.locator('.site-header__collapsible a[href="/shop"]').first().click();
+    await expect(page).toHaveURL(/\/shop$/);
+    await expect(toggle).toHaveAttribute("aria-expanded", "false");
+    await expect(page.locator(".site-header__collapsible")).not.toHaveClass(/is-open/);
+  });
+
   test("product cards and Add to Cart remain visible", async ({ page }) => {
     await page.goto("/shop");
     await expect(page.locator(".product-card").first()).toBeVisible();

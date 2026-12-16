@@ -35,13 +35,24 @@ test.describe("Homepage hero", () => {
     expect(subtitleText).toContain("screen-free moments");
   });
 
-  test("hero CTA buttons are visible and navigate to the shop page", async ({ page }) => {
+  test("phones get a smaller banner image, and the preload matches it", async ({ page }) => {
+    const image = page.locator(".hero__image");
+    await page.setViewportSize({ width: 375, height: 800 });
     await page.goto("/");
-    const primary = page.getByRole("link", { name: "Shop New Releases" });
-    const secondary = page.getByRole("link", { name: "Browse All Products" });
+    await expect.poll(() => image.evaluate((img) => img.currentSrc)).toMatch(/hero-800\.webp$/);
+    const preload = page.locator('link[rel="preload"][as="image"]');
+    await expect(preload).toHaveAttribute("imagesrcset", await image.getAttribute("srcset"));
+    await expect(preload).toHaveAttribute("imagesizes", await image.getAttribute("sizes"));
+  });
+
+  test("hero CTA buttons are visible and lead to the shop and to group orders", async ({ page }) => {
+    await page.goto("/");
+    const primary = page.getByRole("link", { name: "Shop Colouring Books", exact: true });
+    const secondary = page.getByRole("link", { name: "School & Church Orders" });
     await expect(primary).toBeVisible();
     await expect(secondary).toBeVisible();
 
+    await expect(secondary).toHaveAttribute("href", "/schools");
     await primary.click();
     await expect(page).toHaveURL(/\/shop$/);
   });

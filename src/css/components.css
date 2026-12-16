@@ -2749,14 +2749,15 @@ body.has-cookie-preferences-open {
   padding-block: var(--space-xs);
 }
 
+/* Colour set here as well: base.css colours every <p> brown, which made
+   this text nearly unreadable on the navy bar. */
 .announcement-bar__text {
+  color: var(--color-white);
   font-size: var(--font-size-xs);
   font-weight: 600;
   letter-spacing: 0.02em;
   padding-inline: var(--space-md);
-  overflow-x: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-wrap: balance;
 }
 
 /* ---- "Hi, friend" editorial section --------------------------------------- */

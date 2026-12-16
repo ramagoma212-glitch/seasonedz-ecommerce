@@ -157,13 +157,15 @@ function buildProductStructuredData(product, selectedVariant) {
   // Milestone 197: a specifically selected/deep-linked variant with its
   // own dedicated image(s) uses its own primary image here; otherwise
   // this stays exactly the product's own image, unchanged.
-  const structuredDataImage = selectedVariant?.images?.length ? selectedVariant.images[0] : product.image;
+  // Milestone 213: every image shown, main one first, mirroring
+  // getProductImages() in scripts/generate-static-routes.mjs.
+  const images = selectedVariant?.images?.length ? selectedVariant.images : [...new Set([product.image, ...(product.gallery || [])])].filter(Boolean);
   return {
     "@context": "https://schema.org",
     "@type": "Product",
     name: product.name,
     description: product.shortDescription,
-    image: new URL(structuredDataImage, window.location.origin).href,
+    image: images.map((image) => new URL(image, window.location.origin).href),
     url: window.location.href,
     category: product.category,
     brand: { "@type": "Brand", name: "Seasonedz Group" },
@@ -450,6 +452,11 @@ function renderRelatedProducts(product, products) {
 }
 
 export async function renderProductDetails({ slug, query } = {}) {
+  // Milestone 213: started together instead of one after the other, so
+  // the page waits for the slowest request, not for the sum of them.
+  // Neither ever rejects (reviews handle their own errors).
+  const reviewsRequest = getProductReviews(slug);
+  const deliveryRequest = getPublicDeliverySettings().catch(() => null);
   const { products } = await getCatalog();
   const product = products.find((item) => item.slug === slug);
   if (!product) return renderNotFound();
@@ -498,7 +505,7 @@ export async function renderProductDetails({ slug, query } = {}) {
       : product
   );
 
-  const reviewData = await getProductReviews(product.slug);
+  const reviewData = await reviewsRequest;
 
   // Milestone 181, Part J: best-effort, same discipline as every other
   // "must never block the page" fetch on this site — a slow/failed
@@ -528,15 +535,9 @@ export async function renderProductDetails({ slug, query } = {}) {
   let deliveryLineText = null;
   let deliverySettings = null;
   if (product.productType !== "DIGITAL") {
-    try {
-      const deliveryResponse = await getPublicDeliverySettings();
-      deliverySettings = deliveryResponse?.data || null;
-      if (deliverySettings) {
-        deliveryLineText = `Locker delivery R${deliverySettings.courierLockerFee.toFixed(2)} &middot; Free over R${deliverySettings.freeDeliveryThreshold.toFixed(2)}`;
-      }
-    } catch {
-      deliveryLineText = null;
-      deliverySettings = null;
+    deliverySettings = (await deliveryRequest)?.data || null;
+    if (deliverySettings) {
+      deliveryLineText = `Locker delivery R${deliverySettings.courierLockerFee.toFixed(2)} &middot; Free over R${deliverySettings.freeDeliveryThreshold.toFixed(2)}`;
     }
   }
 
@@ -620,7 +621,7 @@ export async function renderProductDetails({ slug, query } = {}) {
               <span id="productQuantityLabel">Quantity</span>
               <div class="quantity-selector" ${
                 product.productType !== "DIGITAL" && !product.isPreorder
-                  ? `data-max-quantity="${product.hasVariants ? (selectedVariant ? selectedVariant.stockQuantity : 0) : product.stockQuantity}"`
+                  ? `data-max-quantity="${product.hasVariants ? (selectedVariant ? selectedVariant.stockQuantity : 0) : product.stockQuantity ?? ""}"`
                   : ""
               }>
                 <button type="button" class="quantity-selector__btn" data-action="qty-decrease" aria-label="Decrease quantity" ${outOfStock ? "disabled" : ""}>&minus;</button>
@@ -656,7 +657,8 @@ export async function renderProductDetails({ slug, query } = {}) {
           </div>
           ${
             product.productType !== "DIGITAL"
-              ? `<p class="product-details__trust-line" data-product-trust-line>Secure payment with PayFast &middot; Dispatched in 1 to 2 days &middot; Easy returns</p>`
+              ? `<p class="product-details__trust-line" data-product-trust-line>Secure payment with PayFast &middot; Dispatched in 1 to 2 days &middot; Easy returns</p>
+                 <p class="product-details__group-line">Buying for a class or church group? <a href="/schools">Ask for a group quote</a></p>`
               : ""
           }
           ${

@@ -8,7 +8,7 @@ import { renderCartItem } from "../components/cartItem.js";
 import { renderOrderSummary } from "../components/orderSummary.js";
 import { renderEmptyState } from "../components/filterBar.js";
 import { renderCartCompositionNotice } from "../components/cartCompositionNotice.js";
-import { getCatalog } from "../js/api/productsApi.js";
+import { getCatalog, refreshCartPrices } from "../js/api/productsApi.js";
 import { getCurrentCustomer, recoverCheckoutIntent } from "../js/api/customerApi.js";
 import { getPublicDeliverySettings } from "../js/api/deliveryApi.js";
 import { previewPreorderDiscount as previewPreorderDiscountApi } from "../js/api/ordersApi.js";
@@ -115,8 +115,11 @@ export async function renderCartPage() {
   // Version 7, Milestone 180, Part A: resolved once, up front, so both
   // the delivery-fee estimate below and the registration prompt use
   // the exact same server-verified fact, never two separate guesses.
-  const isRegisteredCustomer = await isRegisteredCustomerSafely();
-  const deliverySettings = await getDeliverySettingsSafely();
+  const [isRegisteredCustomer, deliverySettings] = await Promise.all([
+    isRegisteredCustomerSafely(),
+    getDeliverySettingsSafely(),
+    refreshCartPrices(),
+  ]);
   const { items, subtotal, giftWrapTotal, deliveryFee, composition, amountToFreeDelivery, freeDeliveryThreshold } = getCartSummary(
     null,
     isRegisteredCustomer,

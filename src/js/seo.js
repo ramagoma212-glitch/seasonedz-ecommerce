@@ -149,3 +149,17 @@ export function clearPageStructuredData() {
   // are only known at the point they were created, not here.
   document.querySelectorAll(`[id^="${STRUCTURED_DATA_ID}-"]`).forEach((el) => el.remove());
 }
+
+// Milestone 213: remember and put back everything the functions above
+// manage, for the moments when a page must not keep the <head> a later
+// render gave it (see router.js).
+const PAGE_HEAD_SELECTOR = `title, meta[name="description"], meta[name="robots"], link[rel="canonical"], [id^="${STRUCTURED_DATA_ID}"]`;
+
+export function capturePageHead() {
+  return [...document.head.querySelectorAll(PAGE_HEAD_SELECTOR)].map((element) => element.cloneNode(true));
+}
+
+export function restorePageHead(elements) {
+  document.head.querySelectorAll(PAGE_HEAD_SELECTOR).forEach((element) => element.remove());
+  document.head.append(...elements.map((element) => element.cloneNode(true)));
+}

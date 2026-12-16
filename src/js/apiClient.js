@@ -33,7 +33,10 @@ async function request(path, options = {}) {
 
   try {
     response = await fetch(`${API_BASE_URL}${path}`, {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+      // Milestone 213: only sent with a body. On a GET it forced the
+      // browser to make an extra permission request (CORS preflight)
+      // before every single read, adding a full round trip each time.
+      headers: { ...(options.body ? { "Content-Type": "application/json" } : {}), ...(options.headers || {}) },
       ...options,
     });
   } catch (error) {

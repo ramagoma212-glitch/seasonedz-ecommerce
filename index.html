@@ -3,6 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Milestone 213: the page a visitor came from is never passed on, even
+         within this site, so an address holding a private token (password
+         reset, downloads) cannot reach an analytics script as the referrer. -->
+    <meta name="referrer" content="strict-origin" />
     <!--
       Version 7, Milestone 171G: homepage title/description brought in
       line with the owner-approved target Google branded search
@@ -34,13 +38,17 @@
       it's the homepage's LCP candidate, and this file is shared by
       every route (this SPA has no per-route <head>), so this is the
       one plain, zero-JS way to hint it early regardless of which
-      route a visitor lands on first. At ~300KB this is a deliberately
-      small tradeoff for non-homepage first loads.
+      route a visitor lands on first. Milestone 213: phones now load a
+      smaller version (the srcset/sizes must match home.js exactly), and
+      scripts/generate-static-routes.mjs removes this tag from every page
+      that has no banner.
     -->
     <link
       rel="preload"
       as="image"
       href="/images/home/seasonedz-group-educational-colouring-books-hero.webp"
+      imagesrcset="/images/home/seasonedz-group-educational-colouring-books-hero-800.webp 800w, /images/home/seasonedz-group-educational-colouring-books-hero-1200.webp 1200w, /images/home/seasonedz-group-educational-colouring-books-hero.webp 2078w"
+      imagesizes="(min-width: 1200px) 1168px, calc(100vw - 32px)"
       fetchpriority="high"
     />
     <link rel="icon" href="/favicon.ico" sizes="any" />
@@ -304,10 +312,21 @@
       display=swap (unchanged) already avoids invisible text while the
       fonts load; preconnect (unchanged) already exists for both hosts.
     -->
+    <!--
+      Milestone 213: media="print" until loaded, so a page no longer waits
+      for Google's server before showing anything. Text appears in the
+      fallback font first and switches over, exactly as display=swap
+      already did once the stylesheet had arrived.
+    -->
     <link
       href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@700&family=Nunito+Sans:wght@400;600;700&display=swap"
       rel="stylesheet"
+      media="print"
+      onload="this.media='all'"
     />
+    <noscript>
+      <link href="https://fonts.googleapis.com/css2?family=Baloo+2:wght@700&family=Nunito+Sans:wght@400;600;700&display=swap" rel="stylesheet" />
+    </noscript>
 
     <link rel="stylesheet" href="/src/css/base.css" />
     <link rel="stylesheet" href="/src/css/layout.css" />

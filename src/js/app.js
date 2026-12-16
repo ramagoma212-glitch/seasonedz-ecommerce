@@ -11,7 +11,8 @@
 import { renderHeader } from "../components/header.js";
 import { renderFooter } from "../components/footer.js";
 import { initRouter, rerenderCurrentRoute } from "./router.js";
-import { navigateTo } from "./navigation.js";
+import { adoptPrerenderedMain } from "./prerendered.js";
+import { navigateTo, replaceAddress, keepHistoryPrivate } from "./navigation.js";
 import {
   addToCart,
   removeFromCart,
@@ -23,7 +24,7 @@ import {
   getCartItemCount,
 } from "./cart.js";
 import { toggleWishlist, removeFromWishlist, clearWishlist, getWishlistCount, getWishlist } from "./wishlist.js";
-import { initializeAnalytics, trackAddToCart, trackRemoveFromCart, trackAddShippingInfo, trackAddPaymentInfo, trackCheckoutValidationError, trackPaymentInitiationFailed } from "./analytics.js";
+import { initializeAnalytics, trackAddToCart, trackRemoveFromCart, trackAddShippingInfo, trackAddPaymentInfo, trackCheckoutValidationError, trackPaymentInitiationFailed, trackEnquiry, trackNewsletterSignUp, trackContactClick, trackPrintableDownload } from "./analytics.js";
 import { findVariantForSelection, isValueSelectable, buildVariantLabel } from "./variantSelector.js";
 import { resolveGalleryImages, buildGalleryInner } from "./productGallery.js";
 import { SOUTH_AFRICAN_LANGUAGES } from "./southAfricanLanguages.js";
@@ -67,9 +68,6 @@ import { subscribeToNewsletter } from "./api/newsletterApi.js";
 import { retryPayfastPayment } from "./payfastRetry.js";
 import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalCheckout, saveCheckoutDraft, loadCheckoutDraft, clearCheckoutDraft, applyRememberChoice, CHECKOUT_DRAFT_FIELDS } from "./provisionalCheckout.js";
 import { releaseCheckout } from "./api/checkoutApi.js";
-import { setupAdminCheckoutActions } from "./adminCheckoutActions.js";
-import { setupAdminAnalyticsActions } from "./adminAnalyticsActions.js";
-import { setupAdminChatgptActions } from "./adminChatgptActions.js";
 import { initializeAttribution } from "./attribution.js";
 import {
   registerCustomer,
@@ -124,6 +122,7 @@ let adminLogin, adminLogout, adminVerifyOtp, adminResendOtp, adminLogoutAllSessi
 let inviteAdminUser, reissueAdminInvitation, changeAdminUserRole, setAdminUserActive;
 let uploadWelcomeGiftAsset, previewWelcomeGiftBulkSend, runWelcomeGiftBulkSend;
 let setupAdminFulfilment = () => {};
+let setupAdminCheckoutActions, setupAdminAnalyticsActions, setupAdminChatgptActions;
 let updateAdminOrderStatus,
   updateAdminShipping,
   createAdminProduct,
@@ -261,6 +260,9 @@ function ensureAdminModulesLoaded() {
       ({ createAdminCoupon, updateAdminCoupon, activateAdminCoupon, deactivateAdminCoupon, deleteAdminCoupon } = bundle.adminCouponApi);
       ({ updateAdminDeliverySettings } = bundle.adminDeliveryApi);
       ({ setupAdminFulfilment } = bundle.adminFulfilment);
+      ({ setupAdminCheckoutActions } = bundle.adminCheckoutActions);
+      ({ setupAdminAnalyticsActions } = bundle.adminAnalyticsActions);
+      ({ setupAdminChatgptActions } = bundle.adminChatgptActions);
       ({ createAdminOutreachContact, updateAdminOutreachContact, setAdminOutreachContactStatus, deleteAdminOutreachContact, previewAdminOutreachImport, commitAdminOutreachImport } = bundle.adminOutreachContactApi);
       ({ recordAdminOutreachActivity, setAdminOutreachFollowUp, completeAdminOutreachFollowUp, recordAdminOutreachCatalogueSent, linkAdminOutreachOrder, markAdminOutreachCustomer, markAdminOutreachRepeatCustomer, createAdminQuotation, updateAdminQuotation, duplicateAdminQuotation, sendAdminQuotation, transitionAdminQuotation, reconcileAdminQuotation } = bundle.adminOutreachCrmApi);
       ({ previewAdminFollowUp, sendAdminFollowUp, reconcileAdminFollowUp } = bundle.adminOutreachCrmApi);
@@ -326,8 +328,13 @@ function mountApp() {
   const app = document.getElementById("app");
   if (!app) return;
 
+  // Milestone 213: keep the prerendered page content when it belongs to
+  // this address; the header and footer are rebuilt in the same step, so
+  // the visitor sees no change.
+  const prerenderedMain = adoptPrerenderedMain(app);
+  app.replaceChildren(...(prerenderedMain ? [prerenderedMain] : []));
   app.insertAdjacentHTML("afterbegin", renderHeader());
-  app.insertAdjacentHTML("beforeend", '<main id="main-content"></main>');
+  if (!prerenderedMain) app.insertAdjacentHTML("beforeend", '<main id="main-content"></main>');
   app.insertAdjacentHTML("beforeend", renderFooter());
   // Milestone 187: mounted once, hidden by default — setupChatWidget()
   // below shows it only on public routes, and only once
@@ -459,6 +466,7 @@ function mountApp() {
   }
 
   window.addEventListener("popstate", onRouteChange);
+  keepHistoryPrivate(); // must stay after the app's last popstate listener
   // Milestone 207: see restoreCheckoutAfterPayment().
   window.addEventListener("seasonedz:navigation", (event) => {
     if (event.detail?.path === "/checkout") restoreCheckoutAfterPayment();
@@ -559,19 +567,22 @@ function setupMobileMenu() {
 // original` before swapping avoids an infinite loop if the original
 // URL also fails to load.
 function setupImageFallback() {
+  const useOriginal = (img) => {
+    const original = img.dataset.originalSrc;
+    if (!original || img.src === original) return;
+    img.src = original;
+  };
   document.addEventListener(
     "error",
     (event) => {
-      const img = event.target;
-      if (!(img instanceof HTMLImageElement)) return;
-
-      const original = img.dataset.originalSrc;
-      if (!original || img.src === original) return;
-
-      img.src = original;
+      if (event.target instanceof HTMLImageElement) useOriginal(event.target);
     },
     true
   );
+  // Milestone 213: prerendered images can fail before this listener exists.
+  document.querySelectorAll("img[data-original-src]").forEach((img) => {
+    if (img.complete && img.naturalWidth === 0 && img.currentSrc) useOriginal(img);
+  });
 }
 
 // Milestone 190B, Part AS: the one action on pages/lazyLoadError.js's
@@ -1100,7 +1111,7 @@ function handleSelectVariantOption(buttonEl) {
     } else {
       url.searchParams.delete("variant");
     }
-    window.history.replaceState(window.history.state, "", url.pathname + url.search);
+    replaceAddress(url.pathname + url.search, window.history.state);
   } catch {
     // URL/history unavailable in this environment — never fatal, the
     // selector still works, it just won't deep-link.
@@ -2393,6 +2404,7 @@ async function handleNewsletterSubmit(form) {
         "Thank you. You're now signed up for Seasonedz Group updates and free printable colouring pages.",
       "success"
     );
+    trackNewsletterSignUp();
     form.reset();
     // Left disabled deliberately — a successful subscription shouldn't
     // be resubmittable from the same form state. The button text must
@@ -8846,6 +8858,17 @@ async function handleAdminWelcomeGiftAssetUploadSubmit(form) {
 // "SCHOOL" / "WHOLESALE" / "DISTRIBUTOR") so this one delegated
 // handler can submit any of them to POST /api/enquiries.
 function setupEnquiryForms() {
+  // Milestone 213: contact links and printable downloads are measured
+  // here, on their way through; the link itself is never interfered with.
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest?.("a[href]");
+    if (!link) return;
+    if (link.dataset.printable) trackPrintableDownload(link.dataset.printable);
+    else if (link.href.startsWith("https://wa.me/")) trackContactClick("whatsapp");
+    else if (link.href.startsWith("tel:")) trackContactClick("phone");
+    else if (link.href.startsWith("mailto:")) trackContactClick("email");
+  });
+
   document.addEventListener("submit", (event) => {
     const form = event.target.closest(".demo-form");
     if (!form) return;
@@ -8939,6 +8962,7 @@ async function handleEnquirySubmit(form) {
       resultEl.hidden = false;
       resultEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
+    trackEnquiry(type, payload.estimatedQuantity);
     form.reset();
   } catch (error) {
     if (error instanceof ApiUnavailableError) {

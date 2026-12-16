@@ -101,6 +101,24 @@ export function saveCart(cart) {
   setStorageItem(CART_KEY, cart);
 }
 
+// Milestone 213: brings saved prices in line with the live catalogue, so
+// the total shown is the total the backend will charge. A cart line can
+// be older than a price change, or come from a prerendered page whose
+// price dates from the last deploy. Lines that are no longer sold are
+// left alone (see getUnavailableCartItems below).
+export function updateCartPrices(products) {
+  const cart = getCart();
+  let changed = false;
+  cart.forEach((item) => {
+    const product = products.find((candidate) => candidate.slug === item.slug);
+    const source = item.variantId ? product?.variants?.find((variant) => variant.id === item.variantId) : product;
+    if (!Number.isFinite(source?.price) || source.price === item.price) return;
+    item.price = source.price;
+    changed = true;
+  });
+  if (changed) saveCart(cart);
+}
+
 // product: { productId, slug, name, price, image, productType }
 // Version 7, Milestone 152: `productType` defaults to "PHYSICAL" when
 // absent — both for a caller that predates this field (none do today,

@@ -27,7 +27,9 @@ export function renderDistributor() {
           Our current product range spans kids' educational colouring
           books, faith-based colouring books, adult mindfulness colouring,
           and the markers and crayons that go with them, with new products
-          added as we grow.
+          added as we grow. <a href="/shop">See the full range</a>. If you
+          run a single shop, our <a href="/wholesale">wholesale page</a> is
+          the better place to start.
         </p>
 
         <h2>Who Distribution Is For</h2>

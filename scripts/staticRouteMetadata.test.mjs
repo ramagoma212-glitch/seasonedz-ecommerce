@@ -225,7 +225,7 @@ test("buildProductJsonLd includes real name, description, image, price in ZAR, b
   assert.equal(jsonLd["@type"], "Product");
   assert.equal(jsonLd.name, "ABC Colouring Book for Kids");
   assert.equal(jsonLd.description, "A fun alphabet colouring book.");
-  assert.equal(jsonLd.image, "https://example.supabase.co/storage/abc.png");
+  assert.deepEqual(jsonLd.image, ["https://example.supabase.co/storage/abc.png"]);
   assert.equal(jsonLd.brand.name, "Seasonedz Group");
   assert.equal(jsonLd.offers.priceCurrency, "ZAR");
   assert.equal(jsonLd.offers.price, "100.00");
