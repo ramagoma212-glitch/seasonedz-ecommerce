@@ -382,7 +382,6 @@ function mountApp() {
   setupCustomerAccountForms();
   setupAffiliateApplicationForm();
   setupPasswordVisibilityToggles();
-  keepHistoryPrivate();
 
   // Milestone 190B, Part E: every admin-only setup function (including
   // Quill's setupDescriptionEditors) is deferred behind this one gate,
@@ -467,6 +466,7 @@ function mountApp() {
   }
 
   window.addEventListener("popstate", onRouteChange);
+  keepHistoryPrivate(); // must stay after the app's last popstate listener
   // Milestone 207: see restoreCheckoutAfterPayment().
   window.addEventListener("seasonedz:navigation", (event) => {
     if (event.detail?.path === "/checkout") restoreCheckoutAfterPayment();
