@@ -1,4 +1,4 @@
-import { Prisma, ProductStatus, ProductType } from "@prisma/client";
+import { Prisma, ProductStatus, ProductType, ReviewStatus } from "@prisma/client";
 import { prisma } from "../config/prisma.js";
 import type { SortOption, StockOption } from "../utils/query.js";
 import { sanitizeDescriptionHtml } from "../utils/descriptionSanitizer.js";
@@ -39,6 +39,11 @@ const productInclude = {
       images: { orderBy: { sortOrder: "asc" } },
     },
   },
+  // Milestone 213: how many genuine, approved reviews really exist. The
+  // public rating is only shown when this is above zero (see
+  // toProductOutput()), so a leftover value in Product.ratingAverage/
+  // reviewCount can never be published as if customers had written it.
+  _count: { select: { reviews: { where: { status: ReviewStatus.APPROVED } } } },
 } satisfies Prisma.ProductInclude;
 
 export type ProductWithRelations = Prisma.ProductGetPayload<{ include: typeof productInclude }>;
@@ -319,6 +324,7 @@ function sanitizePublicDescription(description: string | null): string | null {
 // columns — costPrice above all — can never accidentally leak into the
 // API response just because a new field gets added to the Prisma model.
 export function toProductOutput(product: ProductWithRelations): ProductOutput {
+  const approvedReviewCount = product._count.reviews;
   const preorderNow = new Date();
   const isPreorder = isActivePreorder(product, product.status, preorderNow);
 
@@ -366,8 +372,8 @@ export function toProductOutput(product: ProductWithRelations): ProductOutput {
     features: product.features,
     ageRange: product.ageRange,
     tags: product.tags.map((tag) => tag.name),
-    ratingAverage: product.ratingAverage.toNumber(),
-    reviewCount: product.reviewCount,
+    ratingAverage: approvedReviewCount > 0 ? product.ratingAverage.toNumber() : 0,
+    reviewCount: approvedReviewCount,
     isFeatured: product.isFeatured,
     isBestSeller: product.isBestSeller,
     isNewArrival: product.isNewArrival,

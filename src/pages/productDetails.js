@@ -450,6 +450,11 @@ function renderRelatedProducts(product, products) {
 }
 
 export async function renderProductDetails({ slug, query } = {}) {
+  // Milestone 213: started together instead of one after the other, so
+  // the page waits for the slowest request, not for the sum of them.
+  // Neither ever rejects (reviews handle their own errors).
+  const reviewsRequest = getProductReviews(slug);
+  const deliveryRequest = getPublicDeliverySettings().catch(() => null);
   const { products } = await getCatalog();
   const product = products.find((item) => item.slug === slug);
   if (!product) return renderNotFound();
@@ -498,7 +503,7 @@ export async function renderProductDetails({ slug, query } = {}) {
       : product
   );
 
-  const reviewData = await getProductReviews(product.slug);
+  const reviewData = await reviewsRequest;
 
   // Milestone 181, Part J: best-effort, same discipline as every other
   // "must never block the page" fetch on this site — a slow/failed
@@ -528,15 +533,9 @@ export async function renderProductDetails({ slug, query } = {}) {
   let deliveryLineText = null;
   let deliverySettings = null;
   if (product.productType !== "DIGITAL") {
-    try {
-      const deliveryResponse = await getPublicDeliverySettings();
-      deliverySettings = deliveryResponse?.data || null;
-      if (deliverySettings) {
-        deliveryLineText = `Locker delivery R${deliverySettings.courierLockerFee.toFixed(2)} &middot; Free over R${deliverySettings.freeDeliveryThreshold.toFixed(2)}`;
-      }
-    } catch {
-      deliveryLineText = null;
-      deliverySettings = null;
+    deliverySettings = (await deliveryRequest)?.data || null;
+    if (deliverySettings) {
+      deliveryLineText = `Locker delivery R${deliverySettings.courierLockerFee.toFixed(2)} &middot; Free over R${deliverySettings.freeDeliveryThreshold.toFixed(2)}`;
     }
   }
 

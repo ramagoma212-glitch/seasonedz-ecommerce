@@ -11,6 +11,7 @@
 import { renderHeader } from "../components/header.js";
 import { renderFooter } from "../components/footer.js";
 import { initRouter, rerenderCurrentRoute } from "./router.js";
+import { adoptPrerenderedMain } from "./prerendered.js";
 import { navigateTo } from "./navigation.js";
 import {
   addToCart,
@@ -67,9 +68,6 @@ import { subscribeToNewsletter } from "./api/newsletterApi.js";
 import { retryPayfastPayment } from "./payfastRetry.js";
 import { saveProvisionalCheckout, getProvisionalCheckout, clearProvisionalCheckout, saveCheckoutDraft, loadCheckoutDraft, clearCheckoutDraft, applyRememberChoice, CHECKOUT_DRAFT_FIELDS } from "./provisionalCheckout.js";
 import { releaseCheckout } from "./api/checkoutApi.js";
-import { setupAdminCheckoutActions } from "./adminCheckoutActions.js";
-import { setupAdminAnalyticsActions } from "./adminAnalyticsActions.js";
-import { setupAdminChatgptActions } from "./adminChatgptActions.js";
 import { initializeAttribution } from "./attribution.js";
 import {
   registerCustomer,
@@ -124,6 +122,7 @@ let adminLogin, adminLogout, adminVerifyOtp, adminResendOtp, adminLogoutAllSessi
 let inviteAdminUser, reissueAdminInvitation, changeAdminUserRole, setAdminUserActive;
 let uploadWelcomeGiftAsset, previewWelcomeGiftBulkSend, runWelcomeGiftBulkSend;
 let setupAdminFulfilment = () => {};
+let setupAdminCheckoutActions, setupAdminAnalyticsActions, setupAdminChatgptActions;
 let updateAdminOrderStatus,
   updateAdminShipping,
   createAdminProduct,
@@ -261,6 +260,9 @@ function ensureAdminModulesLoaded() {
       ({ createAdminCoupon, updateAdminCoupon, activateAdminCoupon, deactivateAdminCoupon, deleteAdminCoupon } = bundle.adminCouponApi);
       ({ updateAdminDeliverySettings } = bundle.adminDeliveryApi);
       ({ setupAdminFulfilment } = bundle.adminFulfilment);
+      ({ setupAdminCheckoutActions } = bundle.adminCheckoutActions);
+      ({ setupAdminAnalyticsActions } = bundle.adminAnalyticsActions);
+      ({ setupAdminChatgptActions } = bundle.adminChatgptActions);
       ({ createAdminOutreachContact, updateAdminOutreachContact, setAdminOutreachContactStatus, deleteAdminOutreachContact, previewAdminOutreachImport, commitAdminOutreachImport } = bundle.adminOutreachContactApi);
       ({ recordAdminOutreachActivity, setAdminOutreachFollowUp, completeAdminOutreachFollowUp, recordAdminOutreachCatalogueSent, linkAdminOutreachOrder, markAdminOutreachCustomer, markAdminOutreachRepeatCustomer, createAdminQuotation, updateAdminQuotation, duplicateAdminQuotation, sendAdminQuotation, transitionAdminQuotation, reconcileAdminQuotation } = bundle.adminOutreachCrmApi);
       ({ previewAdminFollowUp, sendAdminFollowUp, reconcileAdminFollowUp } = bundle.adminOutreachCrmApi);
@@ -326,8 +328,13 @@ function mountApp() {
   const app = document.getElementById("app");
   if (!app) return;
 
+  // Milestone 213: keep the prerendered page content when it belongs to
+  // this address; the header and footer are rebuilt in the same step, so
+  // the visitor sees no change.
+  const prerenderedMain = adoptPrerenderedMain(app);
+  app.replaceChildren(...(prerenderedMain ? [prerenderedMain] : []));
   app.insertAdjacentHTML("afterbegin", renderHeader());
-  app.insertAdjacentHTML("beforeend", '<main id="main-content"></main>');
+  if (!prerenderedMain) app.insertAdjacentHTML("beforeend", '<main id="main-content"></main>');
   app.insertAdjacentHTML("beforeend", renderFooter());
   // Milestone 187: mounted once, hidden by default — setupChatWidget()
   // below shows it only on public routes, and only once
@@ -559,19 +566,22 @@ function setupMobileMenu() {
 // original` before swapping avoids an infinite loop if the original
 // URL also fails to load.
 function setupImageFallback() {
+  const useOriginal = (img) => {
+    const original = img.dataset.originalSrc;
+    if (!original || img.src === original) return;
+    img.src = original;
+  };
   document.addEventListener(
     "error",
     (event) => {
-      const img = event.target;
-      if (!(img instanceof HTMLImageElement)) return;
-
-      const original = img.dataset.originalSrc;
-      if (!original || img.src === original) return;
-
-      img.src = original;
+      if (event.target instanceof HTMLImageElement) useOriginal(event.target);
     },
     true
   );
+  // Milestone 213: prerendered images can fail before this listener exists.
+  document.querySelectorAll("img[data-original-src]").forEach((img) => {
+    if (img.complete && img.naturalWidth === 0 && img.currentSrc) useOriginal(img);
+  });
 }
 
 // Milestone 190B, Part AS: the one action on pages/lazyLoadError.js's

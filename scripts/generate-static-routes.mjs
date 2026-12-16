@@ -49,7 +49,7 @@
 // apart over time.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { getCategorySeoContent } from "../src/data/categorySeoContent.js";
 import { getProductSeoContent } from "../src/data/productSeoContent.js";
@@ -578,12 +578,56 @@ export function buildBlogPostingJsonLd(post) {
   };
 }
 
-function writeRouteFile(routePath, shellHtml, metadata) {
+// Milestone 213: puts each page's real content (header, text, products,
+// links, footer) inside <div id="app">, where every generated file used
+// to be empty until JavaScript had run. The HTML comes from the site's own
+// page functions, bundled for Node from src/prerender/entry.js, so there
+// is no second copy of any page to maintain. Call it with the same VITE_*
+// variables as the `vite build` before it, or the two would disagree.
+const PRERENDER_OUT = join(ROOT, "node_modules/.prerender");
+const APP_SHELL_PATTERN = /<div id="app">(<!--prerendered-->[\s\S]*<!--\/prerendered-->)?<\/div>/;
+
+export function insertPrerenderedApp(html, appHtml) {
+  return html.replace(APP_SHELL_PATTERN, () => `<div id="app">${appHtml ? `<!--prerendered-->${appHtml}<!--/prerendered-->` : ""}</div>`);
+}
+
+// Returns an async (routePath) => html|null. Never throws: a page that
+// can't be prerendered is published the way it always was.
+async function createPrerenderer() {
+  try {
+    const outDir = join(PRERENDER_OUT, basename(DIST));
+    const { build } = await import("vite");
+    await build({
+      root: ROOT,
+      configFile: false,
+      logLevel: "error",
+      build: { ssr: join(ROOT, "src/prerender/entry.js"), outDir, emptyOutDir: true, copyPublicDir: false, target: "esnext" },
+    });
+    const { renderRoute, getCatalogSource } = await import(`${pathToFileURL(join(outDir, "entry.js")).href}?t=${Date.now()}`);
+    // Without an API address (the test builds) the site itself shows its
+    // built-in sample products, so the pages should too. With one, sample
+    // products must never be published.
+    if (process.env.VITE_API_BASE_URL && (await getCatalogSource()) !== "api") throw new Error("live catalogue unavailable");
+    return async (routePath) => {
+      try {
+        return await renderRoute(routePath);
+      } catch (error) {
+        console.warn(`[generate-static-routes] ${routePath} not prerendered (${error.message}).`);
+        return null;
+      }
+    };
+  } catch (error) {
+    console.warn(`[generate-static-routes] Prerendering skipped (${error.message}).`);
+    return async () => null;
+  }
+}
+
+async function writeRouteFile(routePath, { shellHtml, prerender }, metadata) {
   const targetDir = join(DIST, routePath.replace(/^\//, ""));
   mkdirSync(targetDir, { recursive: true });
   const withMetadata = applyRouteMetadata(shellHtml, { routePath, title: metadata.title, description: metadata.description, ogImage: metadata.ogImage });
   const withStructuredData = insertJsonLdBlocks(withMetadata, metadata.jsonLdBlocks);
-  writeFileSync(join(targetDir, "index.html"), withStructuredData);
+  writeFileSync(join(targetDir, "index.html"), insertPrerenderedApp(withStructuredData, await prerender(routePath)));
 }
 
 // No <lastmod>/<changefreq>/<priority> — this project has no reliable
@@ -886,7 +930,16 @@ async function main() {
     console.error("[generate-static-routes] dist/index.html not found — run `npm run build` first.");
     process.exit(1);
   }
-  const shellHtml = readFileSync(INDEX_HTML_PATH, "utf8");
+  // Stripping any earlier prerendered content keeps a second run harmless.
+  const homeHtml = insertPrerenderedApp(readFileSync(INDEX_HTML_PATH, "utf8"), null);
+  const prerender = await createPrerenderer();
+  const site = { shellHtml: homeHtml, prerender };
+
+  writeFileSync(INDEX_HTML_PATH, insertPrerenderedApp(homeHtml, await prerender("/")));
+  // GitHub Pages serves this file for every other address (cart, checkout,
+  // account, admin, typing mistakes); the app then renders the right page.
+  // It must stay empty, and never needs the homepage's banner preload.
+  writeFileSync(join(DIST, "404.html"), homeHtml.replace(HERO_PRELOAD_PATTERN, "\n"));
 
   // Milestone 200: "/shop" is handled separately, below, once `products`
   // is available — it's the one PUBLIC_STATIC_ROUTES entry that owns a
@@ -899,7 +952,7 @@ async function main() {
   for (const route of PUBLIC_STATIC_ROUTES) {
     if (route === "/shop") continue;
     const { title, description } = getStaticRouteMeta(route);
-    writeRouteFile(route, shellHtml, { title, description, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
+    await writeRouteFile(route, site, { title, description, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
   }
   console.log(`[generate-static-routes] Generated ${PUBLIC_STATIC_ROUTES.length - 1} public static route(s) with route-specific metadata.`);
 
@@ -923,7 +976,7 @@ async function main() {
             buildCategoryCollectionPageJsonLd(shopTitle, shopCanonicalUrl, enrichedProducts),
           ]
         : [];
-    writeRouteFile("/shop", shellHtml, { title: shopTitle, description: shopDescription, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: shopJsonLdBlocks });
+    await writeRouteFile("/shop", site, { title: shopTitle, description: shopDescription, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: shopJsonLdBlocks });
   }
   for (const product of products) {
     const routePath = `/product/${product.slug}`;
@@ -943,11 +996,11 @@ async function main() {
       // with what the client-side render sets once JS runs.
       const pageDescription = seoContent?.metaDescription || product.shortDescription;
       const jsonLdBlocks = [buildProductJsonLd(product, canonicalUrl), buildBreadcrumbJsonLd(buildProductBreadcrumbTrail(product))];
-      writeRouteFile(routePath, shellHtml, { title: pageTitle, description: pageDescription, ogImage: product.image, jsonLdBlocks });
+      await writeRouteFile(routePath, site, { title: pageTitle, description: pageDescription, ogImage: product.image, jsonLdBlocks });
     } else {
       // Local-fallback build: file still generated (HTTP 200 fix
       // preserved), generic metadata only — see isEnrichedProduct().
-      writeRouteFile(routePath, shellHtml, { title: "Product", description: DEFAULT_DESCRIPTION, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
+      await writeRouteFile(routePath, site, { title: "Product", description: DEFAULT_DESCRIPTION, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
     }
   }
   console.log(`[generate-static-routes] Generated ${products.length} product route(s) from ${source}${source === "live API" ? " with route-specific metadata and JSON-LD" : ""}.`);
@@ -975,9 +1028,9 @@ async function main() {
         buildBreadcrumbJsonLd(buildCategoryBreadcrumbTrail({ name: category.name, slug: category.slug })),
         buildCategoryCollectionPageJsonLd(categoryDisplayName, canonicalUrl, categoryProducts),
       ];
-      writeRouteFile(routePath, shellHtml, { title: categoryDisplayName, description, ogImage, jsonLdBlocks });
+      await writeRouteFile(routePath, site, { title: categoryDisplayName, description, ogImage, jsonLdBlocks });
     } else {
-      writeRouteFile(routePath, shellHtml, { title: "Category", description: DEFAULT_DESCRIPTION, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
+      await writeRouteFile(routePath, site, { title: "Category", description: DEFAULT_DESCRIPTION, ogImage: DEFAULT_OG_IMAGE, jsonLdBlocks: [] });
     }
   }
   console.log(`[generate-static-routes] Generated ${categories.length} category route(s) from ${categorySource}${categorySource === "live API" ? " with route-specific metadata and Breadcrumb JSON-LD" : ""}.`);
@@ -986,7 +1039,7 @@ async function main() {
   if (blogPosts) {
     for (const post of blogPosts) {
       const canonicalUrl = `${SITE_URL}${withTrailingSlash(`/blog/${post.slug}`)}`;
-      writeRouteFile(`/blog/${post.slug}`, shellHtml, {
+      await writeRouteFile(`/blog/${post.slug}`, site, {
         title: post.title,
         description: post.excerpt,
         ogImage: resolveAssetUrl(post.image),

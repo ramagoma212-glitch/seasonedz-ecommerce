@@ -26,6 +26,7 @@ import { categories as staticCategories } from "../../data/categories.js";
 // Cached for the lifetime of the page (resets on a real page reload) —
 // avoids re-fetching the whole catalogue on every route change.
 let cachedCatalog = null;
+let catalogRequest = null;
 
 function warnFallback(error) {
   console.warn(
@@ -56,8 +57,14 @@ function withRepresentativeCategoryImages(categories, products) {
   });
 }
 
-export async function getCatalog() {
-  if (cachedCatalog) return cachedCatalog;
+// One request is shared by everything that asks while it is in flight.
+export function getCatalog() {
+  if (cachedCatalog) return Promise.resolve(cachedCatalog);
+  catalogRequest ??= loadCatalog().finally(() => (catalogRequest = null));
+  return catalogRequest;
+}
+
+async function loadCatalog() {
 
   try {
     const [productsResponse, categoriesResponse] = await Promise.all([apiGet("/products"), apiGet("/categories")]);

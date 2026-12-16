@@ -54,3 +54,8 @@ export * as adminGuard from "./adminGuard.js";
 export * as adminFormat from "./adminFormat.js";
 export * as adminProductForm from "../pages/adminProductForm.js";
 export * as descriptionEditor from "./descriptionEditor.js";
+// Milestone 213: these three were imported statically by app.js, which
+// pulled this whole chunk (and Quill's CSS) into every customer page.
+export * as adminCheckoutActions from "./adminCheckoutActions.js";
+export * as adminAnalyticsActions from "./adminAnalyticsActions.js";
+export * as adminChatgptActions from "./adminChatgptActions.js";

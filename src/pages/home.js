@@ -32,6 +32,7 @@ import { getCatalog } from "../js/api/productsApi.js";
 import { GIFT_PRODUCTS } from "../data/giftProducts.js";
 import { renderExpandableGrid } from "../components/expandableGrid.js";
 import { renderProductGridSkeleton, renderBestSellerSkeleton } from "../components/skeleton.js";
+import { isPrerendered } from "../js/prerendered.js";
 
 // Exact order requested for the New Releases section.
 const NEW_RELEASE_SLUGS = [
@@ -481,6 +482,11 @@ function hydrateCatalogueSections() {
 }
 
 export function renderHome() {
+  // Milestone 213: with real content already on screen (or at build
+  // time), render the whole page at once; the loading placeholders below
+  // would only replace finished sections with empty ones.
+  if (isPrerendered()) return getCatalog().then(renderCompleteHome);
+
   // Fire-and-forget: kicked off before returning so the fetch starts in
   // the same tick as this render, same "no wasted time" reasoning as
   // every skeleton elsewhere in this app — see router.js's own comment.
@@ -490,6 +496,30 @@ export function renderHome() {
   // the string this function returns into #main-content.
   hydrateCatalogueSections();
 
+  return renderHomePage({
+    categories: renderCatalogueSectionSkeleton("home-categories"),
+    newReleases: renderCatalogueSectionSkeleton("home-new-releases"),
+    bestSeller: `
+    <section class="section container" id="home-best-seller" aria-hidden="true">
+      <div class="skeleton-block skeleton-heading"></div>
+      ${renderBestSellerSkeleton()}
+    </section>`,
+    gifting: renderCatalogueSectionSkeleton("home-gifting"),
+    digital: renderCatalogueSectionSkeleton("home-digital"),
+  });
+}
+
+function renderCompleteHome({ products, categories }) {
+  return renderHomePage({
+    categories: renderCategoriesSection(categories),
+    newReleases: renderNewReleasesSection(products),
+    bestSeller: renderBestSellerSection(products),
+    gifting: renderGiftingSection(products),
+    digital: renderDigitalSection(products.filter((product) => product.productType === "DIGITAL"), products),
+  });
+}
+
+function renderHomePage(sections) {
   return `
     <section class="container">
       <div class="hero">
@@ -552,14 +582,11 @@ export function renderHome() {
     </section>
 
     ${renderHiFriendSection()}
-    ${renderCatalogueSectionSkeleton("home-categories")}
-    ${renderCatalogueSectionSkeleton("home-new-releases")}
-    <section class="section container" id="home-best-seller" aria-hidden="true">
-      <div class="skeleton-block skeleton-heading"></div>
-      ${renderBestSellerSkeleton()}
-    </section>
-    ${renderCatalogueSectionSkeleton("home-gifting")}
-    ${renderCatalogueSectionSkeleton("home-digital")}
+    ${sections.categories}
+    ${sections.newReleases}
+    ${sections.bestSeller}
+    ${sections.gifting}
+    ${sections.digital}
     ${renderMarketplaceHomeSection()}
     ${renderGoogleReviewsSection()}
     ${renderHomeFaqSection()}

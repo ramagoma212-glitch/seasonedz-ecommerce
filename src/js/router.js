@@ -47,9 +47,10 @@
 // deploy.yml's 404.html step (GitHub Pages has no server-side
 // rewrites, so a direct visit to a real path needs that fallback).
 
-import { setPageMeta, clearPageStructuredData } from "./seo.js";
+import { setPageMeta, clearPageStructuredData, capturePageHead, restorePageHead } from "./seo.js";
 import { navigateTo } from "./navigation.js";
 import { captureReferralFromUrl } from "./referral.js";
+import { isPrerendered, keepPrerendered, forgetPrerendered } from "./prerendered.js";
 import {
   renderProductGridSkeleton,
   renderCategoryGridSkeleton,
@@ -560,7 +561,7 @@ function parseLocation() {
 
 // Matches a path like "/product/abc" against a pattern like
 // "/product/:slug", returning the named params, or null if no match.
-function matchRoute(path) {
+export function matchRoute(path) {
   for (const route of routeDefs) {
     const paramNames = [];
     const regexSource = route.pattern.replace(/:([^/]+)/g, (_, name) => {
@@ -598,9 +599,16 @@ const SKELETON_RENDERERS = {
   account: renderAccountSkeleton,
 };
 
+// Milestone 213: which render is the newest. A page that waits for data
+// can finish after the visitor has already moved on; without this its
+// late result would overwrite the page they are now looking at.
+let renderId = 0;
+let currentHead = null;
+
 async function renderCurrentRoute() {
   const main = document.getElementById("main-content");
-  if (!main) return false;
+  if (!main) return;
+  const thisRender = ++renderId;
 
   const { path, query } = parseLocation();
   const matched = matchRoute(path);
@@ -616,18 +624,26 @@ async function renderCurrentRoute() {
   // Cleared unconditionally before every render so a page that doesn't
   // set its own structured data never inherits stale data left over
   // from whatever the customer viewed previously — see js/seo.js.
-  clearPageStructuredData();
-  setPageMeta({
-    title: matched ? matched.title : "Page Not Found",
-    fullTitle: matched?.fullTitle,
-    description: matched?.description,
-    // An unmatched path (typo, stale/removed link, or straight-up not
-    // a real page) is noindexed too, same as any other error state —
-    // see js/seo.js.
-    noindex,
-  });
+  // Milestone 213: skipped while prerendered content is on screen. Its
+  // <head> already holds this route's real title, description and
+  // structured data, and the generic values here ("Product") would only
+  // replace them until the live data arrives.
+  const prerendered = isPrerendered();
+  if (!prerendered) {
+    clearPageStructuredData();
+    setPageMeta({
+      title: matched ? matched.title : "Page Not Found",
+      fullTitle: matched?.fullTitle,
+      description: matched?.description,
+      // An unmatched path (typo, stale/removed link, or straight-up not
+      // a real page) is noindexed too, same as any other error state —
+      // see js/seo.js.
+      noindex,
+    });
+  }
 
   const result = matched ? matched.render({ ...matched.params, query }) : renderNotFound();
+  currentHead = capturePageHead();
 
   if (result instanceof Promise) {
     // The render() call above has already kicked off its data fetch
@@ -637,12 +653,19 @@ async function renderCurrentRoute() {
     // amount of space while it's in flight. Fully replaced once the
     // real content resolves, so nothing needs cleaning up afterwards.
     const skeletonRenderer = matched?.skeleton && SKELETON_RENDERERS[matched.skeleton];
-    if (skeletonRenderer) main.innerHTML = skeletonRenderer();
-    main.innerHTML = await result;
-  } else {
-    main.innerHTML = result;
+    if (skeletonRenderer && !prerendered) main.innerHTML = skeletonRenderer();
   }
-  return noindex;
+  const html = result instanceof Promise ? await result : result;
+  const keep = prerendered && thisRender === renderId && (await keepPrerendered(html));
+  if (thisRender !== renderId) {
+    // The visitor has moved on. This page set its own title as its data
+    // arrived, so put the title of the page now on screen back.
+    restorePageHead(currentHead);
+    return;
+  }
+  if (prerendered) forgetPrerendered();
+  if (!keep) main.innerHTML = html;
+  currentHead = capturePageHead();
 }
 
 // Milestone 183: incremented once per genuine navigation (initial
@@ -663,20 +686,31 @@ export function getNavigationEpoch() {
 }
 
 async function resolveRoute() {
-  navigationEpoch += 1;
-  const noindex = await renderCurrentRoute();
+  const epoch = ++navigationEpoch;
+  // Prerendered content is already visible and may already have been
+  // scrolled, so the page view is announced now and the scroll position
+  // is left alone.
+  const prerendered = isPrerendered();
+  if (prerendered) announceNavigation();
+  await renderCurrentRoute();
+  if (prerendered || epoch !== navigationEpoch) return;
   window.scrollTo({ top: 0, behavior: "instant" });
+  announceNavigation();
+}
 
-  // A separate event (rather than analytics.js's trackPageView() being
-  // called directly from here) so this file keeps talking to the rest
-  // of the app only through events/History, never a direct cross-
-  // import — see navigation.js's own comment on the same discipline.
-  // Milestone 187: `noindex` is included so js/chatbot.js can hide the
-  // chat widget on the same private/sensitive routes this field
-  // already identifies (admin, account, checkout, payment, order
-  // confirmation, password reset, token-bearing routes) — reusing the
-  // router's own real, already-audited classification rather than a
-  // second hardcoded route list that could drift out of sync.
+// A separate event (rather than analytics.js's trackPageView() being
+// called directly from here) so this file keeps talking to the rest
+// of the app only through events/History, never a direct cross-
+// import — see navigation.js's own comment on the same discipline.
+// Milestone 187: `noindex` is included so js/chatbot.js can hide the
+// chat widget on the same private/sensitive routes this field
+// already identifies (admin, account, checkout, payment, order
+// confirmation, password reset, token-bearing routes) — reusing the
+// router's own real, already-audited classification rather than a
+// second hardcoded route list that could drift out of sync.
+function announceNavigation() {
+  const matched = matchRoute(parseLocation().path);
+  const noindex = matched ? Boolean(matched.noindex) : true;
   try {
     window.dispatchEvent(
       new CustomEvent("seasonedz:navigation", {
