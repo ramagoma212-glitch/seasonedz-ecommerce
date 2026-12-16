@@ -15,12 +15,10 @@
 // name, email, phone number, address, order number, payment
 // reference, or authentication/reset token is ever intentionally sent
 // to Metricool by this file. The only thing Metricool passively
-// observes is the ambient page URL — the same thing GA4 already
-// observes on every route today (including the small number of routes
-// that carry a token in their own query string, e.g. password reset —
-// see this milestone's own audit report for why that pre-existing,
-// GA4-equivalent exposure isn't newly introduced or silently
-// "redesigned" here).
+// observes is the ambient page URL. Milestone 213: so it is only started
+// on a public page whose address holds nothing private, and a visit that
+// begins on a password reset, download, order or account page is picked
+// up from the first public page instead.
 //
 // Failure safety: nothing in this file may ever throw into a caller,
 // and the tracker script is genuinely async — a slow or unreachable
@@ -28,6 +26,8 @@
 // navigation, cart, checkout, or any other part of the site.
 
 import { hasConsent, subscribeToConsentChanges } from "./consent.js";
+import { matchRoute } from "./router.js";
+import { getSafeLocation, isUntrackedAddress } from "./trackingPrivacy.js";
 
 const TRACKER_SCRIPT_URL = "https://tracker.metricool.com/resources/be.js";
 const TRACKER_HASH = "1a4cb5231d8873d12258557dd3fd3c36";
@@ -64,8 +64,15 @@ function loadTrackerScript(onReady) {
   }
 }
 
+function isPublicAddress() {
+  const path = window.location.pathname.replace(/\/+$/, "") || "/";
+  const route = matchRoute(path);
+  return Boolean(route) && !route.noindex && !isUntrackedAddress() && getSafeLocation() === window.location.href;
+}
+
+// Checked again here: the visitor may have moved on while it loaded.
 function initTrackerOnce() {
-  if (trackerInitialised) return;
+  if (trackerInitialised || !isPublicAddress()) return;
   try {
     // beTracker is defined by the loaded resources/be.js — a missing
     // beTracker here (script blocked, failed, or still loading when
@@ -80,7 +87,9 @@ function initTrackerOnce() {
 }
 
 function loadAndInitMetricool() {
-  loadTrackerScript(initTrackerOnce);
+  if (!hasConsent("analytics") || !isPublicAddress()) return;
+  if (scriptRequested) initTrackerOnce();
+  else loadTrackerScript(initTrackerOnce);
 }
 
 // Safe to call once at app start (see js/app.js's mountApp(), right
@@ -96,9 +105,8 @@ export function initMetricoolTracking() {
     // contract) — so a visitor who accepts analytics mid-session
     // starts loading Metricool from that point on, with no page
     // refresh required, the same way GA4 already behaves.
-    subscribeToConsentChanges(() => {
-      if (hasConsent("analytics")) loadAndInitMetricool();
-    });
+    subscribeToConsentChanges(loadAndInitMetricool);
+    window.addEventListener("seasonedz:navigation", loadAndInitMetricool);
   } catch {
     // Never break app startup over the consent subscription itself.
   }

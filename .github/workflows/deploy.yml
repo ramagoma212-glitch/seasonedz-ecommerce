@@ -158,7 +158,10 @@ jobs:
         # every address without its own file (cart, checkout, account,
         # ...), so those still work on a direct visit. Needs the same
         # VITE_* values as the Build step above, or the pre-built content
-        # would not match what the app then shows.
+        # would not match what the app then shows. With an API address
+        # set, the script fails this job if any page or the Merchant feed
+        # could not be built from live data, so an incomplete site is
+        # never deployed over a working one.
         env:
           VITE_API_BASE_URL: https://api.seasonedzgroup.co.za/api
           VITE_PAYFAST_ENABLED: "true"

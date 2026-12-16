@@ -3,6 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Milestone 213: the page a visitor came from is never passed on, even
+         within this site, so an address holding a private token (password
+         reset, downloads) cannot reach an analytics script as the referrer. -->
+    <meta name="referrer" content="strict-origin" />
     <!--
       Version 7, Milestone 171G: homepage title/description brought in
       line with the owner-approved target Google branded search

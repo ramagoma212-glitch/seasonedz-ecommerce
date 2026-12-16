@@ -768,13 +768,67 @@ test.describe("Enquiries, landing pages and traffic labels (Milestone 213)", () 
     expect(await getGtagEvents(page, "printable_download")).toEqual([{ printable_name: "alphabet-tracing-a-to-e" }]);
   });
 
-  test("one-time tokens in private addresses never reach Google, campaign tags still do", async ({ page }) => {
+  for (const path of [
+    "/account/reset-password?token=SECRET123",
+    "/account/verify-email?token=SECRET123",
+    "/download/SECRET123",
+    "/unsubscribe?token=SECRET123",
+    "/cart?recover=SECRET123",
+    "/admin/reset-password?token=SECRET123",
+    "/admin/activate?token=SECRET123",
+    "/shop/#access_token=SECRET123",
+  ]) {
+    test(`no tracking script runs at all on ${path.replace("SECRET123", "...")}, and the next page is tracked without it`, async ({ page }) => {
+      const trackers = [];
+      page.on("request", (request) => /googletagmanager|metricool/.test(request.url()) && trackers.push(request.url()));
+      await page.route("**/tracker.metricool.com/**", (route) => route.fulfill({ status: 200, contentType: "application/javascript", body: "" }));
+      await grantAnalyticsConsent(page);
+      await page.goto(path);
+      await expect(page.locator("main h1, main form").first()).toBeVisible();
+      await page.waitForTimeout(500);
+      expect(trackers).toEqual([]);
+      expect(await page.evaluate(() => window.dataLayer)).toBeUndefined();
+
+      await page.locator('.site-footer a[href="/about"]').first().click();
+      await expect.poll(() => getGtagEvents(page, "page_view")).toHaveLength(1);
+      await page.evaluate(() => (window.location.href = "/faq/"));
+      await page.waitForURL("**/faq/");
+      await expect.poll(() => getGtagEvents(page, "page_view")).toHaveLength(1);
+      expect(await page.evaluate(() => document.referrer)).not.toContain("SECRET123");
+      expect(await page.evaluate(() => JSON.stringify(window.dataLayer.map((entry) => [...(entry.length ? entry : [])])))).not.toContain("SECRET123");
+    });
+  }
+
+  test("order numbers, unknown parameters and fragments are left out, campaign tags are kept", async ({ page }) => {
     await grantAnalyticsConsent(page);
-    await page.goto("/account/reset-password?token=SECRET123&utm_source=email");
-    await expect.poll(() => getGtagEvents(page, "page_view")).toHaveLength(1);
-    const everything = await page.evaluate(() => JSON.stringify(window.dataLayer.map((entry) => [...(entry.length ? entry : [])])));
-    expect(everything).not.toContain("SECRET123");
-    expect(everything).toContain("utm_source=email");
+    const locationOn = async (path) => {
+      await page.goto(path);
+      await expect.poll(() => getGtagEvents(page, "page_view")).toHaveLength(1);
+      const [{ page_location: location, page_path: pagePath }] = await getGtagEvents(page, "page_view");
+      return [new URL(location).pathname + new URL(location).search + new URL(location).hash, pagePath];
+    };
+    expect(await locationOn("/order-confirmation?order=SZ-1&utm_source=email")).toEqual(["/order-confirmation?utm_source=email", "/order-confirmation"]);
+    expect(await locationOn("/account/orders/SZ-1")).toEqual(["/account/orders/:orderNumber", "/account/orders/:orderNumber"]);
+    expect(await locationOn("/shop/?category=kids&utm_campaign=x&anything=1#part")).toEqual(["/shop/?category=kids&utm_campaign=x", "/shop/"]);
+    expect(await locationOn("/search?q=someone@example.com")).toEqual(["/search", "/search"]);
+  });
+
+  test("an outside script that hooks browser history never sees the app's navigations", async ({ page }) => {
+    await page.goto("/");
+    await page.evaluate(() => {
+      window.seen = [];
+      const original = history.pushState;
+      history.pushState = function (...args) {
+        window.seen.push("push");
+        return original.apply(this, args);
+      };
+      window.addEventListener("popstate", () => window.seen.push("pop"));
+    });
+    await page.locator('.site-footer a[href="/about"]').first().click();
+    await expect(page.locator("h1")).toHaveText("About Seasonedz Group");
+    await page.goBack();
+    await expect(page.locator("h1")).toHaveText("Colouring Books Made With Purpose");
+    expect(await page.evaluate(() => window.seen)).toEqual([]);
   });
 
   test("automated browsers are labelled automated, and a marked owner browser internal", async ({ page, browser, baseURL }) => {

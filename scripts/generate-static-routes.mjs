@@ -629,12 +629,40 @@ async function createPrerenderer() {
   }
 }
 
+// Milestone 213: a real build (one with VITE_API_BASE_URL) must publish
+// real content everywhere or not be published at all. Anything recorded
+// here ends the run with an error, which stops the deployment and leaves
+// the site that is already online untouched. The test builds have no API
+// address and keep the older, forgiving behaviour.
+const STRICT = Boolean(process.env.VITE_API_BASE_URL);
+const problems = [];
+
+// Render can be restarting at the very moment a deployment builds.
+async function waitForApi({ attempts = 8, delayMs = 15000 } = {}) {
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      const responses = await Promise.all([PRODUCTS_API_URL, CATEGORIES_API_URL].map((url) => fetch(url, { signal: AbortSignal.timeout(30000) })));
+      if (responses.every((response) => response.ok)) return;
+    } catch {
+      // Not reachable yet.
+    }
+    console.warn(`[generate-static-routes] Live API not ready (attempt ${attempt} of ${attempts}).`);
+    if (attempt < attempts) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
+}
+
+async function prerenderPage(prerender, routePath) {
+  const appHtml = await prerender(routePath);
+  if (!appHtml) problems.push(`${routePath} has no prerendered content`);
+  return appHtml;
+}
+
 async function writeRouteFile(routePath, { shellHtml, prerender }, metadata) {
   const targetDir = join(DIST, routePath.replace(/^\//, ""));
   mkdirSync(targetDir, { recursive: true });
   const withMetadata = applyRouteMetadata(shellHtml, { routePath, title: metadata.title, description: metadata.description, ogImage: metadata.ogImage });
   const withStructuredData = insertJsonLdBlocks(withMetadata, metadata.jsonLdBlocks);
-  writeFileSync(join(targetDir, "index.html"), insertPrerenderedApp(withStructuredData, await prerender(routePath)));
+  writeFileSync(join(targetDir, "index.html"), insertPrerenderedApp(withStructuredData, await prerenderPage(prerender, routePath)));
 }
 
 // No <lastmod>/<changefreq>/<priority> — this project has no reliable
@@ -972,12 +1000,13 @@ async function main() {
     console.error("[generate-static-routes] dist/index.html not found — run `npm run build` first.");
     process.exit(1);
   }
+  if (STRICT) await waitForApi();
   // Stripping any earlier prerendered content keeps a second run harmless.
   const homeHtml = insertPrerenderedApp(readFileSync(INDEX_HTML_PATH, "utf8"), null);
   const prerender = await createPrerenderer();
   const site = { shellHtml: homeHtml, prerender };
 
-  writeFileSync(INDEX_HTML_PATH, insertPrerenderedApp(homeHtml, await prerender("/")));
+  writeFileSync(INDEX_HTML_PATH, insertPrerenderedApp(homeHtml, await prerenderPage(prerender, "/")));
   // GitHub Pages serves this file for every other address (cart, checkout,
   // account, admin, typing mistakes); the app then renders the right page.
   // It must stay empty, and never needs the homepage's banner preload.
@@ -999,6 +1028,7 @@ async function main() {
   console.log(`[generate-static-routes] Generated ${PUBLIC_STATIC_ROUTES.length - 1} public static route(s) with route-specific metadata.`);
 
   const { products, source } = await getProductsForRoutes();
+  if (source !== "live API") problems.push("products did not come from the live API");
 
   // Milestone 200: mirrors shop.js's own runtime structured data for an
   // active category (buildCategoryCollectionPageJsonLd), but for the
@@ -1048,6 +1078,7 @@ async function main() {
   console.log(`[generate-static-routes] Generated ${products.length} product route(s) from ${source}${source === "live API" ? " with route-specific metadata and JSON-LD" : ""}.`);
 
   const { categories, source: categorySource } = await getIndexableCategories();
+  if (categorySource !== "live API") problems.push("categories did not come from the live API");
   for (const category of categories) {
     const routePath = `/category/${category.slug}`;
     if (isEnrichedCategory(category)) {
@@ -1114,6 +1145,13 @@ async function main() {
   if (feedProducts) {
     writeFileSync(join(DIST, "google-merchant-feed.xml"), buildMerchantFeedXml(feedProducts));
     console.log(`[generate-static-routes] Generated google-merchant-feed.xml with ${feedProducts.length} product(s).`);
+  } else {
+    problems.push("the Merchant feed was not written");
+  }
+
+  if (STRICT && problems.length) {
+    console.error(`[generate-static-routes] STOPPED: this build is incomplete and must not be published.\n  - ${problems.join("\n  - ")}`);
+    process.exit(1);
   }
 }
 

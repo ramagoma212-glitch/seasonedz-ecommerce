@@ -16,10 +16,30 @@
 // navigation event is never synchronous either, so this keeps the two
 // paths consistent instead of introducing a re-entrancy risk that
 // hashchange never had.
+
+// Milestone 213: Google's script replaces history.pushState/replaceState
+// and listens for popstate, then records a page view of its own with the
+// full address, order numbers included. That counted every page twice and
+// bypassed js/trackingPrivacy.js. The app therefore calls the browser's own
+// functions, and ends every popstate once the app itself has handled it.
+export function pushAddress(path) {
+  History.prototype.pushState.call(window.history, null, "", path);
+}
+
+export function replaceAddress(path, state = null) {
+  History.prototype.replaceState.call(window.history, state, "", path);
+}
+
+// Call after the app's own popstate listeners are registered, and before
+// any outside script can have loaded.
+export function keepHistoryPrivate() {
+  window.addEventListener("popstate", (event) => event.stopImmediatePropagation());
+}
+
 export function navigateTo(path) {
   const current = `${window.location.pathname}${window.location.search}`;
   if (path === current) return;
 
-  window.history.pushState(null, "", path);
+  pushAddress(path);
   setTimeout(() => window.dispatchEvent(new PopStateEvent("popstate")), 0);
 }

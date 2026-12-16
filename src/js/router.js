@@ -48,7 +48,7 @@
 // rewrites, so a direct visit to a real path needs that fallback).
 
 import { setPageMeta, clearPageStructuredData, capturePageHead, restorePageHead } from "./seo.js";
-import { navigateTo } from "./navigation.js";
+import { navigateTo, replaceAddress } from "./navigation.js";
 import { captureReferralFromUrl } from "./referral.js";
 import { isPrerendered, keepPrerendered, forgetPrerendered } from "./prerendered.js";
 import {
@@ -588,6 +588,7 @@ export function matchRoute(path) {
         params[name] = decodeURIComponent(match[index + 1]);
       });
       return {
+        pattern: route.pattern,
         render: route.render,
         title: route.title,
         fullTitle: route.fullTitle,
@@ -782,7 +783,7 @@ function redirectLegacyHashUrl() {
   const [path, queryString] = hash.slice(1).split("?");
   const search = queryString ? `?${queryString}` : "";
 
-  window.history.replaceState(null, "", `${path}${search}`);
+  replaceAddress(`${path}${search}`);
 }
 
 export function initRouter() {

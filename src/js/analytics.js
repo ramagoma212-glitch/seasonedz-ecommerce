@@ -42,6 +42,7 @@
 import { hasConsent, needsConsentPrompt, subscribeToConsentChanges } from "./consent.js";
 import { getStorageItem, setStorageItem } from "./storage.js";
 import { getNavigationEpoch } from "./router.js";
+import { getSafeLocation, getSafePath, getSafeReferrer, isUntrackedAddress } from "./trackingPrivacy.js";
 
 const MEASUREMENT_ID = (import.meta.env.VITE_GA_MEASUREMENT_ID || "").trim();
 const CURRENCY = "ZAR";
@@ -54,8 +55,7 @@ const CURRENCY = "ZAR";
 const PURCHASE_TRACKED_KEY = "seasonedz_ga_purchase_tracked";
 
 let gtagLoaded = false;
-let pageLocation = null; // address of the page now open, without private tokens
-let analyticsAllowed = false; // consent + config gates, re-evaluated on every consent change
+let analyticsAllowed = false; // consent, config and address gates, re-evaluated on every consent change and navigation
 let initialized = false;
 
 // One dedup guard for every "fires once per real page view" ecommerce
@@ -87,7 +87,21 @@ function isDevMode() {
 }
 
 function shouldBeActive() {
-  return isConfigured() && !isDevMode() && hasConsent("analytics");
+  return isConfigured() && !isDevMode() && hasConsent("analytics") && !isUntrackedAddress();
+}
+
+// Milestone 213: called on every navigation and consent change. Google's
+// script records some things by itself (scrolling, outbound clicks, form
+// use, history changes), reading the address, the referrer and form
+// targets directly. So it is told the cleaned address before anything
+// else, and is switched off completely, with Google's own documented
+// flag, wherever the address holds a secret (see trackingPrivacy.js).
+function refreshAnalyticsState() {
+  analyticsAllowed = shouldBeActive();
+  window[`ga-disable-${MEASUREMENT_ID}`] = !analyticsAllowed;
+  if (!analyticsAllowed) return;
+  ensureGtagLoaded();
+  safeGtag("set", { page_location: getSafeLocation(), page_referrer: getSafeReferrer() });
 }
 
 function ensureGtagLoaded() {
@@ -130,7 +144,7 @@ function ensureGtagLoaded() {
   // never GA4's own automatic pageview, so there is exactly one
   // page_view per real navigation, never a double count on load.
   window.gtag("js", new Date());
-  window.gtag("config", MEASUREMENT_ID, { send_page_view: false, ...(getTrafficType() ? { traffic_type: getTrafficType() } : {}) });
+  window.gtag("config", MEASUREMENT_ID, { send_page_view: false, page_location: getSafeLocation(), page_referrer: getSafeReferrer(), ...(getTrafficType() ? { traffic_type: getTrafficType() } : {}) });
 
   gtagLoaded = true;
 }
@@ -167,7 +181,7 @@ function safeGtag(...args) {
 
 function sendEvent(name, params) {
   if (analyticsAllowed) return safeGtag("event", name, params);
-  if (!isConfigured() || isDevMode() || !needsConsentPrompt()) return;
+  if (!isConfigured() || isDevMode() || !needsConsentPrompt() || isUntrackedAddress()) return;
   const epoch = getNavigationEpoch();
   if (beforeConsent.epoch !== epoch) beforeConsent = { epoch, events: [] };
   beforeConsent.events.push([name, params]);
@@ -275,12 +289,8 @@ export function initializeAnalytics() {
   // file keeps re-checking analyticsAllowed on every safeGtag() call,
   // it never assumes a granted-at-init state stays true forever.
   subscribeToConsentChanges((consentRecord) => {
-    analyticsAllowed = shouldBeActive();
-    if (analyticsAllowed) {
-      ensureGtagLoaded();
-      if (pageLocation) safeGtag("set", { page_location: pageLocation });
-      if (beforeConsent.epoch === getNavigationEpoch()) beforeConsent.events.forEach(([name, params]) => sendEvent(name, params));
-    }
+    refreshAnalyticsState();
+    if (analyticsAllowed && beforeConsent.epoch === getNavigationEpoch()) beforeConsent.events.forEach(([name, params]) => sendEvent(name, params));
     beforeConsent = { epoch: -1, events: [] };
   });
 
@@ -300,27 +310,12 @@ export function initializeAnalytics() {
 // parameters already on it (Part L — never stripped by this SPA's own
 // routing, confirmed by audit) are captured on the very first page
 // view of a session exactly like a traditional multi-page site.
-//
-// Milestone 213: private pages (password reset, email verification,
-// unsubscribe, cart recovery, ...) carry one-time tokens or order numbers
-// in their address. Those must never reach Google, so on every private
-// page only the campaign parameters survive.
-function getSafePageLocation(isPrivatePage) {
-  const url = new URL(window.location.href);
-  if (isPrivatePage) {
-    for (const key of [...url.searchParams.keys()]) if (!/^(utm_|gclid$)/.test(key)) url.searchParams.delete(key);
-  }
-  return url.href;
-}
-
-export function trackPageView({ path, title, noindex = false } = {}) {
+export function trackPageView({ title } = {}) {
   try {
-    pageLocation = getSafePageLocation(noindex);
-    // Also used by everything Google's script records by itself.
-    safeGtag("set", { page_location: pageLocation });
+    if (isConfigured() && !isDevMode()) refreshAnalyticsState();
     sendEvent("page_view", {
-      page_location: pageLocation,
-      page_path: path || window.location.pathname,
+      page_location: getSafeLocation(),
+      page_path: getSafePath(),
       page_title: title || document.title,
     });
   } catch {
@@ -431,7 +426,7 @@ export function trackNewsletterSignUp() {
 
 // WhatsApp, phone and email links: enquiries that never reach a form.
 export function trackContactClick(method) {
-  sendEvent("contact_click", { contact_method: method, page_path: window.location.pathname });
+  sendEvent("contact_click", { contact_method: method, page_path: getSafePath() });
 }
 
 export function trackPrintableDownload(name) {

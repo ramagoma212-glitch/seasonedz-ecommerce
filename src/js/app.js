@@ -12,7 +12,7 @@ import { renderHeader } from "../components/header.js";
 import { renderFooter } from "../components/footer.js";
 import { initRouter, rerenderCurrentRoute } from "./router.js";
 import { adoptPrerenderedMain } from "./prerendered.js";
-import { navigateTo } from "./navigation.js";
+import { navigateTo, replaceAddress, keepHistoryPrivate } from "./navigation.js";
 import {
   addToCart,
   removeFromCart,
@@ -382,6 +382,7 @@ function mountApp() {
   setupCustomerAccountForms();
   setupAffiliateApplicationForm();
   setupPasswordVisibilityToggles();
+  keepHistoryPrivate();
 
   // Milestone 190B, Part E: every admin-only setup function (including
   // Quill's setupDescriptionEditors) is deferred behind this one gate,
@@ -1110,7 +1111,7 @@ function handleSelectVariantOption(buttonEl) {
     } else {
       url.searchParams.delete("variant");
     }
-    window.history.replaceState(window.history.state, "", url.pathname + url.search);
+    replaceAddress(url.pathname + url.search, window.history.state);
   } catch {
     // URL/history unavailable in this environment — never fatal, the
     // selector still works, it just won't deep-link.
