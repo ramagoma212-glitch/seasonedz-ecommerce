@@ -813,6 +813,15 @@ test.describe("Enquiries, landing pages and traffic labels (Milestone 213)", () 
     expect(await locationOn("/search?q=someone@example.com")).toEqual(["/search", "/search"]);
   });
 
+  test("a form used on an order page never reports the order number as its address", async ({ page }) => {
+    await grantAnalyticsConsent(page);
+    await page.goto("/track-order?order=SZ-SECRET");
+    await page.locator("main form input:visible").first().fill("SZ-OTHER");
+    expect(await page.locator("main form").first().evaluate((form) => form.action)).not.toContain("SZ-");
+    await page.locator(".site-footer form input[type=email]:visible, main form input:visible").last().focus();
+    expect(await page.evaluate(() => document.activeElement.closest("form").action)).not.toContain("SZ-");
+  });
+
   test("an outside script that hooks browser history never sees the app's navigations", async ({ page }) => {
     await page.goto("/");
     await page.evaluate(() => {
