@@ -65,4 +65,6 @@ A CI failure that looks unrelated to the actual diff (SEO metadata step, Playwri
 
 **Admin vs. customer auth are separate systems** — different session/cookie handling, different login flows (admin has 2-step password+OTP), under `backend/src/routes/` split accordingly. Don't assume a pattern from one applies to the other.
 
+**Analytics privacy.** Google's and Metricool's scripts read the address, referrer and form targets by themselves, so `src/js/trackingPrivacy.js` decides where they may run and what they may see. A new route whose address holds a token must be added to `UNTRACKED_PATHS`, and a new query parameter stays private until it is added to `ALLOWED_PARAMS`. Change the address only through `src/js/navigation.js`, never `history.pushState` directly, and keep `keepHistoryPrivate()` after the app's last `popstate` listener.
+
 **Supabase RLS.** Tables are RLS-enabled with anon/authenticated grants revoked (Milestone 154) — the backend's own service-role Prisma connection bypasses RLS by design (that's the whole point), but any new direct Supabase client usage (e.g. storage) must account for RLS being actually enforced now, not assume open access.

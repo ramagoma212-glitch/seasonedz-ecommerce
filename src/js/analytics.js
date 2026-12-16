@@ -42,7 +42,7 @@
 import { hasConsent, needsConsentPrompt, subscribeToConsentChanges } from "./consent.js";
 import { getStorageItem, setStorageItem } from "./storage.js";
 import { getNavigationEpoch } from "./router.js";
-import { getSafeLocation, getSafePath, getSafeReferrer, isUntrackedAddress } from "./trackingPrivacy.js";
+import { keepFormTargetsPrivate, getSafeLocation, getSafePath, getSafeReferrer, isUntrackedAddress } from "./trackingPrivacy.js";
 
 const MEASUREMENT_ID = (import.meta.env.VITE_GA_MEASUREMENT_ID || "").trim();
 const CURRENCY = "ZAR";
@@ -281,6 +281,7 @@ export function initializeAnalytics() {
   initialized = true;
 
   if (!isConfigured() || isDevMode()) return;
+  keepFormTargetsPrivate();
 
   // Fires immediately with the current stored choice, then again on
   // every future change (js/consent.js's own documented contract) — so
