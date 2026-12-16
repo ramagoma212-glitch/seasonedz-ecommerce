@@ -157,13 +157,15 @@ function buildProductStructuredData(product, selectedVariant) {
   // Milestone 197: a specifically selected/deep-linked variant with its
   // own dedicated image(s) uses its own primary image here; otherwise
   // this stays exactly the product's own image, unchanged.
-  const structuredDataImage = selectedVariant?.images?.length ? selectedVariant.images[0] : product.image;
+  // Milestone 213: every image shown, main one first, mirroring
+  // getProductImages() in scripts/generate-static-routes.mjs.
+  const images = selectedVariant?.images?.length ? selectedVariant.images : [...new Set([product.image, ...(product.gallery || [])])].filter(Boolean);
   return {
     "@context": "https://schema.org",
     "@type": "Product",
     name: product.name,
     description: product.shortDescription,
-    image: new URL(structuredDataImage, window.location.origin).href,
+    image: images.map((image) => new URL(image, window.location.origin).href),
     url: window.location.href,
     category: product.category,
     brand: { "@type": "Brand", name: "Seasonedz Group" },
@@ -619,7 +621,7 @@ export async function renderProductDetails({ slug, query } = {}) {
               <span id="productQuantityLabel">Quantity</span>
               <div class="quantity-selector" ${
                 product.productType !== "DIGITAL" && !product.isPreorder
-                  ? `data-max-quantity="${product.hasVariants ? (selectedVariant ? selectedVariant.stockQuantity : 0) : product.stockQuantity}"`
+                  ? `data-max-quantity="${product.hasVariants ? (selectedVariant ? selectedVariant.stockQuantity : 0) : product.stockQuantity ?? ""}"`
                   : ""
               }>
                 <button type="button" class="quantity-selector__btn" data-action="qty-decrease" aria-label="Decrease quantity" ${outOfStock ? "disabled" : ""}>&minus;</button>
@@ -655,7 +657,8 @@ export async function renderProductDetails({ slug, query } = {}) {
           </div>
           ${
             product.productType !== "DIGITAL"
-              ? `<p class="product-details__trust-line" data-product-trust-line>Secure payment with PayFast &middot; Dispatched in 1 to 2 days &middot; Easy returns</p>`
+              ? `<p class="product-details__trust-line" data-product-trust-line>Secure payment with PayFast &middot; Dispatched in 1 to 2 days &middot; Easy returns</p>
+                 <p class="product-details__group-line">Buying for a class or church group? <a href="/schools">Ask for a group quote</a></p>`
               : ""
           }
           ${

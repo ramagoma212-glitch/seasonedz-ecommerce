@@ -39,7 +39,7 @@
 // gtag (ad-blocked), a network failure, or a bad input never breaks
 // Product/Cart/Checkout/Order Confirmation for the customer.
 
-import { hasConsent, subscribeToConsentChanges } from "./consent.js";
+import { hasConsent, needsConsentPrompt, subscribeToConsentChanges } from "./consent.js";
 import { getStorageItem, setStorageItem } from "./storage.js";
 import { getNavigationEpoch } from "./router.js";
 
@@ -54,6 +54,7 @@ const CURRENCY = "ZAR";
 const PURCHASE_TRACKED_KEY = "seasonedz_ga_purchase_tracked";
 
 let gtagLoaded = false;
+let pageLocation = null; // address of the page now open, without private tokens
 let analyticsAllowed = false; // consent + config gates, re-evaluated on every consent change
 let initialized = false;
 
@@ -68,6 +69,14 @@ let initialized = false;
 // purchase are direct user-action events, not render side effects, so
 // they never need this — they're wired to one-shot action handlers.
 const firedThisNavigation = new Map();
+
+// Milestone 213: what happened on the page now open before the customer
+// answered the cookie question. Kept only in memory and only for that one
+// page. Nothing is sent, and Google's script is not even loaded, unless
+// they accept while still on it; declining or leaving discards it. Without
+// this, the landing page of every new visitor (and with it the product
+// they viewed and where they came from) was never measured.
+let beforeConsent = { epoch: -1, events: [] };
 
 function isConfigured() {
   return MEASUREMENT_ID.length > 0;
@@ -121,9 +130,29 @@ function ensureGtagLoaded() {
   // never GA4's own automatic pageview, so there is exactly one
   // page_view per real navigation, never a double count on load.
   window.gtag("js", new Date());
-  window.gtag("config", MEASUREMENT_ID, { send_page_view: false });
+  window.gtag("config", MEASUREMENT_ID, { send_page_view: false, ...(getTrafficType() ? { traffic_type: getTrafficType() } : {}) });
 
   gtagLoaded = true;
+}
+
+// Labels visits that are not customers with GA4's own traffic_type
+// parameter, so a data filter can separate them in reports without
+// anything being hidden or lost here. "internal": this browser has used
+// the admin area, or was marked by opening any page with
+// ?seasonedz_traffic=internal (undo with ?seasonedz_traffic=customer).
+// "automated": test browsers and other scripted visits.
+const INTERNAL_TRAFFIC_KEY = "seasonedz_internal_traffic";
+
+function getTrafficType() {
+  if (navigator.webdriver || /headless|lighthouse|pagespeed|bot\b|crawler|spider/i.test(navigator.userAgent)) return "automated";
+  return getStorageItem(INTERNAL_TRAFFIC_KEY, false) ? "internal" : null;
+}
+
+function rememberInternalTraffic() {
+  const requested = new URLSearchParams(window.location.search).get("seasonedz_traffic");
+  const { pathname } = window.location;
+  if (requested === "customer") setStorageItem(INTERNAL_TRAFFIC_KEY, false);
+  else if (requested === "internal" || (pathname.startsWith("/admin") && !pathname.startsWith("/admin/login"))) setStorageItem(INTERNAL_TRAFFIC_KEY, true);
 }
 
 function safeGtag(...args) {
@@ -137,7 +166,11 @@ function safeGtag(...args) {
 }
 
 function sendEvent(name, params) {
-  safeGtag("event", name, params);
+  if (analyticsAllowed) return safeGtag("event", name, params);
+  if (!isConfigured() || isDevMode() || !needsConsentPrompt()) return;
+  const epoch = getNavigationEpoch();
+  if (beforeConsent.epoch !== epoch) beforeConsent = { epoch, events: [] };
+  beforeConsent.events.push([name, params]);
 }
 
 function fireOncePerNavigation(key, run) {
@@ -243,11 +276,17 @@ export function initializeAnalytics() {
   // it never assumes a granted-at-init state stays true forever.
   subscribeToConsentChanges((consentRecord) => {
     analyticsAllowed = shouldBeActive();
-    if (analyticsAllowed) ensureGtagLoaded();
+    if (analyticsAllowed) {
+      ensureGtagLoaded();
+      if (pageLocation) safeGtag("set", { page_location: pageLocation });
+      if (beforeConsent.epoch === getNavigationEpoch()) beforeConsent.events.forEach(([name, params]) => sendEvent(name, params));
+    }
+    beforeConsent = { epoch: -1, events: [] };
   });
 
   try {
     window.addEventListener("seasonedz:navigation", (event) => {
+      rememberInternalTraffic();
       trackPageView(event.detail || {});
     });
   } catch {
@@ -261,11 +300,26 @@ export function initializeAnalytics() {
 // parameters already on it (Part L — never stripped by this SPA's own
 // routing, confirmed by audit) are captured on the very first page
 // view of a session exactly like a traditional multi-page site.
-export function trackPageView({ path, title } = {}) {
+//
+// Milestone 213: private pages (password reset, email verification,
+// unsubscribe, cart recovery, ...) carry one-time tokens or order numbers
+// in their address. Those must never reach Google, so on every private
+// page only the campaign parameters survive.
+function getSafePageLocation(isPrivatePage) {
+  const url = new URL(window.location.href);
+  if (isPrivatePage) {
+    for (const key of [...url.searchParams.keys()]) if (!/^(utm_|gclid$)/.test(key)) url.searchParams.delete(key);
+  }
+  return url.href;
+}
+
+export function trackPageView({ path, title, noindex = false } = {}) {
   try {
-    if (!analyticsAllowed) return;
+    pageLocation = getSafePageLocation(noindex);
+    // Also used by everything Google's script records by itself.
+    safeGtag("set", { page_location: pageLocation });
     sendEvent("page_view", {
-      page_location: window.location.href,
+      page_location: pageLocation,
       page_path: path || window.location.pathname,
       page_title: title || document.title,
     });
@@ -359,6 +413,29 @@ export function trackCheckoutValidationError(fieldNames, deliveryMethod) {
 
 export function trackPaymentInitiationFailed(status) {
   sendEvent("payment_initiation_failed", { payment_type: "payfast", error_status: status ? String(status) : "network" });
+}
+
+// Milestone 213: enquiry conversions. Sent only after the backend has
+// accepted the enquiry or sign-up, and only ever with the form's type and
+// the quantity asked for, never a name, email, organisation or message.
+export function trackEnquiry(type, quantity) {
+  sendEvent("generate_lead", {
+    lead_type: String(type || "").toLowerCase(),
+    ...(Number.isInteger(quantity) ? { lead_quantity: quantity } : {}),
+  });
+}
+
+export function trackNewsletterSignUp() {
+  sendEvent("sign_up", { method: "newsletter" });
+}
+
+// WhatsApp, phone and email links: enquiries that never reach a form.
+export function trackContactClick(method) {
+  sendEvent("contact_click", { contact_method: method, page_path: window.location.pathname });
+}
+
+export function trackPrintableDownload(name) {
+  sendEvent("printable_download", { printable_name: String(name || "") });
 }
 
 // Part J — the most important event. `order` is always the real,

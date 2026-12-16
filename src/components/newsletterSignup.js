@@ -9,7 +9,7 @@ export function renderNewsletterSection() {
       <div class="newsletter-section">
         <div class="section__header">
           <h2>Free Pages and Fresh Updates</h2>
-          <p>Join the Seasonedz Group community for new releases, product updates and free printable colouring pages.</p>
+          <p>Join the Seasonedz Group community for new releases, product updates and free printable colouring pages. Want something to print right now? <a href="/free-printables">Open our free sheets</a>.</p>
         </div>
 
         <form class="newsletter-form" data-newsletter-form novalidate>

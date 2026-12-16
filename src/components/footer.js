@@ -151,6 +151,8 @@ export function renderFooter() {
           <ul class="footer-links">
             <li><a href="/about">About Us</a></li>
             <li><a href="/schools">Schools &amp; Churches</a></li>
+            <li><a href="/wholesale">Wholesale</a></li>
+            <li><a href="/free-printables">Free Printables</a></li>
             <li><a href="/blog">Blog</a></li>
             <li><a href="/faq">FAQ</a></li>
             ${

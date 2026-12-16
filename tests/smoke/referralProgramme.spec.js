@@ -181,6 +181,21 @@ test.describe("Checkout: referral discount preview and submission", () => {
     await expect(discountRow).toContainText("-R25.00");
   });
 
+  // Milestone 213: a saved price can be older than the live one.
+  for (const path of ["/cart", "/checkout"]) {
+    test(`an outdated price saved in the cart is corrected on ${path} before any total is shown`, async ({ page }) => {
+      await addToCartAndGoToCheckout(page);
+      await page.evaluate(() => {
+        const cart = JSON.parse(localStorage.getItem("seasonedz_cart"));
+        cart[0].price = 1;
+        localStorage.setItem("seasonedz_cart", JSON.stringify(cart));
+      });
+      await page.goto(path);
+      await expect(page.locator(".order-summary").first()).toContainText(`R${MOCK_PRODUCT.price.toFixed(2)}`);
+      expect(await page.evaluate(() => JSON.parse(localStorage.getItem("seasonedz_cart"))[0].price)).toBe(MOCK_PRODUCT.price);
+    });
+  }
+
   test("an invalid/expired stored referral shows no discount row on checkout", async ({ page }) => {
     await seedStoredReferral(page);
     await page.route("**/api/referrals/preview*", (route) =>

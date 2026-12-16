@@ -20,6 +20,7 @@
 
 import { apiGet } from "../apiClient.js";
 import { mapApiCategoryToFrontendShape, mapApiProductToFrontendShape } from "./mappers.js";
+import { getCart, updateCartPrices } from "../cart.js";
 import { products as staticProducts } from "../../data/products.js";
 import { categories as staticCategories } from "../../data/categories.js";
 
@@ -88,6 +89,13 @@ async function loadCatalog() {
   }
 
   return cachedCatalog;
+}
+
+// Only real prices ever reach a saved cart, never the sample data's.
+export async function refreshCartPrices() {
+  if (!getCart().length) return;
+  const { products, source } = await getCatalog();
+  if (source === "api") updateCartPrices(products);
 }
 
 export async function getProductBySlug(slug) {

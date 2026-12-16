@@ -2,19 +2,22 @@
 // shops, stationery stores, market sellers and corporate gifting buyers.
 
 import { renderEnquiryForm } from "../components/enquiryForm.js";
-import { renderContactSupportNote } from "../components/contactSupportNote.js";
+import { renderContactSupportNote, renderWhatsappQuoteLink } from "../components/contactSupportNote.js";
 
 export function renderWholesale() {
   return `
     <section class="stub-page container">
-      <h1 class="stub-page__title">Wholesale</h1>
+      <h1 class="stub-page__title">Wholesale Colouring Books</h1>
       <p class="stub-page__text">
         Stock Seasonedz Group colouring books and creative supplies in your
         store, church shop or gift range.
       </p>
 
       <p>Tell us which titles you want to stock, how many copies you need and where we should deliver. Include your preferred contact method in the message.</p>
-      <button type="button" class="btn btn--primary" data-action="start-enquiry">Ask for a wholesale quote</button>
+      <div class="enquiry-actions">
+        <button type="button" class="btn btn--primary" data-action="start-enquiry">Ask for a wholesale quote</button>
+        ${renderWhatsappQuoteLink("Hello Seasonedz Group, I would like a wholesale quote. Business name: ... Titles: ... Copies: ... Town: ...")}
+      </div>
       <p>Requesting a quote does not place an order or take payment. <a href="/privacy-policy">How we handle your information</a></p>
 
       <div class="info-page__body">
@@ -77,6 +80,7 @@ export function renderWholesale() {
         type: "WHOLESALE",
         showQuantityField: true,
         quantityRequired: true,
+        messagePlaceholder: "e.g. 20 copies each of the ABC and Old Testament books for our church shop in Durban",
       })}
     </section>
   `;

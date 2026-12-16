@@ -82,6 +82,7 @@ const PUBLIC_STATIC_ROUTES = [
   "/schools",
   "/wholesale",
   "/distributor",
+  "/free-printables",
   "/blog",
   "/christmas-gift-guide",
 ];
@@ -345,7 +346,7 @@ function replaceMetaContent(html, identifyingAttr, newContent) {
 // carrying this same tag forward unnecessarily; stripped here so e.g.
 // a direct /shop or /contact visit never preloads an image it will
 // never display.
-const HERO_PRELOAD_PATTERN = /\s*<link\s+rel="preload"\s+as="image"\s+href="\/images\/home\/seasonedz-group-educational-colouring-books-hero\.webp"\s+fetchpriority="high"\s*\/>\n?/;
+const HERO_PRELOAD_PATTERN = /\s*<link\s+rel="preload"\s+as="image"\s+href="\/images\/home\/seasonedz-group-educational-colouring-books-hero\.webp"[^>]*\/>\n?/;
 
 export function applyRouteMetadata(html, { routePath, title, description, ogImage }) {
   const canonicalUrl = `${SITE_URL}${withTrailingSlash(routePath)}`;
@@ -475,13 +476,19 @@ function buildOffers(product, canonicalUrl) {
 // land on) would misrepresent the product. `inLanguage` is never added
 // either, on either version — audited against schema.org and confirmed
 // invalid on Product (see productDetails.js's own comment).
+// Milestone 213: main image first, then the rest of the gallery, so Google
+// can show more than one picture of the same product.
+function getProductImages(product) {
+  return [...new Set([product.image, ...(product.gallery || [])])].filter(Boolean);
+}
+
 export function buildProductJsonLd(product, canonicalUrl) {
   return {
     "@context": "https://schema.org",
     "@type": "Product",
     name: product.name,
     description: product.shortDescription,
-    image: product.image,
+    image: getProductImages(product),
     url: canonicalUrl,
     category: product.category?.name,
     brand: { "@type": "Brand", name: SITE_NAME },
@@ -772,8 +779,42 @@ export function validateFeedIdentifiers(products) {
   return true;
 }
 
+// Milestone 213: the product's own full description as plain text (the
+// short one is only a sentence or two, and Google matches searches against
+// this field). Google's limit is 5000 characters.
+function buildFeedDescription(product) {
+  const entities = { nbsp: " ", amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", ndash: "-", mdash: "-", rsquo: "'", lsquo: "'", ldquo: '"', rdquo: '"', middot: "·", bull: "•", hellip: "..." };
+  const text = String(product.description || "")
+    .replace(/<\/(p|h[1-6]|li|ul|ol|div)>|<br\s*\/?>/gi, " ")
+    .replace(/<[^>]*>/g, "")
+    .replace(/&#(\d+);/g, (_match, code) => String.fromCodePoint(Number(code)))
+    .replace(/&([a-z]+);/gi, (match, name) => entities[name.toLowerCase()] ?? match)
+    .replace(/\s+/g, " ")
+    .trim();
+  const description = text.length > (product.shortDescription || "").length ? text : product.shortDescription || product.name;
+  return description.slice(0, 5000);
+}
+
+function buildAdditionalImages(images, mainImage) {
+  return [...new Set(images || [])]
+    .filter((image) => image && image !== mainImage)
+    .slice(0, 10)
+    .map((image) => `    <g:additional_image_link>${escapeXml(image)}</g:additional_image_link>`);
+}
+
+// A preorder is neither "in stock" nor "out of stock" to Google, and needs
+// the date it will be available.
+function buildAvailability(product, inStock) {
+  if (product.isPreorder && product.preorderReleaseAt) {
+    return [
+      "    <g:availability>preorder</g:availability>",
+      `    <g:availability_date>${escapeXml(new Date(product.preorderReleaseAt).toISOString())}</g:availability_date>`,
+    ];
+  }
+  return [`    <g:availability>${inStock ? "in stock" : "out of stock"}</g:availability>`];
+}
+
 function buildItemXml(product) {
-  const availability = product.stockStatus === "Out of Stock" ? "out of stock" : "in stock";
   const link = `${SITE_URL}/product/${product.slug}/`;
   const priceValue = Number(product.price).toFixed(2);
 
@@ -781,10 +822,11 @@ function buildItemXml(product) {
     "  <item>",
     `    <g:id>${escapeXml(product.sku)}</g:id>`,
     `    <title>${escapeXml(product.name)}</title>`,
-    `    <description>${escapeXml(product.shortDescription || product.name)}</description>`,
+    `    <description>${escapeXml(buildFeedDescription(product))}</description>`,
     `    <link>${escapeXml(link)}</link>`,
     `    <g:image_link>${escapeXml(product.image)}</g:image_link>`,
-    `    <g:availability>${availability}</g:availability>`,
+    ...buildAdditionalImages(product.gallery, product.image),
+    ...buildAvailability(product, product.stockStatus !== "Out of Stock"),
     `    <g:price>${priceValue} ZAR</g:price>`,
     "    <g:brand>Seasonedz Group</g:brand>",
     "    <g:condition>new</g:condition>",
@@ -835,7 +877,6 @@ function buildVariantIdentifierFields(variant) {
 }
 
 function buildVariantItemXml(product, variant) {
-  const availability = variant.stockQuantity > 0 ? "in stock" : "out of stock";
   const link = `${SITE_URL}/product/${product.slug}/?variant=${encodeURIComponent(variant.id)}`;
   const priceValue = Number(variant.price).toFixed(2);
   const optionLabel = Object.values(variant.optionValues || {}).join(" / ");
@@ -845,10 +886,11 @@ function buildVariantItemXml(product, variant) {
     "  <item>",
     `    <g:id>${escapeXml(variant.sku)}</g:id>`,
     `    <title>${escapeXml(title)}</title>`,
-    `    <description>${escapeXml(product.shortDescription || product.name)}</description>`,
+    `    <description>${escapeXml(buildFeedDescription(product))}</description>`,
     `    <link>${escapeXml(link)}</link>`,
     `    <g:image_link>${escapeXml(variant.imageUrl || product.image)}</g:image_link>`,
-    `    <g:availability>${availability}</g:availability>`,
+    ...buildAdditionalImages(variant.images, variant.imageUrl || product.image),
+    ...buildAvailability(product, variant.stockQuantity > 0),
     `    <g:price>${priceValue} ZAR</g:price>`,
     "    <g:brand>Seasonedz Group</g:brand>",
     "    <g:condition>new</g:condition>",

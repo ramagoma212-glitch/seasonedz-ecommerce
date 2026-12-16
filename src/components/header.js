@@ -8,6 +8,7 @@
 // only mounted once, so this markup itself never changes those numbers).
 
 import { withBase } from "../js/paths.js";
+import { FREE_DELIVERY_THRESHOLD } from "../config/delivery.js";
 
 // Version 7, Milestone 150: nav items reworked for the homepage
 // redesign brief. Several don't have a dedicated route/category of
@@ -113,7 +114,7 @@ function renderMoreMenu() {
 export function renderHeader() {
   return `
     <div class="announcement-bar">
-      <p class="announcement-bar__text">Educational creativity for every stage &nbsp;|&nbsp; Nationwide delivery across South Africa</p>
+      <p class="announcement-bar__text">Free delivery from R${FREE_DELIVERY_THRESHOLD} &nbsp;|&nbsp; Nationwide delivery across South Africa</p>
     </div>
     <header class="site-header">
       <div class="container site-header__inner">

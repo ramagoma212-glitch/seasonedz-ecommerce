@@ -22,9 +22,11 @@ export function renderAbout() {
           more valuable when it has purpose.
         </p>
         <p>
-          Today, we create educational colouring books for children, Bible
-          colouring books for families and churches, mindfulness colouring
-          books for adults, and creative products designed to encourage
+          Today, we create
+          <a href="/category/kids-colouring-books">educational colouring books for children</a>,
+          <a href="/category/bible-colouring-books">Bible colouring books for families and churches</a>,
+          <a href="/category/mindfulness-colouring">mindfulness colouring books for adults</a>,
+          and <a href="/shop">creative products</a> designed to encourage
           learning, imagination, faith, reflection and meaningful time away
           from screens.
         </p>

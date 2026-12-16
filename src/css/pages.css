@@ -460,6 +460,20 @@
   margin: var(--space-sm) 0 0;
 }
 
+.product-details__group-line {
+  font-size: var(--font-size-sm);
+  text-align: center;
+  margin: var(--space-sm) 0 var(--space-md);
+}
+
+.product-details__group-line a,
+.cookie-consent-banner__copy a,
+.newsletter-section .section__header a,
+.stub-page > p a {
+  color: var(--color-primary-dark);
+  text-decoration: underline;
+}
+
 .product-details__stock {
   font-weight: 700;
   color: var(--color-success);
@@ -2884,4 +2898,60 @@
   background: #f6f6f6;
   overflow-wrap: anywhere;
   user-select: all;
+}
+
+/* ---- Milestone 213: free printables and group orders ---------------------- */
+.printable-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: var(--space-lg);
+  margin-block: var(--space-xl);
+  text-align: left;
+}
+
+.printable-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.printable-card__preview img {
+  display: block;
+  width: 100%;
+  height: auto;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.printable-card__body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-sm);
+  padding: var(--space-md);
+}
+
+.printable-card__title {
+  font-size: var(--font-size-lg);
+}
+
+.printable-card__body .btn {
+  margin-top: auto;
+}
+
+.printable-card__more {
+  font-size: var(--font-size-sm);
+}
+
+.enquiry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: var(--space-sm);
+  margin-block: var(--space-md);
+}
+
+.group-guide {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: var(--space-lg);
+  margin-block: var(--space-md);
 }

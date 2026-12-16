@@ -6,8 +6,11 @@
 // comment on why: audited, nothing genuinely optional exists in this
 // codebase to disable yet.
 
+// Milestone 213: shortened, and Accept/Reject side by side on phones. The
+// old banner covered over a third of a phone screen, hiding the homepage's
+// main button and most of the product photo on a visitor's first page.
 const BANNER_COPY =
-  "We use necessary cookies and similar technologies to keep Seasonedz Group working securely. With your permission, we may also use optional cookies to improve your experience. You can accept, reject non-essential cookies, or manage your preferences.";
+  'We use necessary cookies to keep this site working securely. With your permission, we may also use optional cookies to improve your experience. <a href="/cookies-policy">Cookie Policy</a>';
 
 export function renderCookieConsentBanner() {
   return `

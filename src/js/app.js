@@ -24,7 +24,7 @@ import {
   getCartItemCount,
 } from "./cart.js";
 import { toggleWishlist, removeFromWishlist, clearWishlist, getWishlistCount, getWishlist } from "./wishlist.js";
-import { initializeAnalytics, trackAddToCart, trackRemoveFromCart, trackAddShippingInfo, trackAddPaymentInfo, trackCheckoutValidationError, trackPaymentInitiationFailed } from "./analytics.js";
+import { initializeAnalytics, trackAddToCart, trackRemoveFromCart, trackAddShippingInfo, trackAddPaymentInfo, trackCheckoutValidationError, trackPaymentInitiationFailed, trackEnquiry, trackNewsletterSignUp, trackContactClick, trackPrintableDownload } from "./analytics.js";
 import { findVariantForSelection, isValueSelectable, buildVariantLabel } from "./variantSelector.js";
 import { resolveGalleryImages, buildGalleryInner } from "./productGallery.js";
 import { SOUTH_AFRICAN_LANGUAGES } from "./southAfricanLanguages.js";
@@ -2403,6 +2403,7 @@ async function handleNewsletterSubmit(form) {
         "Thank you. You're now signed up for Seasonedz Group updates and free printable colouring pages.",
       "success"
     );
+    trackNewsletterSignUp();
     form.reset();
     // Left disabled deliberately — a successful subscription shouldn't
     // be resubmittable from the same form state. The button text must
@@ -8856,6 +8857,17 @@ async function handleAdminWelcomeGiftAssetUploadSubmit(form) {
 // "SCHOOL" / "WHOLESALE" / "DISTRIBUTOR") so this one delegated
 // handler can submit any of them to POST /api/enquiries.
 function setupEnquiryForms() {
+  // Milestone 213: contact links and printable downloads are measured
+  // here, on their way through; the link itself is never interfered with.
+  document.addEventListener("click", (event) => {
+    const link = event.target.closest?.("a[href]");
+    if (!link) return;
+    if (link.dataset.printable) trackPrintableDownload(link.dataset.printable);
+    else if (link.href.startsWith("https://wa.me/")) trackContactClick("whatsapp");
+    else if (link.href.startsWith("tel:")) trackContactClick("phone");
+    else if (link.href.startsWith("mailto:")) trackContactClick("email");
+  });
+
   document.addEventListener("submit", (event) => {
     const form = event.target.closest(".demo-form");
     if (!form) return;
@@ -8949,6 +8961,7 @@ async function handleEnquirySubmit(form) {
       resultEl.hidden = false;
       resultEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
+    trackEnquiry(type, payload.estimatedQuantity);
     form.reset();
   } catch (error) {
     if (error instanceof ApiUnavailableError) {

@@ -533,12 +533,9 @@ function renderHomePage(sections) {
           responsive.css) stacks text above the image for free, with
           no flex order property needed.
 
-          Both CTAs go to /shop: there's no dedicated "new releases"
-          route or anchor anywhere in this app (checked router.js and
-          shop.js) to send "Shop New Releases" to instead, and building
-          one would mean changing router.js's shared click-handling
-          behaviour — a bigger, more invasive change than this
-          milestone's own scope.
+          Milestone 213: the two buttons used to open the same page. They
+          now serve the two kinds of customer this business has: people
+          buying for themselves, and groups wanting a quote.
         -->
         <div class="hero__content">
           <p class="hero__eyebrow">Learning, faith and calm through creativity</p>
@@ -549,8 +546,8 @@ function renderHomePage(sections) {
             made for meaningful screen-free moments.
           </p>
           <div class="hero__actions">
-            <a class="btn btn--primary" href="/shop">Shop New Releases</a>
-            <a class="btn btn--secondary" href="/shop">Browse All Products</a>
+            <a class="btn btn--primary" href="/shop">Shop Colouring Books</a>
+            <a class="btn btn--secondary" href="/schools">School &amp; Church Orders</a>
           </div>
         </div>
         <!--
@@ -571,6 +568,8 @@ function renderHomePage(sections) {
           <img
             class="hero__image"
             src="${withBase("/images/home/seasonedz-group-educational-colouring-books-hero.webp")}"
+            srcset="${withBase("/images/home/seasonedz-group-educational-colouring-books-hero-800.webp")} 800w, ${withBase("/images/home/seasonedz-group-educational-colouring-books-hero-1200.webp")} 1200w, ${withBase("/images/home/seasonedz-group-educational-colouring-books-hero.webp")} 2078w"
+            sizes="(min-width: 1200px) 1168px, calc(100vw - 32px)"
             alt="Seasonedz Group educational colouring books, Bible colouring books, mindfulness book, acrylic markers and rotating crayons."
             width="2078"
             height="757"

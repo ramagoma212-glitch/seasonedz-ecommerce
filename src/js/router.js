@@ -90,6 +90,7 @@ import { renderTerms } from "../pages/terms.js";
 import { renderCookiesPolicy } from "../pages/cookiesPolicy.js";
 import { renderAffiliateTerms } from "../pages/affiliateTerms.js";
 import { renderSchools } from "../pages/schools.js";
+import { renderFreePrintables } from "../pages/freePrintables.js";
 import { renderWholesale } from "../pages/wholesale.js";
 import { renderDistributor } from "../pages/distributor.js";
 import { renderBlog } from "../pages/blog.js";
@@ -354,14 +355,20 @@ const routeDefs = [
   {
     pattern: "/schools",
     render: renderSchools,
-    title: "Schools",
-    description: "Colouring books and classroom packs for schools and Sunday schools, with wholesale pricing available from Seasonedz Group.",
+    title: "Colouring Books for Schools and Sunday Schools",
+    description: "Alphabet tracing and Bible colouring books for preschools, schools, aftercares and Sunday schools in South Africa. Ask for a group quote by form or WhatsApp.",
+  },
+  {
+    pattern: "/free-printables",
+    render: renderFreePrintables,
+    title: "Free Printable Colouring Pages and Tracing Worksheets",
+    description: "Print free A4 worksheets: alphabet tracing A to E, counting 1 to 5, a Sunday school story page and a mandala to colour. No sign-up needed.",
   },
   {
     pattern: "/wholesale",
     render: renderWholesale,
-    title: "Wholesale",
-    description: "Wholesale colouring books and creative supplies for retailers and churches from Seasonedz Group. Request a quote today.",
+    title: "Wholesale Colouring Books in South Africa",
+    description: "Stock educational, Bible and mindfulness colouring books, markers and crayons in your bookshop, church shop or gift store. Ask for a wholesale quote.",
   },
   {
     pattern: "/distributor",
@@ -376,7 +383,12 @@ const routeDefs = [
     description: "Colouring gifts for kids, families and adults, sorted by price, R80 to R250. Bible, ABC and mindfulness books, markers and bundles. Delivered across SA.",
     skeleton: "product-grid",
   },
-  { pattern: "/blog", render: renderBlog, title: "Blog" },
+  {
+    pattern: "/blog",
+    render: renderBlog,
+    title: "Colouring Tips and Guides",
+    description: "Practical guides for parents, teachers and Sunday school leaders: choosing colouring books by age, alphabet tracing, class planning, markers and more.",
+  },
   { pattern: "/blog/:slug", render: renderBlogPost, title: "Blog" },
   // Version 7, Milestones 58-59: admin auth + read-only dashboard.
   // Deliberately not linked from header/footer/any customer
@@ -687,6 +699,10 @@ export function getNavigationEpoch() {
 
 async function resolveRoute() {
   const epoch = ++navigationEpoch;
+  // The prerendered content belongs to the first page view only. Without
+  // this, choosing a filter while the shop's live data is still loading
+  // (same path, new query) would leave the unfiltered list on screen.
+  if (epoch > 1) forgetPrerendered();
   // Prerendered content is already visible and may already have been
   // scrolled, so the page view is announced now and the scroll position
   // is left alone.
